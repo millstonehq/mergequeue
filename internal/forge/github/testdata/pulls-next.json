@@ -1,0 +1,5 @@
+[
+  {"number":4,"head":{"sha":"green"},"labels":[{"name":"queue"}]},
+  {"number":5,"head":{"sha":"rerun"},"labels":[{"name":"queue"}]},
+  {"number":6,"head":{"sha":"regressed"},"labels":[{"name":"queue"}]}
+]

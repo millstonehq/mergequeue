@@ -1,0 +1,110 @@
+{
+  "passed": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/ci.yml",
+        "status": "completed",
+        "conclusion": "success",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:06:00Z"
+      },
+      {
+        "id": 300,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/replay.yml",
+        "status": "in_progress",
+        "conclusion": "",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:05:00Z"
+      }
+    ]
+  },
+  "running": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/ci.yml",
+        "status": "in_progress",
+        "conclusion": "",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:05:00Z"
+      }
+    ]
+  },
+  "failed": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/ci.yml",
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:05:00Z"
+      }
+    ]
+  },
+  "rerun-running": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/ci.yml",
+        "status": "queued",
+        "conclusion": "",
+        "run_attempt": 2,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:05:00Z"
+      }
+    ]
+  },
+  "rerun-after-completion": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/ci.yml",
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:05:00Z"
+      }
+    ]
+  },
+  "skipped": {
+    "workflow_runs": [
+      {
+        "id": 100,
+        "head_sha": "batch-head",
+        "head_branch": "mq/batch-example",
+        "name": "Tests",
+        "path": ".github/workflows/notify.yml",
+        "status": "completed",
+        "conclusion": "skipped",
+        "run_attempt": 1,
+        "run_started_at": "2026-01-01T12:00:00Z",
+        "updated_at": "2026-01-01T12:06:00Z"
+      }
+    ]
+  }
+}

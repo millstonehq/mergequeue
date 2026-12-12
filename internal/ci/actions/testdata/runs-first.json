@@ -1,0 +1,16 @@
+{
+  "workflow_runs": [
+    {
+      "id": 200,
+      "head_sha": "batch-head",
+      "head_branch": "mq/batch-example",
+      "name": "Build",
+      "path": ".github/workflows/ci.yml",
+      "status": "completed",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "run_started_at": "2026-01-01T12:01:00Z",
+      "updated_at": "2026-01-01T12:05:00Z"
+    }
+  ]
+}

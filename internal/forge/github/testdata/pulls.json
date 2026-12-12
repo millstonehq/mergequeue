@@ -1,0 +1,6 @@
+[
+  {"number":1,"head":{"sha":"red"},"labels":[{"name":"queue"}]},
+  {"number":2,"head":{"sha":"missing"},"labels":[{"name":"queue"}]},
+  {"number":3,"head":{"sha":"skipped"},"labels":[{"name":"queue"}]},
+  {"number":9,"head":{"sha":"ignored"},"labels":[]}
+]
