@@ -1,10 +1,41 @@
 {
+  "total_count": 1,
   "jobs": [
     {
-      "id": 900,
-      "name": "unit",
+      "id": 150192183346,
+      "run_id": 48844244839,
+      "workflow_name": "CI",
+      "head_branch": "mq/batch-0123456789abcdef",
+      "run_url": "https://api.github.com/repos/example/project/actions/runs/48844244839",
+      "run_attempt": 1,
+      "node_id": "CR_kwDOMZ6oes8AAAAi-CbYMg",
+      "head_sha": "86e9aad86e2ceb5bea251ef0021677544c9349ff",
+      "url": "https://api.github.com/repos/example/project/actions/jobs/150192183346",
+      "html_url": "https://github.com/example/project/actions/runs/48844244839/job/150192183346",
       "status": "completed",
-      "conclusion": "success"
+      "conclusion": "success",
+      "created_at": "2026-12-11T18:09:52Z",
+      "started_at": "2026-12-11T18:09:55Z",
+      "completed_at": "2026-12-11T18:10:20Z",
+      "name": "unit",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1,
+          "started_at": "2026-12-11T18:09:58Z",
+          "completed_at": "2026-12-11T18:10:03Z"
+        }
+      ],
+      "check_run_url": "https://api.github.com/repos/example/project/check-runs/150192183346",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_id": 320422,
+      "runner_name": "runner-1",
+      "runner_group_id": 1,
+      "runner_group_name": "Default"
     }
   ]
 }

@@ -1,0 +1,160 @@
+package machine
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Each scenario drives Step tick by tick and states the phases the queue passes through
+// and how it ends. The table in DESIGN.md is this file.
+
+type tick struct {
+	build    *Build
+	runs     RunState
+	replay   RunState
+	verdict  *Verdict
+	wait     time.Duration // added before this tick; default one minute
+	lands    bool          // the previous fast-forward moved main
+	push     int           // this PR pushed a new head before this tick
+	mainMove bool          // a person pushed to main before this tick
+}
+
+type scenario struct {
+	name   string
+	ticks  []tick
+	phases string // phases after each tick
+	merged bool
+	out    map[int]string // excluded PRs and the start of the reason
+}
+
+var passed, failed = RunPassed, RunFailed
+
+func built() *Build { return &Build{Head: "batch", Commits: []string{"batch.1", "batch"}} }
+
+var scenarios = []scenario{
+	{name: "batch passes", phases: "building testing testing publishing idle", merged: true,
+		out:   map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: RunRunning}, {runs: passed}, {lands: true}}},
+	{name: "change 2 breaks a test", phases: "building testing replaying replaying idle building",
+		out:   map[int]string{2: "broke"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {replay: RunRunning}, {verdict: &Verdict{Kind: VerdictCulprit, Culprit: 2}}, {}}},
+	{name: "failure is flaky or already on main", phases: "building testing replaying publishing idle", merged: true,
+		out:   map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {verdict: &Verdict{Kind: VerdictMerge}}, {lands: true}}},
+	{name: "required runs never start", phases: "building testing testing testing idle",
+		out:   map[int]string{1: "the required runs", 2: "the required runs"},
+		ticks: []tick{{}, {build: built()}, {}, {}, {wait: time.Hour}}},
+	{name: "runners lost, runs never finish", phases: "building testing testing idle",
+		out:   map[int]string{1: "the required runs", 2: "the required runs"},
+		ticks: []tick{{}, {build: built()}, {runs: RunRunning}, {runs: RunRunning, wait: time.Hour}}},
+	{name: "replay crashes without a verdict", phases: "building testing replaying idle",
+		out:   map[int]string{1: "the replay finished", 2: "the replay finished"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {replay: failed}}},
+	{name: "replay blames a change outside the batch", phases: "building testing replaying idle",
+		out:   map[int]string{1: "the replay did not", 2: "the replay did not"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {verdict: &Verdict{Kind: VerdictCulprit, Culprit: 99}}}},
+	{name: "change 2 conflicts", phases: "building idle building", out: map[int]string{2: "conflicts"},
+		ticks: []tick{{}, {build: &Build{Conflict: 2}}, {}}},
+	{name: "GitHub refuses the batch push", phases: "building building idle",
+		out:   map[int]string{1: "the batch could not", 2: "the batch could not"},
+		ticks: []tick{{}, {}, {wait: time.Hour}}},
+	{name: "a person pushes to main mid-batch", phases: "building testing idle building",
+		ticks: []tick{{}, {build: built()}, {mainMove: true}, {}}},
+	{name: "an author pushes mid-batch", phases: "building testing idle building",
+		ticks: []tick{{}, {build: built()}, {push: 1}, {}}},
+	{name: "fast-forward refused, main unmoved", phases: "building testing publishing publishing idle",
+		out:   map[int]string{1: "main could not", 2: "main could not"},
+		ticks: []tick{{}, {build: built()}, {runs: passed}, {}, {wait: time.Hour}}},
+	{name: "author pushes as the fast-forward lands", phases: "building testing publishing idle building",
+		merged: true, out: map[int]string{2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, push: 1}, {}}},
+}
+
+func TestScenarios(t *testing.T) {
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			now, main := t0, "m"
+			changes := []Change{{1, "a", t0.Add(-3 * time.Minute), true}, {2, "b", t0.Add(-2 * time.Minute), true}, {3, "c", t0.Add(-time.Minute), true}}
+			rec := Record{Phase: Idle}
+			var phases []string
+			var last Effect
+			merged := false
+			for _, tk := range sc.ticks {
+				now = now.Add(max(tk.wait, time.Minute))
+				if tk.lands && last.Kind == FastForward && main == last.Base {
+					main, merged = last.Head, true
+				}
+				if tk.mainMove {
+					main += "+person"
+				}
+				if tk.push != 0 {
+					changes[tk.push-1].Head += "'"
+				}
+				obs := Observation{Now: now, Main: main, Changes: changes, Build: tk.build, Runs: tk.runs, Replay: tk.replay, Verdict: tk.verdict}
+				if tk.verdict != nil {
+					obs.Replay = RunPassed
+				}
+				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
+				phases = append(phases, string(rec.Phase))
+			}
+			if got := strings.Join(phases, " "); got != sc.phases {
+				t.Errorf("phases %q, want %q", got, sc.phases)
+			}
+			if merged != sc.merged {
+				t.Errorf("merged %v, want %v", merged, sc.merged)
+			}
+			if len(rec.Excluded) != len(sc.out) {
+				t.Errorf("excluded %v, want %v", rec.Excluded, sc.out)
+			}
+			for id, reason := range sc.out {
+				if !strings.HasPrefix(rec.Excluded[id].Reason, reason) {
+					t.Errorf("PR %d excluded for %q, want %q", id, rec.Excluded[id].Reason, reason)
+				}
+			}
+		})
+	}
+}
+
+func TestJudge(t *testing.T) {
+	members := []Member{{1, "a"}, {2, "b"}, {3, "c"}}
+	r := func(results ...string) []map[string]TestResult {
+		var slots []map[string]TestResult
+		for _, s := range results {
+			slot := map[string]TestResult{}
+			for i, c := range s {
+				slot[fmt.Sprintf("t%d", i)] = map[rune]TestResult{'P': Pass, 'F': Fail, '-': Absent}[c]
+			}
+			slots = append(slots, slot)
+		}
+		return slots
+	}
+	cases := []struct {
+		name       string
+		mainFailed bool
+		tests      []string
+		slots      []map[string]TestResult
+		want       Verdict
+	}{
+		{"fails from change 2", false, []string{"t0"}, r("P", "P", "F", "F"), Verdict{Kind: VerdictCulprit, Culprit: 2}},
+		{"already failing on main", true, []string{"t0"}, r("F", "F", "F", "F"), Verdict{Kind: VerdictMerge}},
+		{"main fixed by change 1", true, []string{"t0"}, r("F", "P", "P", "P"), Verdict{Kind: VerdictMerge}},
+		{"flaky", false, []string{"t0"}, r("P", "P", "P", "P"), Verdict{Kind: VerdictMerge}},
+		{"job A flaky, job B broken by change 3", false, []string{"t0", "t1"}, r("PP", "PP", "PP", "PF"), Verdict{Kind: VerdictCulprit, Culprit: 3}},
+		{"main red and change 1 breaks another test", true, []string{"t0", "t1"}, r("FP", "FF", "FF", "FF"), Verdict{Kind: VerdictCulprit, Culprit: 1}},
+		{"earliest suspect wins", false, []string{"t0", "t1"}, r("PP", "PP", "FP", "FF"), Verdict{Kind: VerdictCulprit, Culprit: 2}},
+		{"fails then passes", false, []string{"t0"}, r("P", "F", "P", "F"), Verdict{Kind: VerdictUndecided}},
+		{"absent at the tip", false, []string{"t0"}, r("P", "P", "P", "-"), Verdict{Kind: VerdictUndecided}},
+		{"a slot never reported", false, []string{"t0"}, append(r("P", "P", "F"), nil), Verdict{Kind: VerdictUndecided}},
+		{"no failing tests reported", false, nil, r("", "", "", ""), Verdict{Kind: VerdictUndecided}},
+		{"fails at main in the replay while main passed", false, []string{"t0"}, r("F", "F", "F", "F"), Verdict{Kind: VerdictUndecided}},
+		{"rerun broken everywhere, main green", false, []string{"t0", "t1"}, r("FF", "FF", "FF", "FF"), Verdict{Kind: VerdictUndecided}},
+	}
+	for _, c := range cases {
+		got := Judge(c.tests, c.slots, members, c.mainFailed)
+		if got.Kind != c.want.Kind || got.Culprit != c.want.Culprit {
+			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}

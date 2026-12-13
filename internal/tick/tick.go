@@ -1,369 +1,246 @@
-// Package tick observes the queue and executes one decision.
+// Package tick runs one turn of the queue: read the record, observe, Step, write the record,
+// carry out the effect, report. DESIGN.md "A tick" is this file.
 package tick
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
-	"github.com/bmatcuk/doublestar/v4"
-
 	"github.com/millstonehq/mergequeue/internal/ci"
-	"github.com/millstonehq/mergequeue/internal/core"
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/store"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
+// SlotReader returns the planned test ids and each commit's results for a finished replay.
+type SlotReader func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error)
+
 type Queue struct {
-	Forge          forge.Forge
-	CI             ci.CI
-	Store          store.Store
-	Config         core.Config
-	BaseDriftPaths []string
+	Forge     forge.Forge
+	CI        ci.CI
+	ReadSlots SlotReader
+	Config    machine.Config
+	Method    forge.MergeMethod
+	Version   string // the binary's version, written with every record
+	Log       io.Writer
 }
 
-func read[T any](ctx context.Context, s store.Store, key string) (*T, error) {
-	data, found, err := s.Get(ctx, key)
-	if err != nil || !found {
-		return nil, err
-	}
-	var value T
-	if err := json.Unmarshal(data, &value); err != nil {
-		return nil, fmt.Errorf("invalid queue record at %s", key)
-	}
-	return &value, nil
+// Result says what one tick did.
+type Result struct {
+	Phase   machine.Phase
+	Reason  string
+	Idle    bool // the queue has nothing to do until something changes outside it
+	Stopped bool // the record cannot be read by this binary; the loop should exit
 }
 
-func write(ctx context.Context, s store.Store, key string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return s.Put(ctx, key, data)
+// record is the stored form of machine.Record.
+type record struct {
+	Version  int                       `json:"version"`
+	Writer   string                    `json:"writer"`
+	Phase    machine.Phase             `json:"phase"`
+	Base     string                    `json:"base,omitempty"`
+	Members  []member                  `json:"members,omitempty"`
+	Key      string                    `json:"key,omitempty"`
+	Head     string                    `json:"head,omitempty"`
+	Commits  []string                  `json:"commits,omitempty"`
+	Deadline time.Time                 `json:"deadline,omitzero"`
+	Excluded map[int]machine.Exclusion `json:"excluded,omitempty"`
 }
 
-func decisionKey(key string) string { return store.DecisionPrefix + key + ".json" }
-
-const buildKey = "runs/pending-build.json"
-
-type pendingBuild struct {
-	Base    string
-	Members []core.Member
+type member struct {
+	ID   int    `json:"id"`
+	Head string `json:"head"`
 }
 
-type decisionRecord struct {
-	core.Decision
-	Refusal string `json:"refusal,omitempty"`
+func encode(r machine.Record, writer string) ([]byte, error) {
+	out := record{Version: machine.Version, Writer: writer, Phase: r.Phase, Base: r.Base, Key: r.Key,
+		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded}
+	for _, m := range r.Members {
+		out.Members = append(out.Members, member{m.ID, m.Head})
+	}
+	return json.MarshalIndent(out, "", "  ")
 }
 
-func matchesAny(patterns []string, file string) bool {
-	for _, pattern := range patterns {
-		if doublestar.MatchUnvalidated(pattern, file) {
-			return true
-		}
+var errNewerRecord = errors.New("the record was written by a newer mq")
+
+// decode returns an idle record for a missing or unreadable record: the state machine then
+// starts over, and the unreadable one stays in the branch history.
+func decode(data []byte) (machine.Record, string, error) {
+	if data == nil {
+		return machine.Record{Phase: machine.Idle}, "", nil
 	}
-	return false
+	var in record
+	if err := json.Unmarshal(data, &in); err != nil {
+		return machine.Record{Phase: machine.Idle}, "the record could not be read and was reset", nil
+	}
+	if in.Version > machine.Version {
+		return machine.Record{}, "", errNewerRecord
+	}
+	if in.Version < 1 {
+		return machine.Record{Phase: machine.Idle}, "the record had no version and was reset", nil
+	}
+	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
+		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded}
+	for _, m := range in.Members {
+		out.Members = append(out.Members, machine.Member{ID: m.ID, Head: m.Head})
+	}
+	return out, "", nil
 }
 
-func (q Queue) observe(ctx context.Context, now time.Time) (core.Snapshot, *decisionRecord, *core.Action, error) {
-	s := core.Snapshot{Now: now, Config: q.Config, Limit: q.Config.JobTimeout}
-	var err error
-	s.Base, err = q.Forge.BaseHead(ctx)
-	if err != nil {
-		return s, nil, nil, err
-	}
-	s.Changes, err = q.Forge.Changes(ctx)
-	if err != nil {
-		return s, nil, nil, err
-	}
-	s.Batch, err = q.Forge.OpenBatch(ctx)
-	if err != nil {
-		return s, nil, nil, err
-	}
-	if s.Batch == nil {
-		_, s.BaseFails, err = q.Store.Get(ctx, store.BaseFailsPrefix+s.Base+".json")
+// logLine is the one JSON line each tick writes.
+type logLine struct {
+	From     machine.Phase      `json:"from"`
+	To       machine.Phase      `json:"to"`
+	Reason   string             `json:"reason"`
+	Effect   machine.EffectKind `json:"effect,omitempty"`
+	Key      string             `json:"key,omitempty"`
+	Members  []int              `json:"members,omitempty"`
+	Excluded map[int]string     `json:"excluded,omitempty"` // newly excluded, with the reason
+	Errors   []string           `json:"errors,omitempty"`
+	Version  string             `json:"version"`
+}
+
+// Tick runs one turn. It returns an error when the record cannot be read or written, or
+// main and the labelled PRs cannot be read. A failed CI read, effect or report is logged; the
+// next tick retries it and the phase deadline bounds how long.
+func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
+	line := logLine{Version: q.Version}
+	defer func() { _ = json.NewEncoder(q.Log).Encode(line) }()
+	note := func(what string, err error) {
 		if err != nil {
-			return s, nil, nil, err
+			line.Errors = append(line.Errors, fmt.Sprintf("%s: %v", what, err))
 		}
-		members, key := core.CandidateKey(s.Base, s.Changes, s.Config)
-		if len(members) == 0 || s.BaseFails {
-			return s, nil, nil, nil
-		}
-		record, err := read[decisionRecord](ctx, q.Store, decisionKey(key))
-		if record != nil {
-			s.Decision = &record.Decision
-		}
-		return s, record, nil, err
 	}
-	b := s.Batch
-	record, err := read[decisionRecord](ctx, q.Store, decisionKey(b.Key))
-	if record != nil {
-		s.Decision = &record.Decision
-	}
-	if err != nil || record != nil {
-		return s, record, nil, err
-	}
-	publish, err := read[core.Action](ctx, q.Store, store.RunPrefix+b.Key+"/publish.json")
+
+	data, commit, err := q.Forge.ReadRecord(ctx)
 	if err != nil {
-		return s, nil, nil, err
+		note("read record", err)
+		return Result{}, err
 	}
-	s.CI, err = q.CI.BatchRun(ctx, b)
-	if err != nil {
-		return s, nil, nil, err
+	rec, resetReason, err := decode(data)
+	if errors.Is(err, errNewerRecord) {
+		line.Reason = err.Error()
+		report(ctx, q, nil, machine.Record{}, machine.Record{}, nil, err.Error(), note)
+		return Result{Reason: err.Error(), Stopped: true}, nil
 	}
-	if s.CI != nil && !s.CI.Passed {
-		s.Replay, err = q.CI.ReplayRun(ctx, b, s.CI)
-		if err != nil {
-			return s, nil, nil, err
-		}
-		s.Verdict, err = read[core.Verdict](ctx, q.Store, store.RunPrefix+b.Key+"/verdict.json")
-		if err != nil {
-			return s, nil, nil, err
-		}
+	line.From = rec.Phase
+
+	obs := machine.Observation{Now: now}
+	if obs.Main, err = q.Forge.Main(ctx); err != nil {
+		note("read main", err)
+		return Result{Phase: rec.Phase}, err
 	}
-	if publish != nil {
-		return s, nil, publish, nil
+	if obs.Changes, err = q.Forge.Changes(ctx); err != nil {
+		note("read pull requests", err)
+		return Result{Phase: rec.Phase}, err
 	}
-	if b.Base != s.Base {
-		paths, err := q.Forge.ChangedPaths(ctx, b.Base, s.Base)
-		if err != nil {
-			return s, nil, nil, err
-		}
-		s.BaseDrift = true
-		for _, changed := range paths {
-			if !matchesAny(q.BaseDriftPaths, changed) {
-				s.BaseDrift = false
-				break
+	// Phase-specific reads that fail leave their field empty; the phase deadline still runs.
+	var runs ci.Runs
+	switch rec.Phase {
+	case machine.Testing:
+		runs, err = q.CI.Runs(ctx, rec.Head)
+		note("read runs", err)
+		obs.Runs = runs.State
+	case machine.Replaying:
+		replay, err := q.CI.Replay(ctx, rec.Key, rec.Head)
+		note("read replay", err)
+		obs.Replay = replay.State
+		if replay.State == machine.RunPassed || replay.State == machine.RunFailed {
+			tests, slots, err := q.ReadSlots(ctx, rec.Head)
+			note("read replay results", err)
+			mainRuns, mainErr := q.CI.Runs(ctx, rec.Base)
+			note("read main's runs", mainErr)
+			if err == nil && mainErr == nil {
+				v := machine.Judge(tests, slots, rec.Members, mainRuns.State == machine.RunFailed)
+				obs.Verdict = &v
 			}
 		}
 	}
-	durations, err := q.CI.RecentBatchDurations(ctx, 20)
-	if err != nil {
-		return s, nil, nil, err
-	}
-	var slowest int64
-	for _, duration := range durations {
-		slowest = max(slowest, duration)
-	}
-	s.Limit += 3 * time.Duration(slowest)
-	return s, nil, nil, nil
-}
 
-func (q Queue) Tick(ctx context.Context, now time.Time, log io.Writer) (action core.Action, err error) {
-	entry := struct {
-		Base    string          `json:"base"`
-		Batch   string          `json:"batch,omitempty"`
-		Queued  int             `json:"queued"`
-		CI      core.RunState   `json:"ci,omitempty"`
-		Replay  core.RunState   `json:"replay,omitempty"`
-		Action  core.ActionKind `json:"action,omitempty"`
-		Outcome core.Outcome    `json:"outcome,omitempty"`
-		Failed  bool            `json:"failed"`
-	}{}
-	defer func() {
-		entry.Failed = err != nil
-		logErr := json.NewEncoder(log).Encode(entry)
+	prev := rec
+	next, effect, reason := machine.Step(rec, obs, q.Config)
+	if resetReason != "" {
+		reason = resetReason + "; " + reason
+	}
+	if commit, err = q.write(ctx, prev, next, commit, reason, resetReason != ""); err != nil {
+		note("write record", err)
+		if errors.Is(err, forge.ErrNotFastForward) {
+			line.Reason = "another tick moved the record first"
+			return Result{Phase: rec.Phase, Reason: line.Reason}, nil
+		}
+		return Result{Phase: rec.Phase}, err
+	}
+
+	// BuildBatch returns the build, which goes to Step at once.
+	if effect.Kind == machine.DoBuild {
+		build, err := q.Forge.BuildBatch(ctx, effect.Key, effect.Base, effect.Members, q.Method)
+		note("build batch", err)
 		if err == nil {
-			err = logErr
-		}
-	}()
-	pending, err := read[pendingBuild](ctx, q.Store, buildKey)
-	if err != nil {
-		return action, err
-	}
-	if pending != nil && len(pending.Members) != 0 {
-		base, err := q.Forge.BaseHead(ctx)
-		if err != nil {
-			return action, err
-		}
-		if pending.Base == base {
-			action.Kind = core.ActBuild
-			entry.Base, entry.Action = base, action.Kind
-			return action, q.finishBuild(ctx, pending)
-		}
-		if err := write(ctx, q.Store, buildKey, pendingBuild{}); err != nil {
-			return action, err
-		}
-	}
-	s, record, publish, err := q.observe(ctx, now)
-	entry.Base, entry.Queued = s.Base, len(s.Changes)
-	if s.Batch != nil {
-		entry.Batch = s.Batch.Key
-	}
-	if s.CI != nil {
-		entry.CI = s.CI.State
-	}
-	if s.Replay != nil {
-		entry.Replay = s.Replay.State
-	}
-	if err != nil {
-		return action, err
-	}
-
-	// Recovery completes a persisted action even if its effects changed the observed base or labels.
-	if record != nil && s.Batch != nil {
-		action.Kind = core.ActApply
-		entry.Action, entry.Outcome = action.Kind, record.Outcome
-		return action, q.finish(ctx, s.Batch, record)
-	}
-	if publish != nil {
-		action = *publish
-	} else {
-		action = core.Decide(s)
-	}
-	entry.Action = action.Kind
-	entry.Outcome, err = q.act(ctx, s, action, record)
-	return action, err
-}
-
-func (q Queue) act(ctx context.Context, s core.Snapshot, a core.Action, prior *decisionRecord) (core.Outcome, error) {
-	switch a.Kind {
-	case core.ActWait:
-		return "", nil
-	case core.ActApply:
-		return prior.Outcome, q.finish(ctx, nil, prior)
-	case core.ActBuild:
-		pending := pendingBuild{Base: s.Base, Members: a.Members}
-		if err := write(ctx, q.Store, buildKey, pending); err != nil {
-			return "", err
-		}
-		return "", q.finishBuild(ctx, &pending)
-	case core.ActDiscard:
-		return "", q.Forge.DeleteBatch(ctx, s.Batch)
-	case core.ActStartCI:
-		return "", q.CI.StartBatch(ctx, s.Batch)
-	case core.ActStartReplay:
-		return "", q.CI.StartReplay(ctx, s.Batch, s.CI)
-	case core.ActPublish, core.ActEject, core.ActRecord:
-	default:
-		return "", fmt.Errorf("unknown queue action %q", a.Kind)
-	}
-
-	b := s.Batch
-	d := decisionRecord{Decision: core.Decision{
-		Key: b.Key, Base: b.Base, Members: b.Members, At: s.Now, Outcome: a.Outcome, Ejected: a.Eject, Tests: a.Tests,
-	}}
-	if s.CI != nil {
-		d.CIRun = s.CI.ID
-	}
-	if s.Replay != nil {
-		d.ReplayRun = s.Replay.ID
-	}
-	if a.Kind == core.ActPublish {
-		if err := write(ctx, q.Store, store.RunPrefix+b.Key+"/publish.json", a); err != nil {
-			return "", err
-		}
-		for i, member := range b.Members {
-			merged, err := q.Forge.Merged(ctx, member.ID)
-			if err != nil {
-				return "", err
-			}
-			if merged {
-				continue
-			}
-			merged, reason, err := q.Forge.Merge(ctx, member.ID, member.Head)
-			if err != nil {
-				return "", err
-			}
-			if !merged {
-				d.Outcome, d.Members, d.Ejected = core.OutcomeMerged, b.Members[:i], []int{member.ID}
-				d.Refusal = reason
-				break
+			obs.Build = &build
+			built, after, why := machine.Step(next, obs, q.Config)
+			if commit, err = q.write(ctx, next, built, commit, why, false); err != nil {
+				note("write record", err)
+				if !errors.Is(err, forge.ErrNotFastForward) {
+					return Result{Phase: next.Phase}, err
+				}
+			} else {
+				next, effect, reason = built, after, reason+"; "+why
 			}
 		}
+		if effect.Kind == machine.DoBuild {
+			effect = machine.Effect{}
+		}
 	}
-	if err := write(ctx, q.Store, decisionKey(b.Key), d); err != nil {
-		return "", err
-	}
-	return d.Outcome, q.finish(ctx, b, &d)
-}
 
-func (q Queue) finishBuild(ctx context.Context, pending *pendingBuild) error {
-	batch, conflicts, err := q.Forge.BuildBatch(ctx, pending.Base, pending.Members)
-	if err != nil {
-		return err
-	}
-	for _, id := range conflicts {
-		if err := q.Forge.Eject(ctx, id, "Merge queue: squash conflict"); err != nil {
-			return err
+	switch effect.Kind {
+	case machine.StartReplay:
+		if len(runs.Failed) == 0 && rec.Phase != machine.Testing {
+			runs, err = q.CI.Runs(ctx, effect.Head)
+			note("read runs", err)
+		}
+		failed := runs.Failed
+		note("start replay", q.CI.StartReplay(ctx, effect.Key, effect.Head, effect.Commits, failed))
+	case machine.FastForward:
+		err := q.Forge.FastForward(ctx, effect.Base, effect.Head)
+		if !errors.Is(err, forge.ErrNotFastForward) {
+			note("fast-forward", err)
 		}
 	}
-	if err := write(ctx, q.Store, buildKey, pendingBuild{}); err != nil {
-		return err
-	}
-	if batch == nil {
-		return nil
-	}
-	return q.CI.StartBatch(ctx, batch)
-}
 
-func (q Queue) finish(ctx context.Context, batch *core.Batch, d *decisionRecord) error {
-	for _, id := range d.Ejected {
-		comment := fmt.Sprintf("Merge queue: %s (batch %s, CI %s, replay %s)", d.Outcome, d.Key, d.CIRun, d.ReplayRun)
-		if d.Outcome == core.OutcomeMerged {
-			comment = "Merge queue: merge refused: " + d.Refusal
-		}
-		if err := q.Forge.Eject(ctx, id, comment); err != nil {
-			return err
-		}
+	line.To, line.Reason, line.Effect, line.Key = next.Phase, reason, effect.Kind, next.Key
+	for _, m := range next.Members {
+		line.Members = append(line.Members, m.ID)
 	}
-	switch d.Outcome {
-	case core.OutcomeBaseFails:
-		if err := write(ctx, q.Store, store.BaseFailsPrefix+d.Base+".json", d.Decision); err != nil {
-			return err
-		}
-		if err := q.Forge.FileIssue(ctx, "Merge queue: tests fail on base "+d.Base,
-			"Replay reproduced the failure on the base commit. Batch: "+d.Key, nil); err != nil {
-			return err
-		}
-	case core.OutcomeFlake:
-		for _, test := range d.Tests {
-			title := flakeTitle(test)
-			if err := q.Forge.FileIssue(ctx, title, "Replay passed at every commit. Batch: "+d.Key, nil); err != nil {
-				return err
+	report(ctx, q, obs.Changes, prev, next, &runs, reason, note)
+	for id, ex := range next.Excluded {
+		if _, was := prev.Excluded[id]; !was {
+			if line.Excluded == nil {
+				line.Excluded = map[int]string{}
 			}
+			line.Excluded[id] = ex.Reason
 		}
 	}
-	if batch != nil {
-		return q.Forge.DeleteBatch(ctx, batch)
+	return Result{Phase: next.Phase, Reason: reason, Idle: next.Phase == machine.Idle && reason == "idle"}, nil
+}
+
+// write commits next as the record unless nothing in it changed.
+func (q Queue) write(ctx context.Context, prev, next machine.Record, commit, reason string, force bool) (string, error) {
+	if !force && commit != "" && equal(prev, next) {
+		return commit, nil
 	}
-	return nil
-}
-
-func flakeTitle(id string) string {
-	const prefix = "Merge queue: flaky test "
-	const maxIDChars = 199 - len(prefix)
-	chars := []rune(id)
-	return prefix + string(chars[:min(len(chars), maxIDChars)])
-}
-
-// Status is the alert payload for a repository.
-type Status struct {
-	LastDecisionTime *time.Time `json:"last_decision_time"`
-	QueueDepth       int        `json:"queue_depth"`
-}
-
-func (q Queue) Status(ctx context.Context) (Status, error) {
-	var status Status
-	changes, err := q.Forge.Changes(ctx)
+	data, err := encode(next, q.Version)
 	if err != nil {
-		return status, err
+		return commit, err
 	}
-	status.QueueDepth = len(changes)
-	keys, err := q.Store.List(ctx, store.DecisionPrefix)
-	if err != nil {
-		return status, err
-	}
-	for _, key := range keys {
-		d, err := read[core.Decision](ctx, q.Store, key)
-		if err != nil {
-			return status, err
-		}
-		if d != nil && (status.LastDecisionTime == nil || d.At.After(*status.LastDecisionTime)) {
-			status.LastDecisionTime = &d.At
-		}
-	}
-	return status, nil
+	return q.Forge.WriteRecord(ctx, data, commit, fmt.Sprintf("%s: %s\n\nmq %s", next.Phase, reason, q.Version))
+}
+
+func equal(a, b machine.Record) bool {
+	ea, _ := encode(a, "")
+	eb, _ := encode(b, "")
+	return slices.Equal(ea, eb)
 }

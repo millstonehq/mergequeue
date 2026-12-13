@@ -1,0 +1,402 @@
+// Package machine is the merge queue's state machine. Step is pure: it maps the stored
+// record and one observation to the next record and at most one effect. The tick writes
+// the next record (conditional PUT) before carrying out the effect, and every effect is
+// safe to repeat, so a crash at any point resumes from the record.
+//
+// Termination does not depend on any forge write succeeding: every phase but Idle has a
+// deadline, and the exit taken at a deadline only changes the record. Removing a PR from
+// the queue is an entry in Record.Excluded; the label removal and comment that tell the
+// author are reporting, done after Step and allowed to fail.
+package machine
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"time"
+)
+
+const Version = 1
+
+type Phase string
+
+const (
+	Idle       Phase = "idle"       // no batch
+	Building   Phase = "building"   // batch commits being pushed
+	Testing    Phase = "testing"    // required runs on the batch head
+	Replaying  Phase = "replaying"  // failed tests rerun at main, main+1, ... main+n
+	Publishing Phase = "publishing" // fast-forwarding main to the batch head
+)
+
+type Member struct {
+	ID   int
+	Head string
+}
+
+// Exclusion keeps a PR out of batches until its head changes, its label is added again,
+// or it leaves the labelled set (merged, closed or unlabelled).
+type Exclusion struct {
+	Head   string    `json:"head"`
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
+}
+
+type Record struct {
+	Version  int
+	Phase    Phase
+	Base     string   // main when the batch was built
+	Members  []Member // batch order
+	Key      string   // BatchKey(Base, Members, the time the batch was started)
+	Head     string   // batch head commit, from Testing on
+	Commits  []string // one per member, the batch commit after applying it; Head is the last
+	Deadline time.Time
+	Excluded map[int]Exclusion
+}
+
+// Change is an open PR carrying the queue label.
+type Change struct {
+	ID         int
+	Head       string
+	LabelledAt time.Time
+	Ready      bool // its own required checks passed on Head
+}
+
+type RunState string
+
+const (
+	RunNone    RunState = ""
+	RunRunning RunState = "running"
+	RunPassed  RunState = "passed" // every required workflow ran and passed
+	RunFailed  RunState = "failed" // a required workflow failed or finished without running
+)
+
+// Build is the result of the Build effect for Record.Key.
+type Build struct {
+	Head     string   // pushed batch head
+	Commits  []string // one per member, in order; the last is Head
+	Conflict int      // member id whose commit could not be applied
+}
+
+type VerdictKind string
+
+const (
+	VerdictMerge     VerdictKind = "merge"     // no test first fails at a member
+	VerdictCulprit   VerdictKind = "culprit"   // tests first fail at Culprit
+	VerdictUndecided VerdictKind = "undecided" // the reruns do not identify one
+)
+
+type Verdict struct {
+	Kind    VerdictKind
+	Culprit int // member id
+	Tests   []string
+}
+
+// Observation is what the tick read this time. Fields for other phases are ignored.
+type Observation struct {
+	Now     time.Time
+	Main    string
+	Changes []Change
+	Build   *Build   // Building: the stored build result for Record.Key
+	Runs    RunState // Testing: the batch head's required runs
+	Replay  RunState // Replaying: the replay run
+	Verdict *Verdict // Replaying: computed by the tick from the slot results
+}
+
+type EffectKind string
+
+const (
+	None        EffectKind = ""
+	DoBuild     EffectKind = "build"        // push Base + Members as mq/batch-<key>, store Build
+	StartReplay EffectKind = "start-replay" // start the replay for Head unless started
+	FastForward EffectKind = "fast-forward" // move main from Base to Head, refused if main moved
+)
+
+// Effects is every effect Step can return. Adding one changes DESIGN.md and TestEffects.
+var Effects = []EffectKind{DoBuild, StartReplay, FastForward}
+
+type Effect struct {
+	Kind    EffectKind
+	Base    string
+	Members []Member
+	Key     string
+	Head    string
+	Commits []string // StartReplay: main, then one per member
+}
+
+type Config struct {
+	MaxBatch     int
+	StartLimit   time.Duration // Building, and Testing while no required run exists
+	BatchTimeout time.Duration // Testing
+	ReplayLimit  time.Duration // Replaying
+	PublishLimit time.Duration // Publishing
+}
+
+// Step returns the next record and the effect to carry out. Reason says why, for logs.
+func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, reason string) {
+	rec = clone(rec)
+	rec.Version = Version
+	prune(&rec, obs)
+	if rec.Phase == "" {
+		rec.Phase = Idle
+	}
+
+	if rec.Phase != Idle {
+		if why := moved(rec, obs); why != "" {
+			return idle(rec), Effect{}, why
+		}
+	}
+
+	switch rec.Phase {
+	case Idle:
+		members := candidates(rec, obs, cfg)
+		if len(members) == 0 {
+			return rec, Effect{}, "idle"
+		}
+		rec = Record{Version: Version, Phase: Building, Base: obs.Main, Members: members,
+			Key: BatchKey(obs.Main, members, obs.Now), Deadline: obs.Now.Add(cfg.StartLimit), Excluded: rec.Excluded}
+		return rec, build(rec), "build"
+
+	case Building:
+		switch {
+		case obs.Build != nil && obs.Build.Conflict != 0:
+			if !isMember(rec, obs.Build.Conflict) {
+				return undecided(rec, obs, "the build reported a conflict outside the batch")
+			}
+			exclude(&rec, obs, "conflicts with main or an earlier change in the batch", obs.Build.Conflict)
+			return idle(rec), Effect{}, "conflict"
+		case obs.Build != nil && obs.Build.Head != "" && len(obs.Build.Commits) == len(rec.Members) &&
+			obs.Build.Commits[len(obs.Build.Commits)-1] == obs.Build.Head:
+			rec.Phase, rec.Head, rec.Commits, rec.Deadline = Testing, obs.Build.Head, slices.Clone(obs.Build.Commits), obs.Now.Add(cfg.BatchTimeout)
+			return rec, Effect{}, "built"
+		case obs.Now.After(rec.Deadline):
+			return undecided(rec, obs, "the batch could not be built")
+		case obs.Build != nil:
+			return undecided(rec, obs, "the build returned no usable batch")
+		}
+		return rec, build(rec), "building"
+
+	case Testing:
+		switch obs.Runs {
+		case RunPassed:
+			return publishing(rec, obs, cfg), Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "passed"
+		case RunFailed:
+			rec.Phase, rec.Deadline = Replaying, obs.Now.Add(cfg.ReplayLimit)
+			return rec, replay(rec), "failed"
+		}
+		if obs.Now.After(rec.Deadline) {
+			return undecided(rec, obs, "the required runs did not finish")
+		}
+		// The push of the batch branch starts the required runs. Testing began at
+		// Deadline-BatchTimeout.
+		if obs.Runs == RunNone && obs.Now.After(rec.Deadline.Add(cfg.StartLimit-cfg.BatchTimeout)) {
+			return undecided(rec, obs, "no required run started on the batch branch")
+		}
+		return rec, Effect{}, "testing"
+
+	case Replaying:
+		if v := obs.Verdict; v != nil {
+			switch v.Kind {
+			case VerdictMerge:
+				return publishing(rec, obs, cfg), Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "replay found no culprit"
+			case VerdictCulprit:
+				if isMember(rec, v.Culprit) {
+					exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
+					return idle(rec), Effect{}, "culprit"
+				}
+			}
+			return undecided(rec, obs, "the replay did not identify a culprit")
+		}
+		if obs.Now.After(rec.Deadline) || obs.Replay == RunPassed || obs.Replay == RunFailed {
+			return undecided(rec, obs, "the replay finished without a verdict")
+		}
+		if obs.Replay == RunNone {
+			return rec, replay(rec), "starting replay"
+		}
+		return rec, Effect{}, "replaying"
+
+	case Publishing:
+		if obs.Main == rec.Head {
+			exclude(&rec, obs, "merged", ids(rec.Members)...)
+			return idle(rec), Effect{}, "merged"
+		}
+		if obs.Now.After(rec.Deadline) {
+			return undecided(rec, obs, "main could not be moved to the tested commit")
+		}
+		return rec, Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "publishing"
+	}
+	return idle(rec), Effect{}, "unknown phase " + string(rec.Phase)
+}
+
+// moved reports why a batch can no longer be published as tested.
+func moved(rec Record, obs Observation) string {
+	if rec.Phase == Publishing && obs.Main == rec.Head {
+		return ""
+	}
+	if obs.Main != rec.Base {
+		return "main moved"
+	}
+	for _, m := range rec.Members {
+		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == m.ID && c.Head == m.Head }) {
+			return "a member changed"
+		}
+	}
+	return ""
+}
+
+// undecided excludes every member that is still at its tested head.
+func undecided(rec Record, obs Observation, why string) (Record, Effect, string) {
+	exclude(&rec, obs, why, ids(rec.Members)...)
+	return idle(rec), Effect{}, why
+}
+
+func publishing(rec Record, obs Observation, cfg Config) Record {
+	rec.Phase, rec.Deadline = Publishing, obs.Now.Add(cfg.PublishLimit)
+	return rec
+}
+
+func idle(rec Record) Record {
+	return Record{Version: Version, Phase: Idle, Excluded: rec.Excluded}
+}
+
+func replay(rec Record) Effect {
+	return Effect{Kind: StartReplay, Key: rec.Key, Head: rec.Head, Commits: append([]string{rec.Base}, rec.Commits...)}
+}
+
+func build(rec Record) Effect {
+	return Effect{Kind: DoBuild, Base: rec.Base, Members: rec.Members, Key: rec.Key}
+}
+
+// exclude keeps members out of batches while they stay at the head the batch tested. A
+// member pushed since then is left in: its new commits have not been tested.
+func exclude(rec *Record, obs Observation, reason string, idsToExclude ...int) {
+	if rec.Excluded == nil {
+		rec.Excluded = map[int]Exclusion{}
+	}
+	for _, id := range idsToExclude {
+		for _, m := range rec.Members {
+			if m.ID == id && slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == m.Head }) {
+				rec.Excluded[id] = Exclusion{Head: m.Head, At: obs.Now, Reason: reason}
+			}
+		}
+	}
+}
+
+// prune lifts exclusions whose PR left the labelled set, moved its head or was relabelled.
+func prune(rec *Record, obs Observation) {
+	for id, ex := range rec.Excluded {
+		i := slices.IndexFunc(obs.Changes, func(c Change) bool { return c.ID == id })
+		if i < 0 || obs.Changes[i].Head != ex.Head || obs.Changes[i].LabelledAt.After(ex.At) {
+			delete(rec.Excluded, id)
+		}
+	}
+}
+
+func candidates(rec Record, obs Observation, cfg Config) []Member {
+	var ready []Change
+	for _, c := range obs.Changes {
+		if _, out := rec.Excluded[c.ID]; c.Ready && !out {
+			ready = append(ready, c)
+		}
+	}
+	slices.SortFunc(ready, func(a, b Change) int {
+		return cmp.Or(a.LabelledAt.Compare(b.LabelledAt), cmp.Compare(a.ID, b.ID))
+	})
+	var members []Member
+	for _, c := range ready[:min(len(ready), max(cfg.MaxBatch, 0))] {
+		members = append(members, Member{ID: c.ID, Head: c.Head})
+	}
+	return members
+}
+
+// isMember is the check every result that names a change must pass: a result that names
+// no member of the batch cannot remove anything from the queue, so it is undecided.
+func isMember(rec Record, id int) bool {
+	return slices.ContainsFunc(rec.Members, func(m Member) bool { return m.ID == id })
+}
+
+func ids(members []Member) []int {
+	var out []int
+	for _, m := range members {
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+func clone(rec Record) Record {
+	rec.Members = slices.Clone(rec.Members)
+	rec.Commits = slices.Clone(rec.Commits)
+	excluded := make(map[int]Exclusion, len(rec.Excluded))
+	for k, v := range rec.Excluded {
+		excluded[k] = v
+	}
+	rec.Excluded = excluded
+	return rec
+}
+
+// BatchBranch is the branch a batch with this key is pushed to.
+func BatchBranch(key string) string { return "mq/batch-" + key[:16] }
+
+// BatchKey hashes main, each member's id and head in batch order, and the time the batch was
+// started. The time makes every attempt a new key, so a batch tried again after an exclusion is
+// lifted gets new commits and is tested again rather than judged by the earlier attempt's runs.
+func BatchKey(base string, members []Member, started time.Time) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%d:%s", started.UTC().Format(time.RFC3339Nano), len(base), base)
+	for _, m := range members {
+		fmt.Fprintf(h, "%d:%d:%s", m.ID, len(m.Head), m.Head)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type TestResult string
+
+const (
+	Pass   TestResult = "pass"
+	Fail   TestResult = "fail"
+	Absent TestResult = "absent"
+)
+
+// Judge returns the verdict from the replay. tests are the failing test ids of every failed
+// required job; a job that reported no test ids is one id, the whole job. slots[k] holds
+// the results at main plus the first k members; a nil slot never reported. mainFailed says
+// whether main's own required runs failed.
+//
+// Per test: failing at main means main already had the failure, and passing everywhere
+// means it is flaky; neither blames a member. A test failing at main while main's own runs
+// did not fail says the rerun is unreliable, so it is undecided. Otherwise the test must fail from its first
+// failing slot onward, and that slot's member is a suspect. The culprit is the earliest
+// suspect. Anything that cannot be read this way is undecided.
+func Judge(tests []string, slots []map[string]TestResult, members []Member, mainFailed bool) Verdict {
+	verdict := Verdict{Kind: VerdictUndecided, Tests: tests}
+	if len(tests) == 0 || len(slots) != len(members)+1 || slices.ContainsFunc(slots, func(s map[string]TestResult) bool { return s == nil }) {
+		return verdict
+	}
+	culprit := len(slots)
+	for _, test := range tests {
+		if r := slots[len(slots)-1][test]; r != Pass && r != Fail {
+			return verdict
+		}
+		if slots[0][test] == Fail {
+			if !mainFailed {
+				return verdict
+			}
+			continue
+		}
+		first := slices.IndexFunc(slots, func(s map[string]TestResult) bool { return s[test] == Fail })
+		if first < 0 {
+			continue
+		}
+		for _, s := range slots[first:] {
+			if s[test] != Fail {
+				return verdict
+			}
+		}
+		culprit = min(culprit, first)
+	}
+	if culprit == len(slots) {
+		return Verdict{Kind: VerdictMerge, Tests: tests}
+	}
+	return Verdict{Kind: VerdictCulprit, Culprit: members[culprit-1].ID, Tests: tests}
+}

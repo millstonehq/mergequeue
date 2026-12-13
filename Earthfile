@@ -27,7 +27,8 @@ build:
     FROM +source --SRC_PATH=$SRC_PATH
     ARG TARGETARCH
     ARG GOARCH=$TARGETARCH
-    RUN CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath -ldflags="-s -w" -o /out/mq ./cmd/mq
+    ARG version=dev
+    RUN CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath -ldflags="-s -w -X main.version=$version" -o /out/mq ./cmd/mq
     SAVE ARTIFACT /out/mq
 
 image:
@@ -35,10 +36,10 @@ image:
     ARG TARGETARCH
     FROM --platform=$TARGETPLATFORM gcr.io/distroless/static:nonroot
     ARG SRC_PATH=.
-    COPY (+build/mq --SRC_PATH=$SRC_PATH --GOARCH=$TARGETARCH) /mq
+    ARG tag=latest
+    COPY (+build/mq --SRC_PATH=$SRC_PATH --GOARCH=$TARGETARCH --version=$tag) /mq
     ENTRYPOINT ["/mq"]
 
-    ARG tag=latest
     SAVE IMAGE --push ghcr.io/millstonehq/mergequeue:$tag ghcr.io/millstonehq/mergequeue:main
 
 publish:

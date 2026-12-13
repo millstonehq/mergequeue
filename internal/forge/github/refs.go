@@ -1,0 +1,294 @@
+package github
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	gh "github.com/google/go-github/v93/github"
+
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
+)
+
+const (
+	stateBranch = "mq/state"
+	recordFile  = "record.json"
+	batchPrefix = "mq/batch-"
+	tmpPrefix   = "mq/tmp-"
+	keyTrailer  = "mq-batch: "
+)
+
+// GitHub's 422 messages for a non-force update that is not a fast-forward, a create of a ref
+// that exists, and an update or delete of a ref that does not.
+const (
+	notFastForward = "not a fast forward"
+	alreadyExists  = "already exists"
+	doesNotExist   = "does not exist"
+)
+
+func (f *Forge) ReadRecord(ctx context.Context) ([]byte, string, error) {
+	commit, err := f.head(ctx, stateBranch)
+	if err != nil || commit == "" {
+		return nil, "", err
+	}
+	file, _, _, err := f.api.Repositories.GetContents(ctx, f.owner, f.repo, recordFile, &gh.RepositoryContentGetOptions{Ref: commit})
+	if err != nil {
+		return nil, "", err
+	}
+	if file == nil {
+		return nil, "", fmt.Errorf("%s on %s is not a file", recordFile, stateBranch)
+	}
+	content, err := file.GetContent()
+	if err != nil {
+		return nil, "", err
+	}
+	return []byte(content), commit, nil
+}
+
+func (f *Forge) WriteRecord(ctx context.Context, data []byte, prev, message string) (string, error) {
+	blob, _, err := f.push.Git.CreateBlob(ctx, f.owner, f.repo, gh.Blob{
+		Content: base64.StdEncoding.EncodeToString(data), Encoding: gh.Ptr("base64"),
+	})
+	if err != nil {
+		return "", err
+	}
+	tree, _, err := f.push.Git.CreateTree(ctx, f.owner, f.repo, "", []*gh.TreeEntry{{
+		Path: gh.Ptr(recordFile), Mode: gh.Ptr("100644"), Type: gh.Ptr("blob"), SHA: blob.SHA,
+	}})
+	if err != nil {
+		return "", err
+	}
+	var parents []string
+	if prev != "" {
+		parents = []string{prev}
+	}
+	commit, err := f.commit(ctx, tree.GetSHA(), parents, message)
+	if err != nil {
+		return "", err
+	}
+	if prev == "" {
+		_, resp, err := f.push.Git.CreateRef(ctx, f.owner, f.repo, gh.CreateRef{Ref: "refs/heads/" + stateBranch, SHA: commit})
+		if refused(resp, err, alreadyExists) {
+			return "", forge.ErrNotFastForward
+		}
+		return commit, err
+	}
+	_, resp, err := f.push.Git.UpdateRef(ctx, f.owner, f.repo, "heads/"+stateBranch, gh.UpdateRef{SHA: commit, Force: gh.Ptr(false)})
+	if refused(resp, err, notFastForward, doesNotExist) {
+		return "", forge.ErrNotFastForward
+	}
+	return commit, err
+}
+
+func (f *Forge) commit(ctx context.Context, tree string, parents []string, message string) (string, error) {
+	c := gh.Commit{Message: gh.Ptr(message), Tree: &gh.Tree{SHA: gh.Ptr(tree)}}
+	for _, p := range parents {
+		c.Parents = append(c.Parents, &gh.Commit{SHA: gh.Ptr(p)})
+	}
+	created, _, err := f.push.Git.CreateCommit(ctx, f.owner, f.repo, c, nil)
+	if err != nil {
+		return "", err
+	}
+	if created.GetSHA() == "" {
+		return "", fmt.Errorf("GitHub returned no commit id")
+	}
+	return created.GetSHA(), nil
+}
+
+func (f *Forge) FastForward(ctx context.Context, base, head string) error {
+	_, resp, err := f.push.Git.UpdateRef(ctx, f.owner, f.repo, "heads/"+f.cfg.BaseBranch, gh.UpdateRef{SHA: head, Force: gh.Ptr(false)})
+	if !refused(resp, err, notFastForward) {
+		return err
+	}
+	current, readErr := f.head(ctx, f.cfg.BaseBranch)
+	if readErr == nil && current == head {
+		return nil
+	}
+	return forge.ErrNotFastForward
+}
+
+// setBranch points branch at sha, creating it or moving it with force. The queue owns
+// every branch it calls this for.
+func (f *Forge) setBranch(ctx context.Context, branch, sha string) error {
+	_, resp, err := f.push.Git.CreateRef(ctx, f.owner, f.repo, gh.CreateRef{Ref: "refs/heads/" + branch, SHA: sha})
+	if !refused(resp, err, alreadyExists) {
+		return err
+	}
+	_, _, err = f.push.Git.UpdateRef(ctx, f.owner, f.repo, "heads/"+branch, gh.UpdateRef{SHA: sha, Force: gh.Ptr(true)})
+	return err
+}
+
+func (f *Forge) deleteBranch(ctx context.Context, branch string) error {
+	resp, err := f.push.Git.DeleteRef(ctx, f.owner, f.repo, "heads/"+branch)
+	if status(resp) == http.StatusNotFound || refused(resp, err, doesNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (f *Forge) DeleteBranches(ctx context.Context, keep string) error {
+	keep = strings.TrimPrefix(keep, "refs/heads/")
+	var errs []error
+	for _, prefix := range []string{batchPrefix, tmpPrefix} {
+		refs, _, err := f.api.Git.ListMatchingRefs(ctx, f.owner, f.repo, "heads/"+prefix)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, ref := range refs {
+			name := strings.TrimPrefix(ref.GetRef(), "refs/heads/")
+			if name == keep || !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			if err := f.deleteBranch(ctx, name); err != nil {
+				errs = append(errs, fmt.Errorf("delete %s: %w", name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []machine.Member, method forge.MergeMethod) (machine.Build, error) {
+	if len(members) == 0 || len(key) < 16 || base == "" {
+		return machine.Build{}, fmt.Errorf("a batch needs a key, a base and at least one member")
+	}
+	if method != forge.Merge && method != forge.Squash {
+		return machine.Build{}, fmt.Errorf("unknown merge method %q", method)
+	}
+	branch := machine.BatchBranch(key)
+	if existing, ok, err := f.existingBuild(ctx, branch, key, base, len(members)); err != nil || ok {
+		return existing, err
+	}
+
+	// Each member is merged on a scratch branch only to have GitHub compute the merged tree;
+	// the batch commit is then made from that tree, so its message and parents are the
+	// queue's own.
+	tmp := tmpPrefix + key[:16]
+	if err := f.setBranch(ctx, tmp, base); err != nil {
+		return machine.Build{}, err
+	}
+	// A scratch branch left behind by a failed delete is removed by DeleteBranches.
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		f.deleteBranch(cleanup, tmp)
+	}()
+
+	tip := base
+	var commits []string
+	for _, m := range members {
+		merged, resp, err := f.push.Repositories.Merge(ctx, f.owner, f.repo, gh.RepositoryMergeRequest{Base: tmp, Head: m.Head})
+		if status(resp) == http.StatusConflict {
+			return machine.Build{Conflict: m.ID}, nil
+		}
+		if err != nil {
+			return machine.Build{}, fmt.Errorf("merge #%d: %w", m.ID, err)
+		}
+		tree := merged.GetCommit().GetTree().GetSHA()
+		if status(resp) == http.StatusNoContent {
+			// The tip already contains the member's head: its tree is unchanged.
+			current, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, tip)
+			if err != nil {
+				return machine.Build{}, err
+			}
+			tree = current.GetTree().GetSHA()
+		}
+		if tree == "" {
+			return machine.Build{}, fmt.Errorf("GitHub returned no tree merging #%d", m.ID)
+		}
+		pr, _, err := f.api.PullRequests.Get(ctx, f.owner, f.repo, m.ID)
+		if err != nil {
+			return machine.Build{}, err
+		}
+		// Every commit carries the key, so a build under a new key never reproduces an
+		// earlier build's commits, and results keyed on a commit cannot carry over.
+		message, parents := commitFor(method, m, pr, tip)
+		sha, err := f.commit(ctx, tree, parents, withTrailer(message, keyTrailer+key))
+		if err != nil {
+			return machine.Build{}, err
+		}
+		if _, _, err := f.push.Git.UpdateRef(ctx, f.owner, f.repo, "heads/"+tmp, gh.UpdateRef{SHA: sha, Force: gh.Ptr(true)}); err != nil {
+			return machine.Build{}, err
+		}
+		tip = sha
+		commits = append(commits, sha)
+	}
+	if err := f.setBranch(ctx, branch, tip); err != nil {
+		return machine.Build{}, err
+	}
+	return machine.Build{Head: tip, Commits: commits}, nil
+}
+
+// commitFor returns the message and parents of member m's batch commit on top of tip.
+func commitFor(method forge.MergeMethod, m machine.Member, pr *gh.PullRequest, tip string) (string, []string) {
+	if method == forge.Merge {
+		return fmt.Sprintf("Merge #%d: %s", m.ID, pr.GetTitle()), []string{tip, m.Head}
+	}
+	message := fmt.Sprintf("%s (#%d)", pr.GetTitle(), m.ID)
+	// The description rides along, as on a squash merge, so checks that read the batch's
+	// commit messages see what the author declared there.
+	if body := strings.TrimSpace(strings.ReplaceAll(pr.GetBody(), "\r\n", "\n")); body != "" {
+		message += "\n\n" + body
+	}
+	return message, []string{tip}
+}
+
+// withTrailer adds trailer to the message's trailer block, starting one if the last
+// paragraph is not already a block of trailers.
+func withTrailer(message, trailer string) string {
+	message = strings.TrimRight(message, "\n")
+	paragraphs := strings.Split(message, "\n\n")
+	if len(paragraphs) > 1 && isTrailerBlock(paragraphs[len(paragraphs)-1]) {
+		return message + "\n" + trailer
+	}
+	return message + "\n\n" + trailer
+}
+
+func isTrailerBlock(paragraph string) bool {
+	for line := range strings.SplitSeq(paragraph, "\n") {
+		token, _, ok := strings.Cut(line, ": ")
+		if !ok || token == "" || strings.ContainsAny(token, " \t") {
+			return false
+		}
+	}
+	return true
+}
+
+func hasTrailer(message, trailer string) bool {
+	paragraphs := strings.Split(strings.TrimRight(message, "\n"), "\n\n")
+	return slices.Contains(strings.Split(paragraphs[len(paragraphs)-1], "\n"), trailer)
+}
+
+// existingBuild returns the build on branch when its first-parent chain reaches base after
+// exactly n commits that each carry key's trailer. Any other branch is foreign and is
+// rebuilt.
+func (f *Forge) existingBuild(ctx context.Context, branch, key, base string, n int) (machine.Build, bool, error) {
+	head, err := f.head(ctx, branch)
+	if err != nil || head == "" {
+		return machine.Build{}, false, err
+	}
+	commits := make([]string, 0, n)
+	sha := head
+	for range n {
+		c, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, sha)
+		if err != nil {
+			return machine.Build{}, false, err
+		}
+		if !hasTrailer(c.GetMessage(), keyTrailer+key) || len(c.Parents) == 0 {
+			return machine.Build{}, false, nil
+		}
+		commits = append(commits, sha)
+		sha = c.Parents[0].GetSHA()
+	}
+	if sha != base {
+		return machine.Build{}, false, nil
+	}
+	slices.Reverse(commits)
+	return machine.Build{Head: head, Commits: commits}, true, nil
+}

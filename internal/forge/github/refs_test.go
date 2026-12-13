@@ -1,0 +1,310 @@
+package github
+
+import (
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
+)
+
+func TestRecord(t *testing.T) {
+	fake := newFake(t)
+	f := fake.forge(t)
+	ctx := t.Context()
+
+	data, commit, err := f.ReadRecord(ctx)
+	if err != nil || data != nil || commit != "" {
+		t.Fatalf("no branch: ReadRecord = %q, %q, %v", data, commit, err)
+	}
+	first, err := f.WriteRecord(ctx, []byte(`{"version":1}`), "", "idle (mq v1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := fake.get(first); len(c.Parents) != 0 || c.Message != "idle (mq v1)" {
+		t.Fatalf("first record commit %+v", c)
+	}
+	second, err := f.WriteRecord(ctx, []byte(`{"version":1,"phase":"building"}`), first, "build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := fake.get(second); !slices.Equal(c.Parents, []string{first}) {
+		t.Fatalf("second record commit parents %v", c.Parents)
+	}
+	if entries := fake.trees[fake.get(second).Tree]; len(entries) != 1 || entries["record.json"] == "" {
+		t.Fatalf("record tree %v", entries)
+	}
+	data, commit, err = f.ReadRecord(ctx)
+	if err != nil || string(data) != `{"version":1,"phase":"building"}` || commit != second {
+		t.Fatalf("ReadRecord = %q, %q, %v", data, commit, err)
+	}
+
+	// Another tick created the branch first.
+	if _, err := f.WriteRecord(ctx, []byte(`{}`), "", "init"); !errors.Is(err, forge.ErrNotFastForward) {
+		t.Fatalf("create over an existing branch: %v", err)
+	}
+	// Another tick moved the branch past first.
+	if _, err := f.WriteRecord(ctx, []byte(`{}`), first, "stale"); !errors.Is(err, forge.ErrNotFastForward) {
+		t.Fatalf("write from a stale parent: %v", err)
+	}
+	if fake.ref("heads/mq/state") != second {
+		t.Fatal("a refused write moved mq/state")
+	}
+}
+
+func TestFastForward(t *testing.T) {
+	fake := newFake(t)
+	base := fake.commit("base", "t0")
+	head := fake.commit("batch", "t1", base)
+	other := fake.commit("pushed to main", "t2", base)
+	fake.setRef("heads/main", base)
+	f := fake.forge(t)
+	ctx := t.Context()
+
+	if err := f.FastForward(ctx, base, head); err != nil {
+		t.Fatal(err)
+	}
+	if fake.ref("heads/main") != head {
+		t.Fatal("main did not move")
+	}
+	if err := f.FastForward(ctx, base, head); err != nil {
+		t.Fatalf("repeating a landed fast-forward: %v", err)
+	}
+
+	// GitHub refuses the update, but main already is the head: another tick landed it.
+	fake.refuseFF["heads/main"] = true
+	if err := f.FastForward(ctx, base, head); err != nil {
+		t.Fatalf("refused while main equals head: %v", err)
+	}
+	delete(fake.refuseFF, "heads/main")
+
+	// A person pushed to main.
+	fake.setRef("heads/main", other)
+	if err := f.FastForward(ctx, base, head); !errors.Is(err, forge.ErrNotFastForward) {
+		t.Fatalf("main moved: %v", err)
+	}
+	if fake.ref("heads/main") != other {
+		t.Fatal("a refused fast-forward moved main")
+	}
+}
+
+type batchRepo struct {
+	fake    *fakeGitHub
+	f       *Forge
+	base    string
+	members []machine.Member
+	key     string
+}
+
+func newBatchRepo(t *testing.T) batchRepo {
+	fake := newFake(t)
+	root := fake.commit("root", "t0")
+	base := fake.commit("main", "t1", root)
+	fake.setRef("heads/main", base)
+	one := fake.commit("one", "t2", root)
+	two := fake.commit("two", "t3", base)
+	fake.pulls[1] = &fakePull{Number: 1, Title: "Add one", Body: "Why one.\r\n\r\nCo-authored-by: A <a@example.com>\r\n", Head: one, Base: "main", State: "open"}
+	fake.pulls[2] = &fakePull{Number: 2, Title: "Add two", Body: "", Head: two, Base: "main", State: "open"}
+	members := []machine.Member{{ID: 1, Head: one}, {ID: 2, Head: two}}
+	return batchRepo{fake: fake, f: fake.forge(t), base: base, members: members, key: machine.BatchKey(base, members, attempt1)}
+}
+
+func (b batchRepo) build(t *testing.T, method forge.MergeMethod) machine.Build {
+	t.Helper()
+	build, err := b.f.BuildBatch(t.Context(), b.key, b.base, b.members, method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return build
+}
+
+// checkBuilt checks what every build must leave: the batch branch at the head, one commit
+// per member chained on base, and no scratch branch.
+func (b batchRepo) checkBuilt(t *testing.T, build machine.Build) {
+	t.Helper()
+	if build.Conflict != 0 || len(build.Commits) != len(b.members) || build.Commits[len(build.Commits)-1] != build.Head {
+		t.Fatalf("build %+v", build)
+	}
+	if got := b.fake.ref("heads/" + machine.BatchBranch(b.key)); got != build.Head {
+		t.Fatalf("%s at %s, want %s", machine.BatchBranch(b.key), got, build.Head)
+	}
+	if got := b.fake.ref("heads/mq/tmp-" + b.key[:16]); got != "" {
+		t.Fatal("the scratch branch was left behind")
+	}
+	prev := b.base
+	for _, c := range build.Commits {
+		if got := b.fake.get(c).Parents[0]; got != prev {
+			t.Fatalf("commit %s has first parent %s, want %s", c, got, prev)
+		}
+		prev = c
+	}
+}
+
+func TestBuildBatchSquash(t *testing.T) {
+	b := newBatchRepo(t)
+	build := b.build(t, forge.Squash)
+	b.checkBuilt(t, build)
+
+	first, second := b.fake.get(build.Commits[0]), b.fake.get(build.Commits[1])
+	if want := "Add one (#1)\n\nWhy one.\n\nCo-authored-by: A <a@example.com>\nmq-batch: " + b.key; first.Message != want {
+		t.Errorf("first message %q, want %q", first.Message, want)
+	}
+	if want := "Add two (#2)\n\nmq-batch: " + b.key; second.Message != want {
+		t.Errorf("last message %q, want %q", second.Message, want)
+	}
+	if len(first.Parents) != 1 || len(second.Parents) != 1 {
+		t.Errorf("squash commits have parents %v and %v", first.Parents, second.Parents)
+	}
+	// The tree is the one GitHub computed merging the member onto the tip.
+	if first.Tree != "tree(t1+"+b.members[0].Head+")" {
+		t.Errorf("first tree %s", first.Tree)
+	}
+	// Member 2's head is a child of base, so merging it onto the first commit is a merge.
+	if second.Tree != "tree("+first.Tree+"+"+b.members[1].Head+")" {
+		t.Errorf("second tree %s", second.Tree)
+	}
+}
+
+func TestBuildBatchMerge(t *testing.T) {
+	b := newBatchRepo(t)
+	build := b.build(t, forge.Merge)
+	b.checkBuilt(t, build)
+
+	first, second := b.fake.get(build.Commits[0]), b.fake.get(build.Commits[1])
+	if !slices.Equal(first.Parents, []string{b.base, b.members[0].Head}) || !slices.Equal(second.Parents, []string{build.Commits[0], b.members[1].Head}) {
+		t.Errorf("merge parents %v and %v", first.Parents, second.Parents)
+	}
+	if first.Message != "Merge #1: Add one\n\nmq-batch: "+b.key || second.Message != "Merge #2: Add two\n\nmq-batch: "+b.key {
+		t.Errorf("messages %q and %q", first.Message, second.Message)
+	}
+}
+
+func TestBuildBatchMemberAlreadyInBase(t *testing.T) {
+	b := newBatchRepo(t)
+	root := b.fake.get(b.base).Parents[0]
+	b.members = []machine.Member{{ID: 1, Head: root}}
+	b.key = machine.BatchKey(b.base, b.members, attempt1)
+	build := b.build(t, forge.Squash)
+	b.checkBuilt(t, build)
+	// GitHub answers 204 when there is nothing to merge; the commit keeps base's tree.
+	if tree := b.fake.get(build.Head).Tree; tree != "t1" {
+		t.Fatalf("tree %s, want base's t1", tree)
+	}
+}
+
+// A new key over the same base and members makes new commits throughout, so nothing
+// keyed on a commit (runs, replays) is shared between attempts.
+var attempt1 = time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+func TestBuildBatchKeyMakesNewCommits(t *testing.T) {
+	for _, method := range []forge.MergeMethod{forge.Squash, forge.Merge} {
+		t.Run(string(method), func(t *testing.T) {
+			b := newBatchRepo(t)
+			first := b.build(t, method)
+			b.checkBuilt(t, first)
+			b.key = machine.BatchKey(b.base, b.members, attempt1.Add(time.Minute))
+			second := b.build(t, method)
+			b.checkBuilt(t, second)
+
+			for _, build := range []struct {
+				machine.Build
+				key string
+			}{{first, machine.BatchKey(b.base, b.members, attempt1)}, {second, b.key}} {
+				for _, c := range build.Commits {
+					if !hasTrailer(b.fake.get(c).Message, "mq-batch: "+build.key) {
+						t.Errorf("commit %s lacks the trailer for %s: %q", c, build.key, b.fake.get(c).Message)
+					}
+				}
+			}
+			for i := range first.Commits {
+				if first.Commits[i] == second.Commits[i] {
+					t.Errorf("commit %d is %s under both keys", i, first.Commits[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBuildBatchReturnsExistingBuild(t *testing.T) {
+	b := newBatchRepo(t)
+	built := b.build(t, forge.Squash)
+	writes := len(b.fake.writes())
+
+	again := b.build(t, forge.Squash)
+	if again.Head != built.Head || !slices.Equal(again.Commits, built.Commits) {
+		t.Fatalf("second build %+v, first %+v", again, built)
+	}
+	if n := len(b.fake.writes()); n != writes {
+		t.Fatalf("returning the existing build wrote %d times", n-writes)
+	}
+}
+
+func TestBuildBatchRebuildsForeignBranch(t *testing.T) {
+	for name, message := range map[string]func(key string) string{
+		"no trailer":           func(string) string { return "someone else's commit" },
+		"trailer, short chain": func(key string) string { return "one commit\n\nmq-batch: " + key },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBatchRepo(t)
+			foreign := b.fake.commit(message(b.key), "tx", b.base)
+			b.fake.setRef("heads/"+machine.BatchBranch(b.key), foreign)
+
+			build := b.build(t, forge.Squash)
+			if build.Head == foreign {
+				t.Fatal("returned the foreign branch")
+			}
+			b.checkBuilt(t, build)
+		})
+	}
+}
+
+func TestBuildBatchConflict(t *testing.T) {
+	b := newBatchRepo(t)
+	b.fake.conflicts[b.members[1].Head] = true
+	refs := map[string]string{}
+	for name, sha := range b.fake.refs {
+		refs[name] = sha
+	}
+
+	build := b.build(t, forge.Squash)
+	if build.Conflict != 2 || build.Head != "" || build.Commits != nil {
+		t.Fatalf("build %+v, want a conflict on #2", build)
+	}
+	if len(b.fake.refs) != len(refs) {
+		t.Fatalf("refs after a conflict %v, before %v", b.fake.refs, refs)
+	}
+	for name, sha := range refs {
+		if b.fake.refs[name] != sha {
+			t.Fatalf("%s moved", name)
+		}
+	}
+	for _, w := range b.fake.writes() {
+		if w.Method == http.MethodPost && strings.HasSuffix(w.Template, "/git/refs") && !strings.Contains(w.Body["ref"].(string), "mq/tmp-") {
+			t.Fatalf("a conflict pushed %v", w.Body["ref"])
+		}
+	}
+}
+
+func TestTrailers(t *testing.T) {
+	for _, c := range []struct{ message, want string }{
+		{"Title", "Title\n\nmq-batch: k"},
+		{"Title\n\nBody text.", "Title\n\nBody text.\n\nmq-batch: k"},
+		{"Title\n\nBody.\n\nCo-authored-by: A <a@example.com>", "Title\n\nBody.\n\nCo-authored-by: A <a@example.com>\nmq-batch: k"},
+		{"Fix: a thing", "Fix: a thing\n\nmq-batch: k"},
+	} {
+		got := withTrailer(c.message, "mq-batch: k")
+		if got != c.want {
+			t.Errorf("withTrailer(%q) = %q, want %q", c.message, got, c.want)
+		}
+		if !hasTrailer(got, "mq-batch: k") {
+			t.Errorf("hasTrailer(%q) = false", got)
+		}
+	}
+	if hasTrailer("Title\n\nmq-batch: k\n\nMore text", "mq-batch: k") {
+		t.Error("a key outside the last paragraph counted")
+	}
+}

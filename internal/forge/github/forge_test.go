@@ -1,310 +1,225 @@
 package github
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/millstonehq/mergequeue/internal/core"
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-const testRepo = "/repos/example/project"
-
-func fixture(t *testing.T, name string) []byte {
-	t.Helper()
-	data, err := os.ReadFile("testdata/" + name + ".json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
-func testForge(t *testing.T, handler http.HandlerFunc) *Forge {
-	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	f, err := New(ForgeConfig{
-		Config:     Config{Repository: "example/project", BaseURL: srv.URL, Token: "test-token", PushToken: "push-token", HTTPClient: srv.Client()},
-		BaseBranch: "main", Label: "queue", RequiredChecks: []string{"unit", "lint"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return f
+func passing(name string, id int) map[string]any {
+	return map[string]any{"id": id, "name": name, "status": "completed", "conclusion": "success"}
 }
 
 func TestChanges(t *testing.T) {
-	var checks map[string]json.RawMessage
-	if err := json.Unmarshal(fixture(t, "checks"), &checks); err != nil {
-		t.Fatal(err)
+	fake := newFake(t)
+	fake.pageSize = 2
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	add := func(n int, labels []string, events ...map[string]any) {
+		fake.pulls[n] = &fakePull{Number: n, Title: "PR", Head: "head" + string(rune('0'+n)), Base: "main", State: "open", Labels: labels, Events: events}
 	}
-	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-		expectBearer(t, r, "test-token")
-		switch p := strings.TrimPrefix(r.URL.Path, testRepo); {
-		case p == "/pulls":
-			if r.URL.Query().Get("state") != "open" || r.URL.Query().Get("base") != "main" {
-				t.Errorf("unexpected pull filters: %s", r.URL)
-			}
-			if r.URL.Query().Get("page") == "2" {
-				w.Write(fixture(t, "pulls-next"))
-			} else {
-				w.Header().Set("Link", "<"+testRepo+"/pulls?state=open&base=main&page=2>; rel=\"next\"")
-				w.Write(fixture(t, "pulls"))
-			}
-		case strings.HasSuffix(p, "/timeline"):
-			w.Write(fixture(t, "timeline"))
-		case strings.HasSuffix(p, "/check-runs"):
-			parts := strings.Split(p, "/")
-			if data, ok := checks[parts[2]]; ok {
-				w.Write(data)
-			} else {
-				t.Errorf("unexpected check head in %s", p)
-			}
-		case strings.HasSuffix(p, "/statuses"):
-			w.Write(fixture(t, "statuses"))
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.NotFound(w, r)
-		}
-	})
-	got, err := f.Changes(t.Context())
+	// 1: relabelled; the newer labeled event counts, not the other label's.
+	add(1, []string{"queue"}, labeled("queue", t0), labeled("queue", t0.Add(time.Hour)), labeled("other", t0.Add(2*time.Hour)))
+	// 2: its check runs cannot be read.
+	add(2, []string{"queue", "other"}, labeled("queue", t0))
+	// 3: not labelled.
+	add(3, nil)
+	// 4: lint failed, then a rerun passed; unit is a commit status.
+	add(4, []string{"queue"}, labeled("queue", t0))
+	// 5: unit's newest status failed.
+	add(5, []string{"queue"}, labeled("queue", t0))
+	// 6: labelled, but the label event cannot be found.
+	add(6, []string{"queue"})
+	fake.pulls[7] = &fakePull{Number: 7, Head: "head7", Base: "release", State: "open", Labels: []string{"queue"}}
+
+	fake.checkRuns["head1"] = []map[string]any{passing("lint", 1), passing("unit", 2)}
+	fake.failReads["head2"] = true
+	fake.checkRuns["head4"] = []map[string]any{
+		{"id": 3, "name": "lint", "status": "completed", "conclusion": "failure"},
+		{"id": 9, "name": "lint", "status": "completed", "conclusion": "skipped"},
+	}
+	fake.statuses["head4"] = []map[string]any{{"context": "unit", "state": "success"}}
+	fake.checkRuns["head5"] = []map[string]any{passing("lint", 4)}
+	fake.statuses["head5"] = []map[string]any{{"context": "unit", "state": "failure"}, {"context": "unit", "state": "success"}}
+	fake.checkRuns["head6"] = []map[string]any{passing("lint", 5), passing("unit", 6)}
+
+	got, err := fake.forge(t, "lint", "unit").Changes(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	labelled := time.Date(2026, 1, 1, 12, 2, 0, 0, time.UTC)
-	want := []core.Change{
-		{ID: 1, Head: "red", LabelledAt: labelled},
-		{ID: 2, Head: "missing", LabelledAt: labelled},
-		{ID: 3, Head: "skipped", LabelledAt: labelled, Ready: true},
-		{ID: 4, Head: "green", LabelledAt: labelled, Ready: true},
-		{ID: 5, Head: "rerun", LabelledAt: labelled, Ready: true},
-		{ID: 6, Head: "regressed", LabelledAt: labelled},
+	want := map[int]machine.Change{
+		1: {ID: 1, Head: "head1", LabelledAt: t0.Add(time.Hour), Ready: true},
+		2: {ID: 2, Head: "head2", LabelledAt: t0, Ready: false},
+		4: {ID: 4, Head: "head4", LabelledAt: t0, Ready: true},
+		5: {ID: 5, Head: "head5", LabelledAt: t0, Ready: false},
+		6: {ID: 6, Head: "head6", Ready: false},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("changes = %+v, want %+v", got, want)
+	if len(got) != len(want) {
+		t.Fatalf("got %d changes, want %d: %+v", len(got), len(want), got)
+	}
+	for _, c := range got {
+		w, ok := want[c.ID]
+		if !ok || c.Head != w.Head || c.Ready != w.Ready || !c.LabelledAt.Equal(w.LabelledAt) {
+			t.Errorf("got %+v, want %+v", c, w)
+		}
 	}
 }
 
-func TestMergeRefused(t *testing.T) {
-	for _, status := range []int{405, 409, 422} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-				expectBearer(t, r, "push-token")
-				var input map[string]string
-				if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-					t.Error(err)
-				}
-				if r.Method != http.MethodPut || r.URL.Path != testRepo+"/pulls/8/merge" ||
-					input["sha"] != "tested-head" || input["merge_method"] != "squash" {
-					t.Errorf("unexpected merge request %s %s %v", r.Method, r.URL, input)
-				}
-				w.WriteHeader(status)
-				w.Write(fixture(t, "merge-refused"))
-			})
-			merged, reason, err := f.Merge(t.Context(), 8, "tested-head")
-			if err != nil || merged || reason != "Head branch was modified. Review and try the merge again." {
-				t.Fatalf("Merge = %t, %q, %v", merged, reason, err)
-			}
-		})
+func TestComment(t *testing.T) {
+	fake := newFake(t)
+	fake.pulls[1] = &fakePull{Number: 1, State: "open", Comments: []string{"hello", "<!-- mq:excluded abc -->\nRemoved"}}
+	f := fake.forge(t)
+	if err := f.Comment(t.Context(), 1, "<!-- mq:excluded abc -->", "<!-- mq:excluded abc -->\nRemoved again"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(fake.pulls[1].Comments); n != 2 {
+		t.Fatalf("posted a duplicate: %d comments", n)
+	}
+	if err := f.Comment(t.Context(), 1, "<!-- mq:merged def -->", "<!-- mq:merged def -->\nMerged"); err != nil {
+		t.Fatal(err)
+	}
+	if c := fake.pulls[1].Comments; len(c) != 3 || !strings.Contains(c[2], "Merged") {
+		t.Fatalf("comments %q", c)
 	}
 }
 
-func TestRateLimits(t *testing.T) {
-	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	var requests int
-	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != testRepo+"/git/ref/heads/main" || r.Header.Get("Authorization") != "Bearer test-token" {
-			t.Errorf("unexpected base head request %s", r.URL)
-		}
-		requests++
-		switch requests {
-		case 1:
-			w.Header().Set("Retry-After", "2")
-			w.WriteHeader(429)
-		case 2:
-			w.Header().Set("Retry-After", now.Add(3*time.Second).Format(http.TimeFormat))
-			w.WriteHeader(403)
-		default:
-			fmt.Fprint(w, `{"object":{"sha":"base"}}`)
-		}
-	})
-	var slept []time.Duration
-	f.api.now = func() time.Time { return now }
-	f.api.sleep = func(_ context.Context, d time.Duration) error {
-		slept = append(slept, d)
-		return nil
+func TestRemoveLabel(t *testing.T) {
+	fake := newFake(t)
+	fake.pulls[1] = &fakePull{Number: 1, State: "open", Labels: []string{"queue", "other"}}
+	f := fake.forge(t)
+	if err := f.RemoveLabel(t.Context(), 1); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := f.BaseHead(t.Context()); got != "base" || err != nil {
-		t.Fatalf("BaseHead = %q, %v", got, err)
+	if l := fake.pulls[1].Labels; len(l) != 1 || l[0] != "other" {
+		t.Fatalf("labels %q", l)
 	}
-	if !reflect.DeepEqual(slept, []time.Duration{2 * time.Second, 3 * time.Second}) {
-		t.Fatalf("retry delays = %v", slept)
+	// Removed already: GitHub answers 404, and the call succeeds.
+	if err := f.RemoveLabel(t.Context(), 1); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestIssueWritesRepeat(t *testing.T) {
-	var issue string
-	comments := map[string][]string{}
-	hasLabel := true
-	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-		expectBearer(t, r, "test-token")
-		write := func(v any) {
-			if err := json.NewEncoder(w).Encode(v); err != nil {
-				t.Error(err)
-			}
-		}
-		switch path := strings.TrimPrefix(r.URL.Path, testRepo); {
-		case path == "/issues" && r.Method == "GET":
-			list := []map[string]any{
-				{"number": 22, "title": "Flake report", "pull_request": map[string]string{"url": "pull"}},
-				{"number": 23, "title": "Flake report (old)"},
-			}
-			if issue != "" {
-				list = append(list, map[string]any{"number": 24, "title": "Flake report", "body": issue})
-			}
-			write(list)
-		case path == "/issues" && r.Method == "POST":
-			var in struct {
-				Title  string
-				Body   string
-				Labels []string
-			}
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-				t.Error(err)
-			}
-			if issue != "" || in.Title != "Flake report" || !reflect.DeepEqual(in.Labels, []string{"flake"}) {
-				t.Errorf("unexpected issue creation: %+v", in)
-			}
-			issue = in.Body
-			w.WriteHeader(201)
-		case strings.HasSuffix(path, "/comments") && r.Method == "GET":
-			var entries []map[string]string
-			for _, body := range comments[path] {
-				entries = append(entries, map[string]string{"body": body})
-			}
-			write(entries)
-		case strings.HasSuffix(path, "/comments") && r.Method == "POST":
-			var in map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-				t.Error(err)
-			}
-			comments[path] = append(comments[path], in["body"])
-			w.WriteHeader(201)
-		case path == "/issues/10/labels/queue" && r.Method == "DELETE":
-			if !hasLabel {
-				http.NotFound(w, r)
-				return
-			}
-			hasLabel = false
-			w.WriteHeader(204)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-			http.NotFound(w, r)
-		}
-	})
-	for range 2 {
-		if err := f.FileIssue(t.Context(), "Flake report", "First failure", []string{"flake"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.FileIssue(t.Context(), "Flake report", "Second failure", []string{"flake"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Eject(t.Context(), 10, "Merge conflict"); err != nil {
-			t.Fatal(err)
-		}
+func TestClose(t *testing.T) {
+	fake := newFake(t)
+	fake.pulls[1] = &fakePull{Number: 1, State: "open"}
+	if err := fake.forge(t).Close(t.Context(), 1); err != nil {
+		t.Fatal(err)
 	}
-	want := map[string][]string{
-		"/issues/24/comments": {"Second failure"},
-		"/issues/10/comments": {"Merge conflict"},
-	}
-	if issue != "First failure" || hasLabel || !reflect.DeepEqual(comments, want) {
-		t.Fatalf("issue = %q, label = %t, comments = %v", issue, hasLabel, comments)
+	if fake.pulls[1].State != "closed" {
+		t.Fatalf("state %s", fake.pulls[1].State)
 	}
 }
 
-func TestEjectCommentsOnlyAfterRemovingLabel(t *testing.T) {
-	var requests []string
-	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.Method+" "+r.URL.Path)
-		switch len(requests) {
-		case 1:
-			w.WriteHeader(http.StatusNoContent)
-		case 2:
-			w.WriteHeader(http.StatusCreated)
-		case 3:
-			http.NotFound(w, r)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-		}
-	})
-	for range 2 {
-		if err := f.Eject(t.Context(), 8, "Merge conflict"); err != nil {
-			t.Fatal(err)
-		}
+func TestUpsertIssue(t *testing.T) {
+	fake := newFake(t)
+	fake.pulls[1] = &fakePull{Number: 1, Title: "Merge queue", State: "open"} // a PR with the title is not the issue
+	f := fake.forge(t)
+	ctx := t.Context()
+
+	if err := f.UpsertIssue(ctx, "Merge queue", "idle", false); err != nil || len(fake.issues) != 0 {
+		t.Fatalf("closing a missing issue: err %v, issues %d", err, len(fake.issues))
 	}
-	want := []string{
-		"DELETE " + testRepo + "/issues/8/labels/queue",
-		"POST " + testRepo + "/issues/8/comments",
-		"DELETE " + testRepo + "/issues/8/labels/queue",
+	if err := f.UpsertIssue(ctx, "Merge queue", "idle", true); err != nil {
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(requests, want) {
-		t.Fatalf("requests = %v, want %v", requests, want)
+	if len(fake.issues) != 1 || fake.issues[1000].Body != "idle" {
+		t.Fatalf("issues %+v", fake.issues)
+	}
+	before := len(fake.writes())
+	if err := f.UpsertIssue(ctx, "Merge queue", "idle", true); err != nil || len(fake.writes()) != before {
+		t.Fatalf("an unchanged issue was written: err %v", err)
+	}
+	if err := f.UpsertIssue(ctx, "Merge queue", "testing #3", true); err != nil || fake.issues[1000].Body != "testing #3" {
+		t.Fatalf("edit: err %v, issue %+v", err, fake.issues[1000])
+	}
+	if err := f.UpsertIssue(ctx, "Merge queue", "", false); err != nil || fake.issues[1000].State != "closed" {
+		t.Fatalf("close: err %v, issue %+v", err, fake.issues[1000])
 	}
 }
 
-func expectBearer(t *testing.T, r *http.Request, token string) {
-	t.Helper()
-	if got := r.Header.Get("Authorization"); got != "Bearer "+token {
-		t.Errorf("%s %s Authorization = %q, want Bearer %s", r.Method, r.URL.Path, got, token)
+func TestSetStatus(t *testing.T) {
+	fake := newFake(t)
+	long := strings.Repeat("é", 200)
+	if err := fake.forge(t).SetStatus(t.Context(), "abc", forge.Status{State: forge.StatusPending, Description: long, URL: "https://example.com/run/1"}); err != nil {
+		t.Fatal(err)
+	}
+	got := fake.created[0]
+	if got["context"] != "merge queue" || got["state"] != "pending" || got["sha"] != "abc" || got["target_url"] != "https://example.com/run/1" {
+		t.Fatalf("status %v", got)
+	}
+	if d := got["description"].(string); len([]rune(d)) != 140 {
+		t.Fatalf("description has %d characters", len([]rune(d)))
 	}
 }
 
-func TestPushTokenDefaultsToForgeToken(t *testing.T) {
+func TestDeleteBranches(t *testing.T) {
+	fake := newFake(t)
+	for _, name := range []string{"main", "mq/state", "mq/batch-aaaa", "mq/batch-bbbb", "mq/tmp-cccc", "mq/batches"} {
+		fake.refs["heads/"+name] = "c1"
+	}
+	if err := fake.forge(t).DeleteBranches(t.Context(), "mq/batch-bbbb"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"main", "mq/state", "mq/batch-bbbb", "mq/batches"} {
+		if fake.ref("heads/"+name) == "" {
+			t.Errorf("%s was deleted", name)
+		}
+	}
+	for _, name := range []string{"mq/batch-aaaa", "mq/tmp-cccc"} {
+		if fake.ref("heads/"+name) != "" {
+			t.Errorf("%s was kept", name)
+		}
+	}
+}
+
+func TestTokens(t *testing.T) {
+	fake := newFake(t)
+	base := fake.commit("base", "t0")
+	fake.refs["heads/main"] = base
+	fake.pulls[1] = &fakePull{Number: 1, Title: "One", Head: fake.commit("one", "t1", base), Base: "main", State: "open"}
+	f := fake.forge(t)
+	if _, err := f.WriteRecord(t.Context(), []byte(`{}`), "", "init"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.BuildBatch(t.Context(), strings.Repeat("a", 64), base, []machine.Member{{ID: 1, Head: fake.pulls[1].Head}}, forge.Squash); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetStatus(t.Context(), base, forge.Status{State: forge.StatusSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range fake.requests {
+		want := forgeToken
+		if r.Method != http.MethodGet && (strings.Contains(r.Template, "/git/") || strings.HasSuffix(r.Template, "/merges")) {
+			want = pushToken
+		}
+		if r.Token != want {
+			t.Errorf("%s %s used %s, want %s", r.Method, r.Path, r.Token, want)
+		}
+	}
+}
+
+func TestRetryOnRateLimit(t *testing.T) {
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		expectBearer(t, r, "single-token")
-		if r.Method != http.MethodPost || r.URL.Path != testRepo+"/git/refs" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			message(w, http.StatusTooManyRequests, "slow down")
+			return
 		}
-		w.WriteHeader(http.StatusCreated)
+		reply(w, http.StatusOK, refJSON("heads/main", "abc"))
 	}))
-	defer srv.Close()
-	client, err := NewClient(Config{Repository: "example/project", BaseURL: srv.URL, Token: "single-token"})
+	t.Cleanup(srv.Close)
+	f, err := New(ForgeConfig{Repository: "example/project", BaseBranch: "main", Label: "queue",
+		BaseURL: srv.URL, Token: forgeToken, PushToken: pushToken, HTTPClient: srv.Client()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.CreateBranch(t.Context(), "mq/batch-example", "commit"); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFileIssueWithoutLabelsOmitsTheField(t *testing.T) {
-	var body map[string]json.RawMessage
-	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, testRepo)
-		switch {
-		case path == "/issues" && r.Method == "GET":
-			_, _ = w.Write([]byte("[]"))
-		case path == "/issues" && r.Method == "POST":
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Error(err)
-			}
-			w.WriteHeader(201)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-		}
-	})
-	if err := f.FileIssue(t.Context(), "Merge queue: tests fail on base abc", "Replay reproduced it", nil); err != nil {
-		t.Fatal(err)
-	}
-	// GitHub answers 422 to "labels": null.
-	if _, ok := body["labels"]; ok {
-		t.Fatalf("issue body carries labels: %s", body["labels"])
+	if sha, err := f.Main(t.Context()); err != nil || sha != "abc" || calls.Load() != 2 {
+		t.Fatalf("Main = %q, %v after %d calls", sha, err, calls.Load())
 	}
 }

@@ -1,35 +1,77 @@
-// Package forge is the interface to the code host: GitHub or GitLab.
+// Package forge is the interface to the code host. Only GitHub is implemented.
 package forge
 
 import (
 	"context"
+	"errors"
 
-	"github.com/millstonehq/mergequeue/internal/core"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// Forge carries out every code-host read and write the queue needs. Every write is safe to
-// repeat: a second call with the same arguments leaves the same state and returns nil.
+// ErrNotFastForward is returned when a ref update would not be a fast-forward of the ref's
+// current commit: someone else moved it first.
+var ErrNotFastForward = errors.New("not a fast-forward")
+
+type MergeMethod string
+
+const (
+	Merge  MergeMethod = "merge"  // one merge commit per change; GitHub marks the PR merged
+	Squash MergeMethod = "squash" // one squash commit per change; the queue closes the PR
+)
+
+// Forge is every code-host call the queue makes. Reads and progress effects are used by the
+// executor; reporting calls are used only by the reporter, whose errors never stop a tick.
+//
+// Every write is safe to repeat: a second call with the same arguments leaves the same state.
 type Forge interface {
-	// Changes lists open changes targeting the base branch that carry the queue label.
-	Changes(ctx context.Context) ([]core.Change, error)
-	// BaseHead returns the base branch head SHA.
-	BaseHead(ctx context.Context) (string, error)
-	// ChangedPaths lists the paths changed on the base branch between from and to.
-	ChangedPaths(ctx context.Context, from, to string) ([]string, error)
-	// OpenBatch returns the open batch branch, or nil.
-	OpenBatch(ctx context.Context) (*core.Batch, error)
-	// BuildBatch pushes a batch branch: base plus one squash commit per member, in order.
-	// It returns the batch and the ids of members whose squash conflicted, which it left out.
-	BuildBatch(ctx context.Context, base string, members []core.Member) (*core.Batch, []int, error)
-	// DeleteBatch deletes the batch branch.
-	DeleteBatch(ctx context.Context, b *core.Batch) error
-	// Merge squash-merges change id, refusing unless its head is still head.
-	// When the forge refuses, it returns merged=false, the forge's reason, and no error.
-	Merge(ctx context.Context, id int, head string) (merged bool, reason string, err error)
-	// Merged reports whether change id is already merged.
-	Merged(ctx context.Context, id int) (bool, error)
-	// Eject removes the queue label from change id and posts comment.
-	Eject(ctx context.Context, id int, comment string) error
-	// FileIssue opens an issue with this title, or comments on the open one with this title.
-	FileIssue(ctx context.Context, title, body string, labels []string) error
+	// Main returns the base branch head.
+	Main(ctx context.Context) (string, error)
+	// Changes lists open PRs targeting the base branch that carry the queue label. A PR whose
+	// details cannot be read is returned with Ready false, never as an error for the whole list.
+	Changes(ctx context.Context) ([]machine.Change, error)
+
+	// ReadRecord returns the queue record from the mq/state branch and the commit holding it,
+	// or nil data and "" when the branch does not exist.
+	ReadRecord(ctx context.Context) (data []byte, commit string, err error)
+	// WriteRecord commits data as the record with prev as parent and moves mq/state to it
+	// without force. It returns ErrNotFastForward when mq/state is no longer prev. prev ""
+	// creates the branch, and fails the same way if it already exists.
+	WriteRecord(ctx context.Context, data []byte, prev, message string) (commit string, err error)
+
+	// BuildBatch makes base plus one commit per member (method decides merge or squash), in
+	// order, and pushes it as mq/batch-<first 16 hex of key>. If that branch already holds a
+	// build of key, it returns its head without building. A member whose commit cannot be
+	// applied is returned as Build.Conflict and nothing is pushed.
+	BuildBatch(ctx context.Context, key, base string, members []machine.Member, method MergeMethod) (machine.Build, error)
+	// FastForward moves the base branch from base to head without force. It returns
+	// ErrNotFastForward when the base branch is no longer base. Moving to a head the branch
+	// already points at succeeds.
+	FastForward(ctx context.Context, base, head string) error
+
+	// Reporting.
+	SetStatus(ctx context.Context, sha string, status Status) error
+	// Comment posts body on PR id unless a comment containing marker is already there.
+	Comment(ctx context.Context, id int, marker, body string) error
+	RemoveLabel(ctx context.Context, id int) error
+	// Close closes PR id; used for squash-merged changes, after Comment links the commit.
+	Close(ctx context.Context, id int) error
+	// UpsertIssue creates or edits the one open issue with this title; open false closes it.
+	UpsertIssue(ctx context.Context, title, body string, open bool) error
+	// DeleteBranches deletes mq/batch-* branches other than keep.
+	DeleteBranches(ctx context.Context, keep string) error
+}
+
+type StatusState string
+
+const (
+	StatusPending StatusState = "pending"
+	StatusSuccess StatusState = "success"
+	StatusFailure StatusState = "failure"
+)
+
+// Status is the "merge queue" commit status on a labelled PR's head.
+type Status struct {
+	State       StatusState
+	Description string // at most 140 characters
+	URL         string
 }

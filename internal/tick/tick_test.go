@@ -1,214 +1,233 @@
 package tick
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/millstonehq/mergequeue/internal/ci"
-	"github.com/millstonehq/mergequeue/internal/core"
-	"github.com/millstonehq/mergequeue/internal/store/dir"
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-type fakeForge struct {
-	base          string
-	batch         *core.Batch
-	changes       []core.Change
-	basePaths     []string
-	merged        []int
-	ejected       map[int]string
-	refuse, crash int
+var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+var limits = machine.Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute,
+	ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute}
+
+func twoPRs() *fakeHub {
+	return newHub(
+		machine.Change{ID: 1, Head: "a", LabelledAt: t0.Add(-2 * time.Minute), Ready: true},
+		machine.Change{ID: 2, Head: "b", LabelledAt: t0.Add(-time.Minute), Ready: true})
 }
 
-func (f *fakeForge) BaseHead(context.Context) (string, error)       { return f.base, nil }
-func (f *fakeForge) Changes(context.Context) ([]core.Change, error) { return f.changes, nil }
-func (f *fakeForge) OpenBatch(context.Context) (*core.Batch, error) { return f.batch, nil }
-
-func (f *fakeForge) ChangedPaths(context.Context, string, string) ([]string, error) {
-	if f.basePaths != nil {
-		return f.basePaths, nil
+func queue(h *fakeHub, f forge.Forge, c ci.CI) Queue {
+	if f == nil {
+		f = h
 	}
-	return []string{"code.go"}, nil
-}
-func (f *fakeForge) BuildBatch(_ context.Context, base string, members []core.Member) (*core.Batch, []int, error) {
-	f.batch = &core.Batch{Key: core.BatchKey(base, members), Base: base, Members: members, CreatedAt: time.Now()}
-	return f.batch, nil, nil
-}
-func (f *fakeForge) DeleteBatch(context.Context, *core.Batch) error { f.batch = nil; return nil }
-func (f *fakeForge) Merge(_ context.Context, id int, _ string) (bool, string, error) {
-	if id == f.crash {
-		f.crash = 0
-		return false, "", errors.New("interrupted publish")
+	if c == nil {
+		c = h
 	}
-	if id == f.refuse {
-		return false, "review required", nil
-	}
-	f.merged = append(f.merged, id)
-	f.base = fmt.Sprintf("new-base-%d", id)
-	f.remove(id)
-	return true, "", nil
-}
-func (f *fakeForge) Merged(_ context.Context, id int) (bool, error) {
-	return slices.Contains(f.merged, id), nil
-}
-func (f *fakeForge) Eject(_ context.Context, id int, reason string) error {
-	f.ejected[id] = reason
-	f.remove(id)
-	return nil
-}
-func (f *fakeForge) FileIssue(context.Context, string, string, []string) error { return nil }
-func (f *fakeForge) remove(id int) {
-	f.changes = slices.DeleteFunc(f.changes, func(c core.Change) bool { return c.ID == id })
+	return Queue{Forge: f, CI: c, ReadSlots: h.slots, Config: limits, Method: forge.Squash, Version: "test", Log: io.Discard}
 }
 
-type fakeCI struct {
-	batch, replay *core.Run
-	startedReplay bool
-}
-
-func (c *fakeCI) Redispatch(context.Context) error { return nil }
-
-func (c *fakeCI) StartBatch(context.Context, *core.Batch) error            { return nil }
-func (c *fakeCI) BatchRun(context.Context, *core.Batch) (*core.Run, error) { return c.batch, nil }
-func (c *fakeCI) StartReplay(context.Context, *core.Batch, *core.Run) error {
-	c.startedReplay = true
-	return nil
-}
-func (c *fakeCI) ReplayRun(context.Context, *core.Batch, *core.Run) (*core.Run, error) {
-	return c.replay, nil
-}
-func (c *fakeCI) Jobs(context.Context, *core.Run) ([]ci.Job, error)          { return nil, nil }
-func (c *fakeCI) RecentBatchDurations(context.Context, int) ([]int64, error) { return nil, nil }
-
-func fixture(t *testing.T) (Queue, *fakeForge, *fakeCI) {
+// run ticks q once a minute until the queue is idle with nothing to do, or n ticks pass.
+func run(t *testing.T, q Queue, now *time.Time, n int) Result {
 	t.Helper()
-	now := time.Now()
-	f := &fakeForge{base: "base", ejected: map[int]string{}}
-	f.batch = &core.Batch{Key: "test-batch", Base: f.base, CreatedAt: now}
-	for id := 1; id <= 3; id++ {
-		head := fmt.Sprintf("head-%d", id)
-		f.changes = append(f.changes, core.Change{ID: id, Head: head, Ready: true, LabelledAt: now})
-		f.batch.Members = append(f.batch.Members, core.Member{ID: id, Head: head})
+	var res Result
+	for range n {
+		*now = now.Add(time.Minute)
+		var err error
+		res, err = q.Tick(context.Background(), *now)
+		if err == nil && res.Idle {
+			return res
+		}
 	}
-	c := &fakeCI{batch: &core.Run{ID: "ci", Passed: true, State: core.RunDone, FinishedAt: now}}
-	s, err := dir.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return Queue{Forge: f, CI: c, Store: s, Config: core.Config{MaxBatch: 3, JobTimeout: time.Hour, StartLimit: time.Hour}}, f, c
+	return res
 }
 
-func runTick(t *testing.T, q Queue) error {
+// checkMain asserts main only ever moved to the head of a batch whose required runs passed.
+func checkMain(t *testing.T, h *fakeHub) {
 	t.Helper()
-	var log bytes.Buffer
-	_, err := q.Tick(t.Context(), time.Now(), &log)
-	if bytes.Count(log.Bytes(), []byte{'\n'}) != 1 || !json.Valid(log.Bytes()) {
-		t.Fatalf("invalid tick log: %s", log.Bytes())
-	}
-	return err
-}
-
-func TestPublish(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		refuse, crash int
-		want          []int
-	}{
-		{name: "green", want: []int{1, 2, 3}},
-		{name: "refused middle", refuse: 2, want: []int{1}},
-		{name: "refused first", refuse: 1},
-		{name: "crash after first merge", crash: 2, want: []int{1, 2, 3}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q, f, _ := fixture(t)
-			key := f.batch.Key
-			f.refuse, f.crash = tc.refuse, tc.crash
-			if tc.crash != 0 {
-				if err := runTick(t, q); err == nil {
-					t.Fatal("expected interrupted publish")
-				}
-				if !slices.Equal(f.merged, []int{1}) || f.batch == nil {
-					t.Fatalf("unexpected interrupted state: %+v", f)
-				}
-			}
-			if err := runTick(t, q); err != nil {
-				t.Fatal(err)
-			}
-			if f.batch != nil || !slices.Equal(f.merged, tc.want) {
-				t.Fatalf("unexpected publish state: %+v", f)
-			}
-			d, err := read[decisionRecord](t.Context(), q.Store, decisionKey(key))
-			if err != nil || d == nil || d.Outcome != core.OutcomeMerged || len(d.Members) != len(tc.want) {
-				t.Fatalf("decision: %+v, %v", d, err)
-			}
-			if tc.refuse != 0 && (!slices.Equal(d.Ejected, []int{tc.refuse}) || f.ejected[tc.refuse] != "Merge queue: merge refused: review required") {
-				t.Fatalf("refusal: %+v, %v", d, f.ejected)
-			}
-		})
-	}
-}
-
-func TestRedBatchRequeuesRemainingMembers(t *testing.T) {
-	q, f, c := fixture(t)
-	c.batch.Passed = false
-	key := f.batch.Key
-	if err := runTick(t, q); err != nil || !c.startedReplay {
-		t.Fatalf("start replay: %v", err)
-	}
-	c.replay = &core.Run{ID: "replay", State: core.RunDone, Passed: true}
-	if err := write(t.Context(), q.Store, "runs/"+key+"/verdict.json", core.Verdict{Kind: core.VerdictCulprit, Culprit: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := runTick(t, q); err != nil {
-		t.Fatal(err)
-	}
-	if f.batch != nil || len(f.ejected) != 1 || f.ejected[2] == "" || len(f.merged) != 0 {
-		t.Fatalf("unexpected ejection state: %+v", f)
-	}
-	d, err := read[decisionRecord](t.Context(), q.Store, decisionKey(key))
-	if err != nil || d == nil || d.Outcome != core.OutcomeCulprit || !slices.Equal(d.Ejected, []int{2}) {
-		t.Fatalf("decision: %+v, %v", d, err)
-	}
-	if err := runTick(t, q); err != nil {
-		t.Fatal(err)
-	}
-	if f.batch == nil || f.batch.Key == key || len(f.batch.Members) != 2 || f.batch.Members[0].ID != 1 || f.batch.Members[1].ID != 3 {
-		t.Fatalf("unexpected next batch: %+v", f.batch)
-	}
-}
-
-func TestBaseDriftPathsMatchNestedFiles(t *testing.T) {
-	for _, paths := range [][]string{
-		{"pins/service.yaml", "pins/deep/nested/service.yaml"},
-		{"pins/service.yaml", "src/code.go"},
-	} {
-		q, f, _ := fixture(t)
-		f.base = "new-base"
-		f.basePaths = paths
-		q.BaseDriftPaths = []string{"pins/**/*.yaml"}
-		s, _, _, err := q.observe(t.Context(), time.Now())
-		want := paths[1] != "src/code.go"
-		if err != nil || s.BaseDrift != want {
-			t.Fatalf("base drift for %v = %t, %v, want %t", paths, s.BaseDrift, err, want)
+	for _, m := range h.mainLog[1:] {
+		if h.runs[m] != machine.RunPassed && !h.replays[m] {
+			t.Fatalf("main moved to %s, which neither passed nor was replayed", m)
 		}
 	}
 }
 
-func TestFlakeTitle(t *testing.T) {
-	const prefix = "Merge queue: flaky test "
-	if got := flakeTitle("test::example"); got != prefix+"test::example" {
-		t.Fatalf("title = %q", got)
+func TestBatchMerges(t *testing.T) {
+	h, now := twoPRs(), t0
+	res := run(t, queue(h, nil, nil), &now, 20)
+	if !res.Idle || h.main != "m0+1+2" {
+		t.Fatalf("main %s, last result %+v", h.main, res)
 	}
-	id := strings.Repeat("界", 250)
-	if got := flakeTitle(id); got != prefix+strings.Repeat("界", 199-len(prefix)) {
-		t.Fatalf("truncated title is %d characters and valid UTF-8 = %t", utf8.RuneCountInString(got), utf8.ValidString(got))
+	checkMain(t, h)
+}
+
+// The incident of 2026-12-13: an issue request GitHub refused stopped the queue for an hour.
+func TestReportingFailuresDoNotStopTheQueue(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failReport = true
+	res := run(t, queue(h, nil, nil), &now, 20)
+	if !res.Idle || h.main != "m0+1+2" || h.reports == 0 {
+		t.Fatalf("main %s after %d failed reports, last result %+v", h.main, h.reports, res)
 	}
 }
+
+func TestCulpritRemovedAndTheRestMerge(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failed["m0+1+2"] = true
+	h.verdict = func(head string) ([]string, []map[string]machine.TestResult) {
+		return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}
+	}
+	run(t, queue(h, nil, nil), &now, 30)
+	if h.main != "m0+1" {
+		t.Fatalf("main %s, want m0+1 (change 1 alone)", h.main)
+	}
+	if slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+		t.Fatalf("change 2 still labelled")
+	}
+	checkMain(t, h)
+}
+
+// staleRead returns the record as it was before the other tick moved it.
+type staleRead struct {
+	*fakeHub
+	data   []byte
+	commit string
+}
+
+func (s staleRead) ReadRecord(context.Context) ([]byte, string, error) { return s.data, s.commit, nil }
+
+func TestConcurrentTicks(t *testing.T) {
+	h, now := twoPRs(), t0
+	q := queue(h, nil, nil)
+	data, commit, _ := h.ReadRecord(context.Background())
+	now = now.Add(time.Minute)
+	if _, err := q.Tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	builds := h.builds
+	res, err := queue(h, staleRead{h, data, commit}, nil).Tick(context.Background(), now)
+	if err != nil || !strings.Contains(res.Reason, "another tick") {
+		t.Fatalf("stale tick: %+v %v", res, err)
+	}
+	if h.builds != builds {
+		t.Fatalf("the losing tick carried out an effect: %d builds, want %d", h.builds, builds)
+	}
+}
+
+// crashing stops the tick at its nth call to GitHub or CI, as if the process died there.
+type crashing struct {
+	*fakeHub
+	calls, at int
+	cancel    context.CancelFunc
+}
+
+func (c *crashing) step(ctx context.Context) error {
+	c.calls++
+	if c.calls == c.at {
+		c.cancel()
+	}
+	return ctx.Err()
+}
+
+func (c *crashing) Main(ctx context.Context) (string, error) {
+	if err := c.step(ctx); err != nil {
+		return "", err
+	}
+	return c.fakeHub.Main(ctx)
+}
+func (c *crashing) WriteRecord(ctx context.Context, d []byte, p, m string) (string, error) {
+	if err := c.step(ctx); err != nil {
+		return "", err
+	}
+	return c.fakeHub.WriteRecord(ctx, d, p, m)
+}
+func (c *crashing) BuildBatch(ctx context.Context, k, b string, ms []machine.Member, mm forge.MergeMethod) (machine.Build, error) {
+	if err := c.step(ctx); err != nil {
+		return machine.Build{}, err
+	}
+	return c.fakeHub.BuildBatch(ctx, k, b, ms, mm)
+}
+func (c *crashing) FastForward(ctx context.Context, b, h string) error {
+	if err := c.step(ctx); err != nil {
+		return err
+	}
+	return c.fakeHub.FastForward(ctx, b, h)
+}
+func (c *crashing) StartReplay(ctx context.Context, k, h string, cs []string, f []ci.Job) error {
+	if err := c.step(ctx); err != nil {
+		return err
+	}
+	return c.fakeHub.StartReplay(ctx, k, h, cs, f)
+}
+
+// TestCrashAtEveryPoint crashes the first ticks of a culprit-then-merge run at every call
+// they make, then lets the queue run normally, and checks it still ends with change 1 on
+// main, change 2 removed, and main never at an untested commit.
+func TestCrashAtEveryPoint(t *testing.T) {
+	covered := 0
+	for at := 1; ; at++ {
+		h, now := twoPRs(), t0
+		h.failed["m0+1+2"] = true
+		h.verdict = func(string) ([]string, []map[string]machine.TestResult) {
+			return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}
+		}
+		c := &crashing{fakeHub: h, at: at}
+		q := queue(h, c, c)
+		for range 12 {
+			ctx, cancel := context.WithCancel(context.Background())
+			c.cancel, c.calls = cancel, 0
+			now = now.Add(time.Minute)
+			_, _ = q.Tick(ctx, now)
+			cancel()
+			c.at -= c.calls // crash once, in whichever tick reaches call number at
+			if c.at <= 0 {
+				c.at = -1
+			}
+		}
+		if c.at != -1 {
+			break // past the last call the first ticks make
+		}
+		covered++
+		run(t, queue(h, nil, nil), &now, 40)
+		if h.main != "m0+1" || slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+			t.Fatalf("crash at call %d: main %s, changes %v", at, h.main, h.changes)
+		}
+		checkMain(t, h)
+	}
+	if covered < 20 {
+		t.Fatalf("only %d crash points covered", covered)
+	}
+	t.Logf("recovered from a crash at each of %d points", covered)
+}
+
+func TestNewerRecordStops(t *testing.T) {
+	h, now := twoPRs(), t0
+	if _, err := h.WriteRecord(context.Background(), []byte(`{"version": 99, "phase": "testing"}`), "", "x"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := queue(h, nil, nil).Tick(context.Background(), now)
+	if err != nil || !res.Stopped || h.builds != 0 || h.state != "r1" {
+		t.Fatalf("result %+v err %v builds %d state %s", res, err, h.builds, h.state)
+	}
+}
+
+func TestUnreadableRecordStartsOver(t *testing.T) {
+	h, now := twoPRs(), t0
+	if _, err := h.WriteRecord(context.Background(), []byte(`not json`), "", "x"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, queue(h, nil, nil), &now, 20)
+	if h.main != "m0+1+2" {
+		t.Fatalf("main %s", h.main)
+	}
+}
+
+var _ = errors.New

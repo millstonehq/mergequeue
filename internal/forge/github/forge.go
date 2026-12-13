@@ -2,404 +2,343 @@ package github
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/millstonehq/mergequeue/internal/core"
+	gh "github.com/google/go-github/v93/github"
+
 	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
+// statusContext is the commit status the queue sets on every labelled PR's head.
+const statusContext = "merge queue"
+
 type ForgeConfig struct {
-	Config
-	BaseBranch     string
-	Label          string
-	RequiredChecks []string
+	Repository     string   // owner/name
+	BaseBranch     string   // the branch the queue fast-forwards
+	Label          string   // the queue label
+	RequiredChecks []string // check runs or commit statuses a PR head needs before it is ready
+	BaseURL        string   // REST API root; default https://api.github.com
+	Token          string   // reads and reporting
+	PushToken      string   // contents writes and ref updates; must be able to start workflows
+	HTTPClient     *http.Client
 }
 
 type Forge struct {
-	api *Client
-	cfg ForgeConfig
+	api         *gh.Client // forge token
+	push        *gh.Client // push token
+	owner, repo string
+	cfg         ForgeConfig
 }
 
 var _ forge.Forge = (*Forge)(nil)
 
 func New(cfg ForgeConfig) (*Forge, error) {
-	api, err := NewClient(cfg.Config)
-	if err != nil {
-		return nil, err
+	owner, repo, ok := strings.Cut(cfg.Repository, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return nil, fmt.Errorf("repository must be owner/name")
 	}
 	if cfg.BaseBranch == "" || cfg.Label == "" {
 		return nil, fmt.Errorf("base branch and queue label are required")
 	}
-	return &Forge{api: api, cfg: cfg}, nil
-}
-
-type label struct {
-	Name string `json:"name"`
-}
-
-type pull struct {
-	Number int     `json:"number"`
-	Title  string  `json:"title"`
-	Body   string  `json:"body"`
-	Labels []label `json:"labels"`
-	Head   struct {
-		SHA string `json:"sha"`
-	} `json:"head"`
-}
-
-func list[T any](ctx context.Context, api *Client, path string) ([]T, error) {
-	var all []T
-	err := api.Pages(ctx, path, func(raw json.RawMessage) (bool, error) {
-		var page []T
-		if err := json.Unmarshal(raw, &page); err != nil {
-			return false, err
-		}
-		all = append(all, page...)
-		return true, nil
-	})
-	return all, err
-}
-
-func (f *Forge) Changes(ctx context.Context) ([]core.Change, error) {
-	pulls, err := list[pull](ctx, f.api, "/pulls?state=open&per_page=100&base="+url.QueryEscape(f.cfg.BaseBranch))
+	if cfg.Token == "" || cfg.PushToken == "" {
+		return nil, fmt.Errorf("forge token and push token are required")
+	}
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = "https://api.github.com"
+	}
+	if u, err := url.Parse(cfg.BaseURL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, fmt.Errorf("invalid GitHub API base URL")
+	}
+	api, err := newClient(cfg, cfg.Token)
 	if err != nil {
 		return nil, err
 	}
-	var changes []core.Change
-	for _, pr := range pulls {
-		if !hasLabel(pr.Labels, f.cfg.Label) {
-			continue
-		}
-		labelledAt, err := f.labelledAt(ctx, pr.Number)
-		if err != nil {
-			return nil, err
-		}
-		ready, err := f.ready(ctx, pr.Head.SHA)
-		if err != nil {
-			return nil, err
-		}
-		changes = append(changes, core.Change{ID: pr.Number, Head: pr.Head.SHA, LabelledAt: labelledAt, Ready: ready})
+	push, err := newClient(cfg, cfg.PushToken)
+	if err != nil {
+		return nil, err
 	}
-	return changes, nil
+	return &Forge{api: api, push: push, owner: owner, repo: repo, cfg: cfg}, nil
 }
 
-func hasLabel(labels []label, name string) bool {
-	for _, l := range labels {
-		if l.Name == name {
+func newClient(cfg ForgeConfig, token string) (*gh.Client, error) {
+	base := http.DefaultTransport
+	timeout := 30 * time.Second
+	if cfg.HTTPClient != nil {
+		if cfg.HTTPClient.Transport != nil {
+			base = cfg.HTTPClient.Transport
+		}
+		if cfg.HTTPClient.Timeout != 0 {
+			timeout = cfg.HTTPClient.Timeout
+		}
+	}
+	return gh.NewClient(
+		gh.WithHTTPClient(&http.Client{Timeout: timeout}),
+		gh.WithTransport(&retrying{next: base, now: time.Now, sleep: sleep}),
+		gh.WithAuthToken(token),
+		gh.WithURLs(&cfg.BaseURL, nil),
+		// retrying waits out rate limits; go-github's own check would refuse requests
+		// locally instead.
+		gh.WithDisableRateLimitCheck(),
+	)
+}
+
+func status(resp *gh.Response) int {
+	if resp == nil || resp.Response == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
+// refused reports whether err is a 422 whose message contains one of the phrases.
+func refused(resp *gh.Response, err error, phrases ...string) bool {
+	var e *gh.ErrorResponse
+	if status(resp) != http.StatusUnprocessableEntity || !errors.As(err, &e) {
+		return false
+	}
+	message := strings.ToLower(e.Message)
+	for _, phrase := range phrases {
+		if strings.Contains(message, phrase) {
 			return true
 		}
 	}
 	return false
 }
 
-func (f *Forge) labelledAt(ctx context.Context, id int) (time.Time, error) {
-	type event struct {
-		Event     string    `json:"event"`
-		Label     label     `json:"label"`
-		CreatedAt time.Time `json:"created_at"`
+// all reads every page of a list.
+func all[T any](fetch func(gh.ListOptions) ([]T, *gh.Response, error)) ([]T, error) {
+	opts := gh.ListOptions{PerPage: 100}
+	var out []T
+	for {
+		page, resp, err := fetch(opts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if resp.NextPage == 0 {
+			return out, nil
+		}
+		if resp.NextPage <= opts.Page {
+			return nil, fmt.Errorf("GitHub pagination did not advance past page %d", opts.Page)
+		}
+		opts.Page = resp.NextPage
 	}
-	events, err := list[event](ctx, f.api, fmt.Sprintf("/issues/%d/timeline?per_page=100", id))
+}
+
+// head returns a branch's commit, or "" when the branch does not exist.
+func (f *Forge) head(ctx context.Context, branch string) (string, error) {
+	ref, resp, err := f.api.Git.GetRef(ctx, f.owner, f.repo, "heads/"+branch)
+	if status(resp) == http.StatusNotFound {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if ref.GetObject().GetSHA() == "" {
+		return "", fmt.Errorf("GitHub returned no commit for branch %s", branch)
+	}
+	return ref.GetObject().GetSHA(), nil
+}
+
+func (f *Forge) Main(ctx context.Context) (string, error) {
+	sha, err := f.head(ctx, f.cfg.BaseBranch)
+	if err == nil && sha == "" {
+		err = fmt.Errorf("base branch %s does not exist", f.cfg.BaseBranch)
+	}
+	return sha, err
+}
+
+func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
+	pulls, err := all(func(o gh.ListOptions) ([]*gh.PullRequest, *gh.Response, error) {
+		return f.api.PullRequests.List(ctx, f.owner, f.repo, &gh.PullRequestListOptions{State: "open", Base: f.cfg.BaseBranch, ListOptions: o})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var changes []machine.Change
+	for _, pr := range pulls {
+		if !labelled(pr, f.cfg.Label) {
+			continue
+		}
+		change := machine.Change{ID: pr.GetNumber(), Head: pr.GetHead().GetSHA()}
+		at, err := f.labelledAt(ctx, change.ID)
+		if err == nil {
+			change.LabelledAt = at
+			change.Ready, err = f.ready(ctx, change.Head)
+		}
+		if err != nil {
+			change.Ready = false
+			log.Printf("mq: PR #%d is not ready: %v", change.ID, err)
+		}
+		changes = append(changes, change)
+	}
+	return changes, nil
+}
+
+func labelled(pr *gh.PullRequest, label string) bool {
+	for _, l := range pr.Labels {
+		if l.GetName() == label {
+			return true
+		}
+	}
+	return false
+}
+
+// labelledAt is the time of the newest labeled event for the queue label.
+func (f *Forge) labelledAt(ctx context.Context, id int) (time.Time, error) {
+	events, err := all(func(o gh.ListOptions) ([]*gh.IssueEvent, *gh.Response, error) {
+		return f.api.Issues.ListIssueEvents(ctx, f.owner, f.repo, id, &o)
+	})
 	if err != nil {
 		return time.Time{}, err
 	}
 	var latest time.Time
-	for _, event := range events {
-		if event.Event == "labeled" && event.Label.Name == f.cfg.Label && event.CreatedAt.After(latest) {
-			latest = event.CreatedAt
+	for _, e := range events {
+		if e.GetEvent() == "labeled" && e.GetLabel().GetName() == f.cfg.Label && e.GetCreatedAt().After(latest) {
+			latest = e.GetCreatedAt().Time
 		}
 	}
 	if latest.IsZero() {
-		return latest, fmt.Errorf("PR #%d has no timeline event for label %q", id, f.cfg.Label)
+		return latest, fmt.Errorf("no labeled event for %q", f.cfg.Label)
 	}
 	return latest, nil
 }
 
+// ready reports whether every required check passed on head. The newest check run of a
+// name decides it, as in GitHub's required checks, and a skipped run passes. A name
+// reported both as a check run and as a commit status must pass in both.
 func (f *Forge) ready(ctx context.Context, head string) (bool, error) {
 	if len(f.cfg.RequiredChecks) == 0 {
 		return true, nil
 	}
-	type check struct {
-		ID         int64  `json:"id"`
-		Name       string `json:"name"`
-		Status     string `json:"status"`
-		Conclusion string `json:"conclusion"`
-	}
-	observed := make(map[string]bool)
-	record := func(name string, passed bool) {
-		prior, exists := observed[name]
-		observed[name] = passed && (!exists || prior)
-	}
-	// The newest check run of a name decides it, as in GitHub's required checks: a rerun that
-	// passes replaces the failure before it. A skipped run passes, as it does there.
-	newest := make(map[string]check)
-	prefix := "/commits/" + url.PathEscape(head)
-	if err := f.api.Pages(ctx, prefix+"/check-runs?filter=latest&per_page=100", func(raw json.RawMessage) (bool, error) {
-		var page struct {
-			Checks []check `json:"check_runs"`
-		}
-		if err := json.Unmarshal(raw, &page); err != nil {
-			return false, err
-		}
-		for _, c := range page.Checks {
-			if prior, seen := newest[c.Name]; !seen || c.ID > prior.ID {
-				newest[c.Name] = c
-			}
-		}
-		return true, nil
-	}); err != nil {
-		return false, err
-	}
-	for name, c := range newest {
-		record(name, c.Status == "completed" && (c.Conclusion == "success" || c.Conclusion == "skipped"))
-	}
-	type status struct {
-		Context string `json:"context"`
-		State   string `json:"state"`
-	}
-	statuses, err := list[status](ctx, f.api, prefix+"/statuses?per_page=100")
+	runs, err := all(func(o gh.ListOptions) ([]*gh.CheckRun, *gh.Response, error) {
+		res, resp, err := f.api.Checks.ListCheckRunsForRef(ctx, f.owner, f.repo, head, &gh.ListCheckRunsOptions{Filter: gh.Ptr("latest"), ListOptions: o})
+		return res.GetCheckRuns(), resp, err
+	})
 	if err != nil {
 		return false, err
 	}
-	// GitHub returns statuses newest first.
-	seen := make(map[string]bool)
+	statuses, err := all(func(o gh.ListOptions) ([]*gh.RepoStatus, *gh.Response, error) {
+		res, resp, err := f.api.Repositories.GetCombinedStatus(ctx, f.owner, f.repo, head, &o)
+		return res.GetStatuses(), resp, err
+	})
+	if err != nil {
+		return false, err
+	}
+
+	newest := map[string]*gh.CheckRun{}
+	for _, run := range runs {
+		if prior, seen := newest[run.GetName()]; !seen || run.GetID() > prior.GetID() {
+			newest[run.GetName()] = run
+		}
+	}
+	passed := map[string]bool{}
+	observe := func(name string, ok bool) {
+		prior, seen := passed[name]
+		passed[name] = ok && (!seen || prior)
+	}
+	for name, run := range newest {
+		observe(name, run.GetStatus() == "completed" && (run.GetConclusion() == "success" || run.GetConclusion() == "skipped"))
+	}
+	// The combined status holds the newest status of each context.
+	seen := map[string]bool{}
 	for _, s := range statuses {
-		if !seen[s.Context] {
-			record(s.Context, s.State == "success")
-			seen[s.Context] = true
+		if !seen[s.GetContext()] {
+			seen[s.GetContext()] = true
+			observe(s.GetContext(), s.GetState() == "success")
 		}
 	}
 	for _, name := range f.cfg.RequiredChecks {
-		if !observed[name] {
+		if !passed[name] {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-type changedFile struct {
-	Name     string `json:"filename"`
-	Previous string `json:"previous_filename"`
-}
-
-func filePaths(files []changedFile) []string {
-	var paths []string
-	for _, file := range files {
-		paths = append(paths, file.Name)
-		if file.Previous != "" {
-			paths = append(paths, file.Previous)
-		}
+func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error {
+	body := gh.RepoStatus{State: gh.Ptr(string(s.State)), Context: gh.Ptr(statusContext)}
+	if s.Description != "" {
+		body.Description = gh.Ptr(truncate(s.Description, 140))
 	}
-	return paths
-}
-
-func (f *Forge) BaseHead(ctx context.Context) (string, error) {
-	return f.branchHead(ctx, f.cfg.BaseBranch)
-}
-
-func (f *Forge) ChangedPaths(ctx context.Context, from, to string) ([]string, error) {
-	if from == to {
-		return nil, nil
+	if s.URL != "" {
+		body.TargetURL = gh.Ptr(s.URL)
 	}
-	var comparison struct {
-		Status string        `json:"status"`
-		Files  []changedFile `json:"files"`
-	}
-	_, err := f.api.Request(ctx, http.MethodGet, "/compare/"+url.PathEscape(from)+"..."+url.PathEscape(to)+"?per_page=1", nil, &comparison)
-	if err != nil {
-		return nil, err
-	}
-	if len(comparison.Files) >= 300 || (comparison.Status != "ahead" && comparison.Status != "identical") {
-		return f.compareTrees(ctx, from, to)
-	}
-	return filePaths(comparison.Files), nil
-}
-
-func (f *Forge) Merge(ctx context.Context, id int, head string) (bool, string, error) {
-	var result struct {
-		Merged  bool   `json:"merged"`
-		Message string `json:"message"`
-	}
-	status, err := f.api.pushRequest(ctx, http.MethodPut, fmt.Sprintf("/pulls/%d/merge", id), map[string]string{"sha": head, "merge_method": "squash"}, &result)
-	switch status {
-	case http.StatusMethodNotAllowed, http.StatusConflict, http.StatusUnprocessableEntity:
-		var response *APIError
-		if !errors.As(err, &response) {
-			return false, "", err
-		}
-		if json.Unmarshal([]byte(response.Message), &result) == nil && result.Message != "" {
-			return false, result.Message, nil
-		}
-		return false, http.StatusText(status), nil
-	}
-	if err != nil || result.Merged {
-		return result.Merged, "", err
-	}
-	return false, result.Message, nil
-}
-
-func (f *Forge) Merged(ctx context.Context, id int) (bool, error) {
-	status, err := f.api.Request(ctx, http.MethodGet, fmt.Sprintf("/pulls/%d/merge", id), nil, nil)
-	if status == http.StatusNotFound {
-		return false, nil
-	}
-	return status == http.StatusNoContent, err
-}
-
-func (f *Forge) Eject(ctx context.Context, id int, comment string) error {
-	status, err := f.api.Request(ctx, http.MethodDelete, fmt.Sprintf("/issues/%d/labels/%s", id, url.PathEscape(f.cfg.Label)), nil, nil)
-	if status == http.StatusNotFound {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = f.api.Request(ctx, http.MethodPost, fmt.Sprintf("/issues/%d/comments", id), map[string]string{"body": comment}, nil)
+	_, _, err := f.api.Repositories.CreateStatus(ctx, f.owner, f.repo, sha, body)
 	return err
 }
 
-func (f *Forge) FileIssue(ctx context.Context, title, body string, labels []string) error {
-	found := false
-	err := f.api.Pages(ctx, "/issues?state=open&per_page=100", func(raw json.RawMessage) (bool, error) {
-		var issues []struct {
-			Number int             `json:"number"`
-			Title  string          `json:"title"`
-			Body   string          `json:"body"`
-			Pull   json.RawMessage `json:"pull_request"`
-		}
-		if err := json.Unmarshal(raw, &issues); err != nil {
-			return false, err
-		}
-		for _, issue := range issues {
-			if issue.Title == title && len(issue.Pull) == 0 {
-				found = true
-				if issue.Body == body {
-					return false, nil
-				}
-				return false, f.commentOnce(ctx, issue.Number, body)
-			}
-		}
-		return true, nil
-	})
-	if err != nil || found {
-		return err
+func truncate(s string, n int) string {
+	runes := []rune(s)
+	if len(runes) <= n {
+		return s
 	}
-	issue := map[string]any{"title": title, "body": body}
-	// GitHub refuses "labels": null with 422.
-	if len(labels) > 0 {
-		issue["labels"] = labels
-	}
-	_, err = f.api.Request(ctx, http.MethodPost, "/issues", issue, nil)
-	return err
+	return string(runes[:n])
 }
 
-func (f *Forge) commentOnce(ctx context.Context, id int, body string) error {
-	type comment struct {
-		Body string `json:"body"`
-	}
-	path := fmt.Sprintf("/issues/%d/comments", id)
-	existing, err := list[comment](ctx, f.api, path+"?per_page=100")
-	if err != nil {
-		return err
-	}
-	for _, c := range existing {
-		if strings.ReplaceAll(c.Body, "\r\n", "\n") == strings.ReplaceAll(body, "\r\n", "\n") {
-			return nil
-		}
-	}
-	_, err = f.api.Request(ctx, http.MethodPost, path, comment{Body: body}, nil)
-	return err
-}
-
-type treeEntry struct {
-	Path string `json:"path"`
-	Mode string `json:"mode"`
-	Type string `json:"type"`
-	SHA  string `json:"sha"`
-}
-
-func (f *Forge) compareTrees(ctx context.Context, from, to string) ([]string, error) {
-	before, err := f.readCommit(ctx, from)
-	if err != nil {
-		return nil, err
-	}
-	after, err := f.readCommit(ctx, to)
-	if err != nil {
-		return nil, err
-	}
-	var changed []string
-	err = f.treeDiff(ctx, "", before.Tree.SHA, after.Tree.SHA, &changed)
-	slices.Sort(changed)
-	return slices.Compact(changed), err
-}
-
-// treeDiff skips unchanged subtrees and asks for each changed directory separately.
-func (f *Forge) treeDiff(ctx context.Context, prefix, before, after string, changed *[]string) error {
-	if before == after {
-		return nil
-	}
-	old, err := f.tree(ctx, before)
-	if err != nil {
-		return err
-	}
-	current, err := f.tree(ctx, after)
-	if err != nil {
-		return err
-	}
-	for name, entry := range old {
-		if _, ok := current[name]; !ok {
-			if err := f.entryDiff(ctx, prefix+name, entry, treeEntry{}, changed); err != nil {
-				return err
-			}
-		}
-	}
-	for name, entry := range current {
-		if err := f.entryDiff(ctx, prefix+name, old[name], entry, changed); err != nil {
+func (f *Forge) Comment(ctx context.Context, id int, marker, body string) error {
+	if marker != "" {
+		comments, err := all(func(o gh.ListOptions) ([]*gh.IssueComment, *gh.Response, error) {
+			return f.api.Issues.ListComments(ctx, f.owner, f.repo, id, &gh.IssueListCommentsOptions{ListOptions: o})
+		})
+		if err != nil {
 			return err
 		}
+		for _, c := range comments {
+			if strings.Contains(c.GetBody(), marker) {
+				return nil
+			}
+		}
 	}
-	return nil
+	_, _, err := f.api.Issues.CreateComment(ctx, f.owner, f.repo, id, gh.IssueCommentRequest{Body: body})
+	return err
 }
 
-func (f *Forge) entryDiff(ctx context.Context, name string, before, after treeEntry, changed *[]string) error {
-	var beforeTree, afterTree string
-	if before.Type == "tree" {
-		beforeTree = before.SHA
-		before = treeEntry{}
+func (f *Forge) RemoveLabel(ctx context.Context, id int) error {
+	resp, err := f.api.Issues.RemoveLabelForIssue(ctx, f.owner, f.repo, id, f.cfg.Label)
+	if status(resp) == http.StatusNotFound {
+		return nil
 	}
-	if after.Type == "tree" {
-		afterTree = after.SHA
-		after = treeEntry{}
-	}
-	if before != after {
-		*changed = append(*changed, name)
-	}
-	return f.treeDiff(ctx, name+"/", beforeTree, afterTree, changed)
+	return err
 }
 
-func (f *Forge) tree(ctx context.Context, sha string) (map[string]treeEntry, error) {
-	if sha == "" {
-		return nil, nil
+func (f *Forge) Close(ctx context.Context, id int) error {
+	_, _, err := f.api.PullRequests.Edit(ctx, f.owner, f.repo, id, &gh.PullRequest{State: gh.Ptr("closed")})
+	return err
+}
+
+func (f *Forge) UpsertIssue(ctx context.Context, title, body string, open bool) error {
+	issues, err := all(func(o gh.ListOptions) ([]*gh.Issue, *gh.Response, error) {
+		return f.api.Issues.ListByRepo(ctx, f.owner, f.repo, &gh.IssueListByRepoOptions{State: "open", ListOptions: o})
+	})
+	if err != nil {
+		return err
 	}
-	var tree struct {
-		Entries   []treeEntry `json:"tree"`
-		Truncated bool        `json:"truncated"`
+	for _, issue := range issues {
+		if issue.IsPullRequest() || issue.GetTitle() != title {
+			continue
+		}
+		var update gh.UpdateIssueRequest
+		switch {
+		case !open:
+			update.State = gh.Ptr("closed")
+		case issue.GetBody() != body:
+			update.Body = gh.Ptr(body)
+		default:
+			return nil
+		}
+		_, _, err := f.api.Issues.Update(ctx, f.owner, f.repo, issue.GetNumber(), update)
+		return err
 	}
-	if _, err := f.api.Request(ctx, http.MethodGet, "/git/trees/"+url.PathEscape(sha), nil, &tree); err != nil {
-		return nil, err
+	if !open {
+		return nil
 	}
-	if tree.Truncated {
-		return nil, fmt.Errorf("GitHub returned a truncated git tree")
-	}
-	entries := make(map[string]treeEntry, len(tree.Entries))
-	for _, entry := range tree.Entries {
-		entries[entry.Path] = entry
-	}
-	return entries, nil
+	_, _, err = f.api.Issues.Create(ctx, f.owner, f.repo, gh.CreateIssueRequest{Title: title, Body: gh.Ptr(body)})
+	return err
 }

@@ -2,214 +2,112 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
-	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 
-	"github.com/millstonehq/mergequeue/internal/ci/actions"
 	"github.com/millstonehq/mergequeue/internal/config"
-	"github.com/millstonehq/mergequeue/internal/core"
-	"github.com/millstonehq/mergequeue/internal/forge/github"
 	"github.com/millstonehq/mergequeue/internal/store"
-	"github.com/millstonehq/mergequeue/internal/store/dir"
-	"github.com/millstonehq/mergequeue/internal/store/s3"
-	"github.com/millstonehq/mergequeue/internal/tick"
 )
 
-func writeConfig(t *testing.T, forge, storeURL, options string) {
-	t.Helper()
-	settings := fmt.Sprintf(`
-forge = %q
+const configText = `
 repository = "example/project"
 base_branch = "main"
 label = "queue"
 max_batch = 3
-base_drift_paths = ["pins/**/*.yml"]
+merge_method = "squash"
+[admission]
+required_checks = ["PR checks"]
 [ci]
-replay = "replay.yml"
-tick = ".github/workflows/tick.yml"
-job_timeout = "10m"
-start_limit = "2m"
+required = ["CI"]
+replay = ".github/workflows/mq-replay.yml"
+tick = ".github/workflows/mq-tick.yml"
+start_limit = "5m"
+batch_timeout = "40m"
+replay_limit = "40m"
+publish_limit = "5m"
 [store]
-url = %q
-%s
-`, forge, storeURL, options)
-	if err := os.WriteFile("mergequeue.toml", []byte(settings), 0600); err != nil {
+url = "s3://bucket/prefix"
+region = "us-east-1"
+`
+
+func inConfiguredDir(t *testing.T) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("mergequeue.toml", []byte(configText), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 }
 
-func TestProviderConstruction(t *testing.T) {
+func TestHelpAndVersionNeedNoConfiguration(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "config"))
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials"))
-	t.Setenv("AWS_PROFILE", "")
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	for _, tc := range []struct {
-		url, options string
-		want         store.Store
-	}{
-		{"file://" + t.TempDir(), "", (*dir.Store)(nil)},
-		{"s3://queue/records", "region = \"test-region\"\nendpoint = \"http://localhost:9000\"\npath_style = false", (*s3.Store)(nil)},
-	} {
-		t.Run(fmt.Sprintf("%T", tc.want), func(t *testing.T) {
-			writeConfig(t, "github", tc.url, tc.options)
-			cfg, err := config.Load("mergequeue.toml")
-			if err != nil {
-				t.Fatal(err)
-			}
-			s, closeStore, err := openStore(t.Context(), cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer closeStore()
-			q, err := openQueue(cfg, s, github.Config{Token: "fixture"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if reflect.TypeOf(q.Store) != reflect.TypeOf(tc.want) {
-				t.Fatalf("store = %T, want %T", q.Store, tc.want)
-			}
-			if _, ok := q.Forge.(*github.Forge); !ok {
-				t.Fatalf("forge = %T", q.Forge)
-			}
-			if _, ok := q.CI.(*actions.Actions); !ok {
-				t.Fatalf("CI = %T", q.CI)
-			}
-		})
-	}
-	t.Setenv("MQ_FORGE_TOKEN", "")
-	for _, tc := range []struct{ forge, errorText string }{
-		{"github", "MQ_FORGE_TOKEN is required"},
-		{"gitlab", `forge "gitlab" is not implemented`},
-	} {
-		writeConfig(t, tc.forge, "file://"+t.TempDir(), "")
-		if err := run(t.Context(), []string{"tick"}, &bytes.Buffer{}, nil); err == nil || !strings.Contains(err.Error(), tc.errorText) {
-			t.Fatalf("%s tick = %v, want %q", tc.forge, err, tc.errorText)
+	for _, args := range [][]string{nil, {"help"}, {"version"}} {
+		var out bytes.Buffer
+		if err := run(t.Context(), args, &out, &out, func(string) string { return "" }); err != nil || out.Len() == 0 {
+			t.Errorf("mq %v: %v, output %q", args, err, out.String())
 		}
 	}
 }
 
-func TestQueueCommandsWithGitHubAndDirectory(t *testing.T) {
-	t.Chdir(t.TempDir())
-	dirPath := t.TempDir()
-	writeConfig(t, "github", "file://"+dirPath, "")
-	key := core.BatchKey("base", []core.Member{{ID: 8, Head: "head"}})
-	var withBatch, tickError atomic.Bool
-	var dispatches atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/repos/example/project")
-		if r.Header.Get("Authorization") != "Bearer fixture" {
-			t.Errorf("missing fixture token on %s", path)
+func TestUnknownCommand(t *testing.T) {
+	var out bytes.Buffer
+	err := run(t.Context(), []string{"verdict"}, &out, &out, func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("mq verdict: %v", err)
+	}
+}
+
+func TestTickRefusesWithoutBothTokens(t *testing.T) {
+	inConfiguredDir(t)
+	for _, env := range []map[string]string{
+		{},
+		{"MQ_FORGE_TOKEN": "f"},
+		{"MQ_PUSH_TOKEN": "p"},
+	} {
+		var out bytes.Buffer
+		err := run(t.Context(), []string{"tick"}, &out, &out, func(k string) string { return env[k] })
+		if err == nil || !strings.Contains(err.Error(), "MQ_PUSH_TOKEN") {
+			t.Errorf("tokens %v: %v", env, err)
 		}
-		switch path {
-		case "/git/ref/heads/main":
-			if tickError.Load() {
-				http.Error(w, "unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			fmt.Fprint(w, `{"object":{"sha":"base"}}`)
-		case "/pulls":
-			fmt.Fprint(w, `[]`)
-		case "/git/matching-refs/heads/mq/batch-":
-			if withBatch.Load() {
-				fmt.Fprintf(w, `[{"ref":"refs/heads/mq/batch-%s","object":{"sha":"tip"}}]`, key[:16])
-			} else {
-				fmt.Fprint(w, `[]`)
-			}
-		case "/git/commits/tip":
-			fmt.Fprint(w, `{"message":"Batch\n\nMq-Base: base\nMq-Candidate: fixture\nMq-Change: 8 head","parents":[{"sha":"base"}]}`)
-		case "/git/refs/heads/mq/batch-" + key[:16]:
-			if r.Method != http.MethodDelete {
-				t.Errorf("unexpected batch request method %s", r.Method)
-			}
-			withBatch.Store(false)
-			w.WriteHeader(http.StatusNoContent)
-		case "/actions/workflows/tick.yml/dispatches":
-			var dispatch struct{ Ref string }
-			if err := json.NewDecoder(r.Body).Decode(&dispatch); err != nil || r.Method != http.MethodPost || dispatch.Ref != "main" {
-				t.Errorf("unexpected tick dispatch: %s %+v, %v", r.Method, dispatch, err)
-			}
-			dispatches.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-		case "/actions/workflows/replay.yml/runs":
-			fmt.Fprint(w, `{"workflow_runs":[]}`)
-		case "/actions/runs":
-			if r.URL.Query().Get("status") == "completed" {
-				fmt.Fprint(w, `{"workflow_runs":[]}`)
-				return
-			}
-			if r.URL.Query().Get("head_sha") != "tip" {
-				t.Errorf("unexpected Actions run query: %s", r.URL)
-			}
-			fmt.Fprintf(w, `{"workflow_runs":[{"id":43,"head_branch":"mq/slot-%s-1","status":"in_progress"},{"id":42,"head_branch":"mq/batch-%s","name":"CI","status":"completed","conclusion":"failure","run_attempt":1}]}`, key[:16], key[:16])
-		case "/actions/runs/42":
-			fmt.Fprint(w, `{"id":42,"name":"CI","path":".github/workflows/ci.yml","run_attempt":1}`)
-		case "/actions/runs/42/jobs":
-			fmt.Fprint(w, `{"jobs":[{"id":5,"name":"unit","status":"completed","conclusion":"failure"}]}`)
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(server.Close)
-	connect := func(cfg config.Config, s store.Store) (tick.Queue, error) {
-		return openQueue(cfg, s, github.Config{BaseURL: server.URL, Token: "fixture", HTTPClient: server.Client()})
 	}
-	var output bytes.Buffer
-	if err := run(t.Context(), []string{"tick"}, &output, connect); err != nil {
-		t.Fatal(err)
-	}
-	var entry struct{ Action core.ActionKind }
-	if err := json.Unmarshal(output.Bytes(), &entry); err != nil || entry.Action != core.ActWait {
-		t.Fatalf("tick = %s, %v", &output, err)
-	}
-	output.Reset()
-	if err := run(t.Context(), []string{"tick", "--loop"}, &output, connect); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(output.Bytes(), &entry); err != nil || entry.Action != core.ActWait {
-		t.Fatalf("idle loop = %s, %v", &output, err)
-	}
-	tickError.Store(true)
-	if err := run(t.Context(), []string{"tick", "--loop", "--job-timeout=2m"}, &output, connect); err == nil {
-		t.Fatal("loop succeeded after a forge error")
-	}
-	tickError.Store(false)
-	output.Reset()
-	if err := run(t.Context(), []string{"status", "--json"}, &output, connect); err != nil {
-		t.Fatal(err)
-	}
-	var status tick.Status
-	if err := json.Unmarshal(output.Bytes(), &status); err != nil || status.QueueDepth != 0 || status.LastDecisionTime != nil {
-		t.Fatalf("status = %s, %v", &output, err)
-	}
-	withBatch.Store(true)
-	ctx := t.Context()
-	s, err := dir.Open(dirPath)
+}
+
+func TestQueueIsWiredFromTheConfiguration(t *testing.T) {
+	inConfiguredDir(t)
+	env := map[string]string{"MQ_FORGE_TOKEN": "f", "MQ_PUSH_TOKEN": "p"}
+	var out bytes.Buffer
+	cfg, s := loadForTest(t)
+	q, ci, err := openQueue(cfg, s, func(k string) string { return env[k] }, &out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	if err := run(ctx, []string{"plan"}, &output, connect); err != nil {
+	if q.Forge == nil || q.CI == nil || ci == nil || q.ReadSlots == nil || q.Config.MaxBatch != 3 ||
+		q.Method != "squash" || q.Config.BatchTimeout.Minutes() != 40 || q.Version != version {
+		t.Fatalf("queue wired as %+v", q)
+	}
+}
+
+func TestReportRunsOnlyInActions(t *testing.T) {
+	inConfiguredDir(t)
+	t.Setenv("GITHUB_RUN_ID", "")
+	var out bytes.Buffer
+	err := run(t.Context(), []string{"report", "--job", "test", "--whole", "make test"}, &out, &out, os.Getenv)
+	if err == nil || !strings.Contains(err.Error(), "GITHUB_RUN_ID") {
+		t.Fatalf("mq report outside Actions: %v", err)
+	}
+}
+
+func loadForTest(t *testing.T) (cfg config.Config, s store.Store) {
+	t.Helper()
+	cfg, err := config.Load("mergequeue.toml")
+	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := getJSON[replayPlan](ctx, s, "runs/"+key+"/plan.json")
-	if err != nil || plan == nil || !plan.WholeJob || plan.JobName != "unit" || plan.WorkflowRef != ".github/workflows/ci.yml" || len(plan.Commits) != 2 || plan.Commits[1] != "tip" {
-		t.Fatalf("plan = %+v, %v", plan, err)
-	}
-	output.Reset()
-	if err := run(ctx, []string{"tick", "--loop", "--job-timeout=2m"}, &output, connect); err != nil {
+	s, err = openStore(t.Context(), cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if dispatches.Load() != 1 || withBatch.Load() {
-		t.Fatalf("due loop = %s, dispatch count = %d, batch still open = %v", &output, dispatches.Load(), withBatch.Load())
-	}
+	return cfg, s
 }

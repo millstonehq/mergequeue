@@ -1,43 +1,49 @@
-// Package ci is the interface to the CI system: GitHub Actions or GitLab CI.
+// Package ci is the interface to the CI system. Only GitHub Actions is implemented.
 package ci
 
 import (
 	"context"
 
-	"github.com/millstonehq/mergequeue/internal/core"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// Job is one job of a finished run, final attempt. RunID, Attempt and Name locate the job's
-// report: store.ReportPrefix + "<RunID>/<Attempt>/<Name>/". Job names are unique within one
-// workflow run or pipeline.
+// Job is one failed job of a required run, final attempt. RunID, Attempt and Name locate the
+// job's report in the store: reports/<RunID>/<Attempt>/<Name>/.
 type Job struct {
-	ID          string
-	Workflow    string // workflow name (GitHub Actions) or pipeline name (GitLab CI)
-	WorkflowRef string // dispatchable workflow filename, when supported
-	RunID       string // the workflow run or pipeline that ran this attempt
-	Attempt     int    // run attempt (GitHub Actions) or job retry count + 1 (GitLab CI)
-	Name        string
-	Passed      bool
+	Workflow string `json:"workflow"`
+	RunID    string `json:"run_id"`
+	Attempt  int    `json:"attempt"`
+	Name     string `json:"name"`
 }
 
-// CI starts and reads runs. Start is safe to repeat: it starts nothing when a run for the
-// same ref and inputs already exists.
+// Runs is the combined state of the required workflows on one commit.
+type Runs struct {
+	// RunNone: no required workflow has a run. RunRunning: any is queued or running, or one has
+	// no run yet. RunPassed: every required workflow's newest run succeeded. RunFailed: every
+	// one finished and any did not succeed (failed, cancelled, timed out).
+	State  machine.RunState
+	Failed []Job
+	URL    string // a link for the PR status: the first failed run, else the first run
+}
+
+// Replay is the replay run for one batch attempt.
+type Replay struct {
+	State machine.RunState // RunPassed and RunFailed both mean finished
+	URL   string
+}
+
 type CI interface {
-	// Redispatch schedules a successor tick on the base branch.
+	// Runs reads the required workflows' newest runs for head.
+	Runs(ctx context.Context, head string) (Runs, error)
+	// StartReplay dispatches the replay workflow from the base branch with the batch key, the
+	// commits (main, then one per member) and the failed jobs, unless a replay for key and
+	// head exists.
+	StartReplay(ctx context.Context, key, head string, commits []string, failed []Job) error
+	// Replay reads the replay run for key and head.
+	Replay(ctx context.Context, key, head string) (Replay, error)
+
+	// Reporting and cleanup: errors never stop a tick.
+	Cancel(ctx context.Context, head string) error
+	// Redispatch starts the tick workflow again on the base branch.
 	Redispatch(ctx context.Context) error
-	// StartBatch dispatches the configured batch workflows on the batch branch. With none
-	// configured it does nothing: the branch push started the runs.
-	StartBatch(ctx context.Context, b *core.Batch) error
-	// BatchRun combines every run started for the batch head SHA into one Run, or returns
-	// nil when none has started. It runs while any runs and passes only when all passed.
-	BatchRun(ctx context.Context, b *core.Batch) (*core.Run, error)
-	// StartReplay starts the replay pipeline for a failed batch run.
-	StartReplay(ctx context.Context, b *core.Batch, run *core.Run) error
-	// ReplayRun returns the replay run started for run, or nil.
-	ReplayRun(ctx context.Context, b *core.Batch, run *core.Run) (*core.Run, error)
-	// Jobs lists a finished run's jobs, final attempt of each.
-	Jobs(ctx context.Context, run *core.Run) ([]Job, error)
-	// RecentBatchDurations returns the durations of up to n most recent completed batch
-	// runs, first attempt, start to finish.
-	RecentBatchDurations(ctx context.Context, n int) ([]int64, error)
 }

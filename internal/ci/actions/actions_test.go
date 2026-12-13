@@ -2,220 +2,208 @@ package actions
 
 import (
 	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"os"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/millstonehq/mergequeue/internal/ci"
-	"github.com/millstonehq/mergequeue/internal/core"
-	"github.com/millstonehq/mergequeue/internal/forge/github"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-const repo = "/repos/example/project"
+var (
+	head  = strings.Repeat("a", 40)
+	other = strings.Repeat("b", 40)
+)
 
-var batch = &core.Batch{Key: "batch-key", Branch: "mq/batch-example", Members: []core.Member{{Commit: "batch-head"}}}
+const batchBranch = "mq/batch-0123456789abcdef"
 
-func fixture(t *testing.T, name string) []byte {
-	t.Helper()
-	data, err := os.ReadFile("testdata/" + name + ".json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
-func serve(t *testing.T, workflows []string, handler http.HandlerFunc) *Actions {
-	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	a, err := New(Config{
-		Config:         github.Config{BaseURL: srv.URL, Repository: "example/project", Token: "forge-token", PushToken: "push-token", HTTPClient: srv.Client()},
-		BatchWorkflows: workflows, ReplayWorkflow: ".github/workflows/replay.yml",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a
-}
-
-func TestBatchRun(t *testing.T) {
-	var variants map[string]json.RawMessage
-	if err := json.Unmarshal(fixture(t, "runs-second"), &variants); err != nil {
-		t.Fatal(err)
-	}
-	for _, tt := range []struct {
-		name    string
-		state   core.RunState
-		passed  bool
-		pending bool
-	}{
-		{"running", core.RunRunning, false, false},
-		{"failed", core.RunDone, false, false},
-		{"passed", core.RunDone, true, false},
-		{"skipped", core.RunDone, true, false},
-		{"rerun-running", core.RunQueued, false, true},
-		{"rerun-after-completion", core.RunDone, false, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			a := serve(t, nil, func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case repo + "/actions/runs":
-					if r.URL.Query().Get("head_sha") != "batch-head" {
-						t.Errorf("unexpected head in %s", r.URL)
-					}
-					if r.URL.Query().Get("page") == "2" {
-						w.Write(variants[tt.name])
-					} else {
-						w.Header().Set("Link", "<?head_sha=batch-head&page=2>; rel=\"next\"")
-						w.Write(fixture(t, "runs-first"))
-					}
-				case repo + "/actions/runs/100/jobs":
-					if tt.name == "rerun-after-completion" {
-						w.Write(fixture(t, "queued-jobs"))
-					} else {
-						w.Write(fixture(t, "jobs"))
-					}
-				case repo + "/actions/runs/200/jobs":
-					w.Write(fixture(t, "jobs"))
-				default:
-					t.Errorf("unexpected request %s", r.URL)
-					http.NotFound(w, r)
-				}
-			})
-			run, err := a.BatchRun(t.Context(), batch)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if run.ID != "100,200" || run.State != tt.state || run.Passed != tt.passed || run.RerunsPending != tt.pending {
-				t.Fatalf("BatchRun = %+v", run)
-			}
-			started := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-			if !run.StartedAt.Equal(started) {
-				t.Fatalf("StartedAt = %s, want %s", run.StartedAt, started)
-			}
-			if tt.passed && !run.FinishedAt.Equal(started.Add(6*time.Minute)) {
-				t.Fatalf("FinishedAt = %s", run.FinishedAt)
-			}
-		})
-	}
-}
-
-func TestDispatchAndReplay(t *testing.T) {
-	postCount := map[string]int{}
-	a := serve(t, []string{".github/workflows/ci.yml"}, func(w http.ResponseWriter, r *http.Request) {
-		endpoint := strings.TrimPrefix(r.URL.Path, repo+"/actions/workflows/")
-		workflow, operation, _ := strings.Cut(endpoint, "/")
-		switch {
-		case r.Method == "GET" && operation == "runs":
-			switch {
-			case postCount[workflow] == 0:
-				fmt.Fprint(w, `{"workflow_runs":[]}`)
-			case workflow == "replay.yml":
-				w.Write(fixture(t, "replay-run"))
-			case workflow == "ci.yml":
-				w.Write(fixture(t, "runs-first"))
-			default:
-				t.Errorf("unknown workflow %q", workflow)
-			}
-		case r.Method == "POST" && operation == "dispatches":
-			var in struct {
-				Ref    string
-				Inputs map[string]string
-			}
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-				t.Error(err)
-			}
-			if in.Ref != batch.Branch {
-				t.Errorf("dispatch ref = %s", in.Ref)
-			}
-			if workflow == "replay.yml" && (in.Inputs["batch_key"] != "batch-key" || in.Inputs["run_ids"] != "100,200") {
-				t.Errorf("replay inputs = %v", in.Inputs)
-			}
-			if workflow == "ci.yml" && len(in.Inputs) > 0 {
-				t.Errorf("batch inputs = %v", in.Inputs)
-			}
-			postCount[workflow]++
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == "GET" && r.URL.Path == repo+"/actions/runs/300/jobs":
-			w.Write(fixture(t, "jobs"))
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-			http.NotFound(w, r)
+func TestRunsCombinesRequiredWorkflows(t *testing.T) {
+	t.Run("no run for any required workflow", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(1, "Unrelated", batchBranch, head, "completed", "failure", 1)
+		f.addRun(2, "CI", batchBranch, other, "completed", "success", 1)
+		got, err := f.adapter("CI", "Lint").Runs(t.Context(), head)
+		if err != nil || got.State != machine.RunNone || got.Failed != nil {
+			t.Fatalf("Runs = %+v, %v; want none", got, err)
 		}
 	})
-	failed := &core.Run{ID: "100,200"}
+	t.Run("one required workflow has no run yet", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(1, "CI", batchBranch, head, "completed", "failure", 1)
+		f.addRun(2, "Lint", batchBranch, head, "completed", "success", 2)
+		got, err := f.adapter("CI", "Lint", "E2E").Runs(t.Context(), head)
+		if err != nil || got.State != machine.RunRunning {
+			t.Fatalf("Runs = %+v, %v; want running", got, err)
+		}
+	})
+	t.Run("one is still running", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(1, "CI", batchBranch, head, "completed", "failure", 1)
+		f.addRun(2, "Lint", batchBranch, head, "in_progress", "", 2)
+		got, err := f.adapter("CI", "Lint").Runs(t.Context(), head)
+		if err != nil || got.State != machine.RunRunning {
+			t.Fatalf("Runs = %+v, %v; want running", got, err)
+		}
+	})
+	t.Run("the newest run of each workflow decides", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(1, "CI", batchBranch, head, "completed", "failure", 1)
+		f.addRun(2, "CI", batchBranch, head, "completed", "success", 5, "event", "workflow_dispatch")
+		f.addRun(3, "Lint", batchBranch, head, "completed", "success", 2)
+		f.addRun(4, "Unrelated", batchBranch, head, "completed", "failure", 3)
+		got, err := f.adapter("CI", "Lint").Runs(t.Context(), head)
+		want := ci.Runs{State: machine.RunPassed, URL: "https://github.com/example/project/actions/runs/2"}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Runs = %+v, %v; want %+v", got, err, want)
+		}
+	})
+	t.Run("a skipped run did not pass", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(1, "CI", batchBranch, head, "completed", "skipped", 1)
+		got, err := f.adapter("CI").Runs(t.Context(), head)
+		if err != nil || got.State != machine.RunFailed {
+			t.Fatalf("Runs = %+v, %v; want failed", got, err)
+		}
+	})
+	t.Run("every failed job of every failed run", func(t *testing.T) {
+		f := newFake(t)
+		f.addRun(10, "CI", batchBranch, head, "completed", "failure", 1, "run_attempt", 2)
+		f.addJob(10, "unit", "failure", 2)
+		f.addJob(10, "build", "success", 1)
+		f.addJob(10, "docs", "skipped", 1)
+		f.addJob(10, "integration", "failure", 1) // failed in attempt 1, not rerun
+		f.addRun(20, "Lint", batchBranch, head, "completed", "success", 2)
+		f.addJob(20, "lint", "success", 1)
+		f.addRun(30, "E2E", batchBranch, head, "completed", "cancelled", 3)
+		f.addJob(30, "browser", "cancelled", 1)
+		f.addJob(30, "api", "timed_out", 1)
+		got, err := f.adapter("CI", "Lint", "E2E").Runs(t.Context(), head)
+		want := ci.Runs{State: machine.RunFailed, URL: "https://github.com/example/project/actions/runs/10", Failed: []ci.Job{
+			{Workflow: "CI", RunID: "10", Attempt: 1, Name: "integration"},
+			{Workflow: "CI", RunID: "10", Attempt: 2, Name: "unit"},
+			{Workflow: "E2E", RunID: "30", Attempt: 1, Name: "api"},
+			{Workflow: "E2E", RunID: "30", Attempt: 1, Name: "browser"},
+		}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Runs = %+v, %v\nwant %+v", got, err, want)
+		}
+	})
+}
+
+func TestStartReplayIsIdempotentAndUsesTheBaseBranch(t *testing.T) {
+	f := newFake(t)
+	a := f.adapter("CI")
+	commits := []string{strings.Repeat("0", 40), strings.Repeat("1", 40), head}
+	failed := []ci.Job{{Workflow: "CI", RunID: "10", Attempt: 2, Name: "unit"}}
+	// An older replay for another head on the base branch is not this head's replay.
+	f.addRun(5, "mq-replay", "main", commits[0], "completed", "success", 1,
+		"event", "workflow_dispatch", "display_title", ReplayRunName(other))
+
+	if r, err := a.Replay(t.Context(), "key", head); err != nil || r.State != machine.RunNone {
+		t.Fatalf("Replay before start = %+v, %v; want none", r, err)
+	}
 	for range 2 {
-		if err := a.StartBatch(t.Context(), batch); err != nil {
-			t.Fatal(err)
-		}
-		if err := a.StartReplay(t.Context(), batch, failed); err != nil {
+		if err := a.StartReplay(t.Context(), "key", head, commits, failed); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if !reflect.DeepEqual(postCount, map[string]int{"ci.yml": 1, "replay.yml": 1}) {
-		t.Fatalf("dispatch counts = %v", postCount)
+	got := f.dispatches()
+	if len(got) != 1 {
+		t.Fatalf("%d replay dispatches; want 1", len(got))
 	}
-	run, err := a.ReplayRun(t.Context(), batch, failed)
-	if err != nil || run == nil || run.ID != "300" || !run.Passed {
-		t.Fatalf("ReplayRun = %+v, %v", run, err)
+	d := got[0]
+	if d.Path != repoPath+"/actions/workflows/mq-replay.yml/dispatches" || d.Body["ref"] != "main" || d.Body["return_run_details"] != true {
+		t.Fatalf("dispatch = %+v; want the replay workflow on main", d)
+	}
+	inputs := d.Body["inputs"].(map[string]any)
+	wantJobs := `[{"workflow":"CI","run_id":"10","attempt":2,"name":"unit"}]`
+	if inputs["key"] != "key" || inputs["head"] != head || inputs["commits"] != strings.Join(commits, ",") || inputs["jobs"] != wantJobs {
+		t.Fatalf("inputs = %v", inputs)
+	}
+	var decoded []ci.Job
+	if err := json.Unmarshal([]byte(inputs["jobs"].(string)), &decoded); err != nil || !reflect.DeepEqual(decoded, failed) {
+		t.Fatalf("jobs input decodes to %+v, %v", decoded, err)
+	}
+
+	r, err := a.Replay(t.Context(), "key", head)
+	if err != nil || r.State != machine.RunRunning || r.URL != "https://github.com/example/project/actions/runs/9001" {
+		t.Fatalf("Replay = %+v, %v; want the dispatched run, running", r, err)
 	}
 }
 
-func TestJobsAndDurations(t *testing.T) {
-	a := serve(t, nil, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case repo + "/actions/runs/100":
-			w.Write(fixture(t, "workflow-run"))
-		case repo + "/actions/runs/100/jobs":
-			if r.URL.Query().Get("filter") != "latest" {
-				t.Errorf("unexpected job filter in %s", r.URL)
-			}
-			w.Write(fixture(t, "jobs-final"))
-		case repo + "/actions/runs":
-			w.Write(fixture(t, "recent"))
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-			http.NotFound(w, r)
+func TestStartReplayRefusesAReplayWorkflowWithoutRunName(t *testing.T) {
+	f := newFake(t)
+	f.runName = func(map[string]any) string { return "mq-replay" }
+	err := f.adapter("CI").StartReplay(t.Context(), "key", head, []string{head}, nil)
+	if err == nil || !strings.Contains(err.Error(), "run-name") {
+		t.Fatalf("StartReplay = %v; want an error naming run-name", err)
+	}
+	if inputs := f.dispatches()[0].Body["inputs"].(map[string]any); inputs["jobs"] != "[]" {
+		t.Fatalf("jobs input for no failed jobs = %v; want []", inputs["jobs"])
+	}
+}
+
+func TestReplayState(t *testing.T) {
+	for _, tt := range []struct {
+		status, conclusion string
+		want               machine.RunState
+	}{
+		{"queued", "", machine.RunRunning},
+		{"completed", "success", machine.RunPassed},
+		{"completed", "failure", machine.RunFailed},
+		{"completed", "cancelled", machine.RunFailed},
+	} {
+		f := newFake(t)
+		f.addRun(7, "mq-replay", "main", other, tt.status, tt.conclusion, 1,
+			"event", "workflow_dispatch", "display_title", ReplayRunName(head))
+		f.addRun(8, "mq-replay", batchBranch, head, "completed", "success", 2,
+			"event", "workflow_dispatch", "display_title", ReplayRunName(head)) // not on the base branch
+		got, err := f.adapter("CI").Replay(t.Context(), "key", head)
+		if err != nil || got.State != tt.want || !strings.HasSuffix(got.URL, "/7") {
+			t.Errorf("%s/%s: Replay = %+v, %v; want %s", tt.status, tt.conclusion, got, err, tt.want)
 		}
-	})
-	if err := a.StartBatch(t.Context(), batch); err != nil {
+		if q := f.requests[0].Query; !strings.Contains(q, "branch=main") || !strings.Contains(q, "event=workflow_dispatch") {
+			t.Errorf("replay lookup query %q; want branch=main and event=workflow_dispatch", q)
+		}
+	}
+}
+
+func TestCancel(t *testing.T) {
+	f := newFake(t)
+	f.addRun(1, "CI", batchBranch, head, "in_progress", "", 1)
+	f.addRun(2, "Lint", batchBranch, head, "queued", "", 2)
+	f.addRun(3, "E2E", batchBranch, head, "completed", "failure", 3)
+	f.addRun(4, "Deploy", "main", head, "in_progress", "", 4) // main after a fast-forward
+	f.addRun(5, "mq-replay", "main", other, "in_progress", "", 5,
+		"event", "workflow_dispatch", "display_title", ReplayRunName(head))
+	if err := f.adapter("CI").Cancel(t.Context(), head); err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := a.Jobs(t.Context(), &core.Run{ID: "100"})
-	want := []ci.Job{{ID: "902", Workflow: "Tests", WorkflowRef: ".github/workflows/ci.yml", RunID: "100", Attempt: 3, Name: "integration"}}
-	if err != nil || !reflect.DeepEqual(jobs, want) {
-		t.Fatalf("Jobs = %+v, %v, want %+v", jobs, err, want)
-	}
-	durations, err := a.RecentBatchDurations(t.Context(), 1)
-	if err != nil || !reflect.DeepEqual(durations, []int64{300}) {
-		t.Fatalf("RecentBatchDurations = %v, %v", durations, err)
+	got := f.cancels()
+	if want := []string{"2", "1", "5"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cancelled runs %v; want %v", got, want)
 	}
 }
 
 func TestRedispatch(t *testing.T) {
-	calls := 0
-	a := serve(t, nil, func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.Method != http.MethodPost || r.URL.Path != repo+"/actions/workflows/tick.yml/dispatches" {
-			t.Errorf("unexpected request %s %s", r.Method, r.URL)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !reflect.DeepEqual(body, map[string]any{"ref": "release/v2"}) {
-			t.Errorf("dispatch body = %v, %v", body, err)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	a.cfg.TickWorkflow = ".github/workflows/tick.yml"
-	a.cfg.BaseBranch = "release/v2"
-	if err := a.Redispatch(t.Context()); err != nil {
+	f := newFake(t)
+	if err := f.adapter("CI").Redispatch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 {
-		t.Fatalf("dispatch calls = %d, want 1", calls)
+	got := f.dispatches()
+	if len(got) != 1 || got[0].Path != repoPath+"/actions/workflows/mq-tick.yml/dispatches" || got[0].Body["ref"] != "main" {
+		t.Fatalf("dispatches = %+v; want mq-tick on main", got)
+	}
+}
+
+func TestRunsQueryFiltersByHead(t *testing.T) {
+	f := newFake(t)
+	if _, err := f.adapter("CI").Runs(t.Context(), head); err != nil {
+		t.Fatal(err)
+	}
+	q, err := url.ParseQuery(f.requests[0].Query)
+	if err != nil || q.Get("head_sha") != head || f.requests[0].Path != repoPath+"/actions/runs" {
+		t.Fatalf("request %+v; want /actions/runs?head_sha=%s", f.requests[0], head)
 	}
 }

@@ -1,8 +1,0 @@
-{
-  "red":{"check_runs":[{"id":1,"name":"unit","status":"completed","conclusion":"failure"}]},
-  "missing":{"check_runs":[]},
-  "skipped":{"check_runs":[{"id":1,"name":"unit","status":"completed","conclusion":"skipped"}]},
-  "green":{"check_runs":[{"id":1,"name":"unit","status":"completed","conclusion":"success"}]},
-  "rerun":{"check_runs":[{"id":2,"name":"unit","status":"completed","conclusion":"success"},{"id":1,"name":"unit","status":"completed","conclusion":"failure"}]},
-  "regressed":{"check_runs":[{"id":1,"name":"unit","status":"completed","conclusion":"success"},{"id":2,"name":"unit","status":"completed","conclusion":"failure"}]}
-}

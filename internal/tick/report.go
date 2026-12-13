@@ -1,0 +1,98 @@
+package tick
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/millstonehq/mergequeue/internal/ci"
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
+)
+
+const issueTitle = "Merge queue"
+
+// report tells people what the tick did. It returns nothing: a failure here is logged through
+// note and never reaches the queue's progress (DESIGN.md guarantee 4).
+func report(ctx context.Context, q Queue, changes []machine.Change, prev, next machine.Record, runs *ci.Runs, reason string, note func(string, error)) {
+	if changes == nil {
+		note("report", q.Forge.UpsertIssue(ctx, issueTitle, "The queue has stopped: "+reason+".\n\nUpgrade the mq version the tick workflow runs.", true))
+		return
+	}
+	if equal(prev, next) {
+		return
+	}
+
+	for _, c := range changes {
+		ex, now := next.Excluded[c.ID]
+		if _, before := prev.Excluded[c.ID]; !now || before {
+			continue
+		}
+		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
+		if ex.Reason == "merged" {
+			body := fmt.Sprintf("%s\nMerged by the merge queue in %s.", marker, prev.Head)
+			note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
+			if q.Method == forge.Squash {
+				note("close", q.Forge.Close(ctx, c.ID))
+			}
+			continue
+		}
+		body := fmt.Sprintf("%s\nRemoved from the merge queue: %s.\n\nPush a fix or add the label again to retry.", marker, ex.Reason)
+		note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
+		note("remove label", q.Forge.RemoveLabel(ctx, c.ID))
+	}
+
+	position := 0
+	for _, c := range changes {
+		status := forge.Status{State: forge.StatusPending}
+		switch ex, out := next.Excluded[c.ID]; {
+		case out && ex.Reason == "merged":
+			continue
+		case out:
+			status = forge.Status{State: forge.StatusFailure, Description: "Removed: " + ex.Reason}
+		case slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID }):
+			status.Description = fmt.Sprintf("In the batch (%s)", next.Phase)
+			if runs != nil {
+				status.URL = runs.URL
+			}
+		case !c.Ready:
+			status.Description = "Waiting for its own required checks"
+		default:
+			position++
+			status.Description = fmt.Sprintf("Queued, position %d", position)
+		}
+		if len(status.Description) > 140 {
+			status.Description = status.Description[:137] + "..."
+		}
+		note("status", q.Forge.SetStatus(ctx, c.Head, status))
+	}
+
+	if prev.Phase != machine.Idle && next.Phase == machine.Idle {
+		note("delete batch branches", q.Forge.DeleteBranches(ctx, ""))
+		if prev.Head != "" && reason != "merged" {
+			note("cancel runs", q.CI.Cancel(ctx, prev.Head))
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "State: **%s**. Last change: %s.\n", next.Phase, reason)
+	if len(next.Members) > 0 {
+		var ids []string
+		for _, m := range next.Members {
+			ids = append(ids, fmt.Sprintf("#%d", m.ID))
+		}
+		fmt.Fprintf(&b, "\nBatch: %s on %s.\n", strings.Join(ids, ", "), next.Base)
+	}
+	var out []string
+	for id, ex := range next.Excluded {
+		if ex.Reason != "merged" {
+			out = append(out, fmt.Sprintf("- #%d: %s", id, ex.Reason))
+		}
+	}
+	slices.Sort(out)
+	if len(out) > 0 {
+		fmt.Fprintf(&b, "\nRemoved from the queue:\n%s\n", strings.Join(out, "\n"))
+	}
+	note("issue", q.Forge.UpsertIssue(ctx, issueTitle, b.String(), true))
+}

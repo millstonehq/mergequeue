@@ -1,0 +1,17 @@
+{
+  "total_count": 1,
+  "workflows": [
+    {
+      "id": 338050158,
+      "node_id": "W_kwDOMZ6oes4UJjxu",
+      "name": "CI",
+      "path": ".github/workflows/ci.yml",
+      "state": "active",
+      "created_at": "2026-08-19T13:46:10.000-05:00",
+      "updated_at": "2026-08-19T13:46:10.000-05:00",
+      "url": "https://api.github.com/repos/example/project/actions/workflows/338050158",
+      "html_url": "https://github.com/example/project/blob/main/.github/workflows/ci.yml",
+      "badge_url": "https://github.com/example/project/workflows/CI/badge.svg"
+    }
+  ]
+}

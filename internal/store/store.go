@@ -1,5 +1,5 @@
-// Package store is the interface to the object store holding reports, plans, slot results,
-// verdicts and decisions.
+// Package store is the interface to the object store holding test reports and replay
+// results.
 package store
 
 import "context"
@@ -15,10 +15,6 @@ type Store interface {
 const (
 	// ReportPrefix + "<run>/<attempt>/<job>/" holds a job's JUnit files and report.json.
 	ReportPrefix = "reports/"
-	// RunPrefix + "<batch key>/" holds plan.json, slot-<k>.json and verdict.json.
-	RunPrefix = "runs/"
-	// DecisionPrefix + "<batch key>.json" holds the batch's Decision.
-	DecisionPrefix = "decisions/"
-	// BaseFailsPrefix + "<base sha>.json" marks a base-fails decision on that base.
-	BaseFailsPrefix = "base-fails/"
+	// ReplayPrefix + "<head>/" holds plan.json and slot-<k>.json for the batch head.
+	ReplayPrefix = "replays/"
 )

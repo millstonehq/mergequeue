@@ -1,4 +1,4 @@
-// Package config loads the queue's repository configuration.
+// Package config loads mergequeue.toml.
 package config
 
 import (
@@ -8,26 +8,28 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/bmatcuk/doublestar/v4"
-	"github.com/millstonehq/mergequeue/internal/core"
+
+	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
 type Config struct {
-	Forge          string
-	Repository     string
-	BaseBranch     string `toml:"base_branch"`
-	Label          string
-	MaxBatch       int      `toml:"max_batch"`
-	BaseDriftPaths []string `toml:"base_drift_paths"`
-	Admission      struct {
+	Repository  string
+	BaseBranch  string `toml:"base_branch"`
+	Label       string
+	MaxBatch    int               `toml:"max_batch"`
+	MergeMethod forge.MergeMethod `toml:"merge_method"`
+	Admission   struct {
 		RequiredChecks []string `toml:"required_checks"`
 	}
 	CI struct {
-		Batch      []string
-		Replay     string
-		Tick       string
-		JobTimeout string `toml:"job_timeout"`
-		StartLimit string `toml:"start_limit"`
+		Required     []string
+		Replay       string
+		Tick         string
+		StartLimit   string `toml:"start_limit"`
+		BatchTimeout string `toml:"batch_timeout"`
+		ReplayLimit  string `toml:"replay_limit"`
+		PublishLimit string `toml:"publish_limit"`
 	}
 	Store struct {
 		URL       string
@@ -35,7 +37,7 @@ type Config struct {
 		Endpoint  string
 		PathStyle *bool `toml:"path_style"`
 	}
-	Core core.Config `toml:"-"`
+	Machine machine.Config `toml:"-"`
 }
 
 func Load(filename string) (Config, error) {
@@ -47,40 +49,49 @@ func Load(filename string) (Config, error) {
 	if keys := metadata.Undecoded(); len(keys) != 0 {
 		return c, fmt.Errorf("unknown configuration key %s", keys[0])
 	}
-	if c.Forge != "github" && c.Forge != "gitlab" {
-		return c, fmt.Errorf("forge must be github or gitlab")
+	return c, c.validate()
+}
+
+func (c *Config) validate() error {
+	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 {
+		return fmt.Errorf("repository, base_branch, label and a positive max_batch are required")
 	}
-	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 || c.CI.Replay == "" {
-		return c, fmt.Errorf("repository, base_branch, label, positive max_batch and ci.replay are required")
+	if c.MergeMethod != forge.Merge && c.MergeMethod != forge.Squash {
+		return fmt.Errorf("merge_method must be merge or squash")
 	}
-	for _, glob := range c.BaseDriftPaths {
-		if !doublestar.ValidatePattern(glob) {
-			return c, fmt.Errorf("invalid base_drift_paths glob %q", glob)
+	if len(c.Admission.RequiredChecks) == 0 || len(c.CI.Required) == 0 {
+		return fmt.Errorf("admission.required_checks and ci.required must each name at least one check")
+	}
+	if c.CI.Replay == "" || c.CI.Tick == "" {
+		return fmt.Errorf("ci.replay and ci.tick are required")
+	}
+	c.Machine.MaxBatch = c.MaxBatch
+	for _, limit := range []struct {
+		name  string
+		value string
+		into  *time.Duration
+	}{
+		{"ci.start_limit", c.CI.StartLimit, &c.Machine.StartLimit},
+		{"ci.batch_timeout", c.CI.BatchTimeout, &c.Machine.BatchTimeout},
+		{"ci.replay_limit", c.CI.ReplayLimit, &c.Machine.ReplayLimit},
+		{"ci.publish_limit", c.CI.PublishLimit, &c.Machine.PublishLimit},
+	} {
+		d, err := time.ParseDuration(limit.value)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("%s must be a positive duration", limit.name)
 		}
-	}
-	c.Core.MaxBatch = c.MaxBatch
-	c.Core.JobTimeout, err = time.ParseDuration(c.CI.JobTimeout)
-	if err != nil || c.Core.JobTimeout <= 0 {
-		return c, fmt.Errorf("ci.job_timeout must be a positive duration")
-	}
-	c.Core.StartLimit, err = time.ParseDuration(c.CI.StartLimit)
-	if err != nil || c.Core.StartLimit <= 0 {
-		return c, fmt.Errorf("ci.start_limit must be a positive duration")
+		*limit.into = d
 	}
 	u, err := url.Parse(c.Store.URL)
-	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		!(u.Scheme == "s3" && u.Host != "" || u.Scheme == "file" && u.Host == "" && u.Path != "") {
-		return c, fmt.Errorf("store.url must be an s3://bucket/prefix or file:///directory URL")
-	}
-	if c.Store.PathStyle != nil && u.Scheme != "s3" {
-		return c, fmt.Errorf("store.path_style requires an S3 URL")
+	if err != nil || u.Scheme != "s3" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("store.url must be an s3://bucket/prefix URL")
 	}
 	if c.Store.Endpoint != "" {
 		endpoint, err := url.Parse(c.Store.Endpoint)
-		if u.Scheme != "s3" || err != nil || endpoint.Host == "" || endpoint.User != nil ||
-			endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
-			return c, fmt.Errorf("store.endpoint must be an HTTP or HTTPS S3 endpoint")
+		if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" ||
+			endpoint.Fragment != "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+			return fmt.Errorf("store.endpoint must be an HTTP or HTTPS S3 endpoint")
 		}
 	}
-	return c, nil
+	return nil
 }

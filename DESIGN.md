@@ -1,329 +1,227 @@
 # mergequeue design
 
-`mq` is a batching merge queue for GitHub and GitLab repositories. It tests up to N queued
-changes together with one full CI run on top of the base branch. When that run passes, it
-merges them. When the run fails, it reruns only the failed tests at each prefix of the batch,
-in parallel, and removes the change where they first fail.
+`mq` is a batching merge queue for GitHub. It tests up to N labelled pull requests together with
+one CI run on top of main. When the run passes, main is fast-forwarded to the tested commit.
+When it fails, `mq` reruns only the failed tests at main, main+1, ... main+n in one parallel
+round, and removes the first change from which they fail.
 
 ## Guarantees
 
-1. The base branch only receives changes from a batch whose full CI run passed, or whose
-   failed tests passed at every prefix when rerun (a flake, reported as an issue).
-2. Every batch whose CI run completes ends in one outcome from a fixed set (see Outcomes).
-   No outcome leaves the same batch to be tested again.
-3. The same records always produce the same decision. `decide` is a pure function of a
-   snapshot read from the forge and the store, so a test can replay any recorded tick.
-4. Changes to the queue itself (its code, its workflows, its version pin) are queued like any
-   other change (see The queue's own changes).
-5. Nothing waits on a person or an agent. The queue holds only while the base branch itself
-   fails or CI cannot start, and it resumes by itself when the base branch moves or CI
-   starts. An alert fires when no batch has finished for 30 minutes while changes are queued.
+Each guarantee names the test that fails when it breaks. A change that weakens one of these
+tests in the same commit as the code it checks is refused in review.
 
-## Flow
-
-```
- change labelled ─► change's own checks pass ─► admitted
-                                                  │
-           every minute: mq tick (observe ─► decide ─► act, one action)
-                                                  │
-                                                  ▼
-             build batch: base + one squash commit per change, oldest label first, at most N
-                                                  │
-                                          full CI run on the batch branch
-                                                  │
-                        passes ◄──────────────────┴──────────────────► fails
-                          │                                              │
-            merge each change in order                replay: the first failed job's failing tests
-            at its tested head                        at base, base+1, base+1+2 ... in parallel
-                                                                         │
-                ┌─────────────────────┬──────────────────────┬──────────┴──────────┐
-        first fails at change k   fail at the base    pass at every commit     anything else
-                │                     │                      │                     │
-         eject change k;        hold until the base   merge the batch,        eject every change
-         the rest re-batch      branch moves          file a flake issue      in the batch
-```
-
-## Components
-
-```
-              ┌──────────── core (pure, no I/O) ─────────────┐
-  snapshot ─► │ decide(snapshot) → one action                │ ─► action
-              │ verdict(slot results) → one verdict          │
-              └──────────────────────────────────────────────┘
-      ▲                                                            │
-      │ observe                                               act  ▼
-  ┌───┴──────────────────────────── adapters ─────────────────────┴───┐
-  │ forge: github | gitlab      ci: actions | gitlab-ci     store: s3 │
-  └───────────────────────────────────────────────────────────────────┘
-  host: anything that runs `mq tick` once a minute, one at a time
-```
-
-| Package | Does | I/O |
+| # | Guarantee | Enforced by |
 |---|---|---|
-| `internal/core` | snapshot and action types, `Decide`, `Verdict`, `BatchKey` | none |
-| `internal/tick` | builds the snapshot from the adapters, calls `Decide`, carries out the action | through the interfaces only |
-| `internal/forge` | interface, plus `github` and `gitlab` implementations | forge API, git |
-| `internal/ci` | interface, plus `actions` and `gitlabci` implementations | CI API |
-| `internal/store` | interface, plus `s3` and `dir` (local and tests) implementations | object storage |
-| `internal/junit` | parses JUnit XML into test ids and results | files |
-| `internal/config` | reads `mergequeue.toml` | file |
-| `cmd/mq` | `tick`, `report`, `plan`, `slot`, `verdict`, `status` | |
+| 1 | main only ever points at a commit that passed every required workflow, or whose reruns blame no change in the batch | the only write to main is `FastForward` from the batch's base to its tested head (`TestForgeHasNoMergeCall` pins `forge.Forge`'s methods); `TestEveryPathEndsIdle` checks every entry to Publishing |
+| 2 | every batch ends, and the queue returns to idle with nothing left to batch, whatever CI, GitHub and authors do | `TestEveryPathEndsIdle`: no cycle in the reachable state graph, every end state idle |
+| 3 | no GitHub write is needed for the queue to leave any phase | removal is an exclusion in the record; deadline exits only change the record (`TestScenarios`, "GitHub refuses ...") |
+| 4 | reporting never stops progress | the reporter returns no error; `TestReportingFailuresDoNotStopTheQueue` runs a batch to merged with every reporting call failing |
+| 5 | the same record history always produces the same decisions | `Step` is pure (`TestMachineImportsOnlyStdlib`); every record is a commit on `mq/state`, so the history can be replayed through `Step` |
+| 6 | two ticks never both act on one record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`) |
+| 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken" |
+| 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 
-## Batch key
+## State machine
 
-A batch is identified by `BatchKey = sha256(base SHA, then each member's change id and head
-SHA in batch order)`. The batch branch is `mq/batch-<first 16 hex of the key>`.
+The queue's state is one record. `machine.Step(record, observation)` is a pure function that
+returns the next record and at most one effect.
 
-The store keeps one decision record per key that reached an outcome. Before building, the
-tick computes the key of the batch it would build. If a decision exists for that key, the
-tick applies the recorded decision again instead of building. A recorded ejection ejects
-again, and a recorded base failure holds. This rule is what stops loops: the queue never
-tests the same changes on the same base twice. Any new push to a member, any change to the
-membership, or any move of the base branch produces a new key.
+```
+                every phase except Idle, on any tick:
+                  main moved, or a member was pushed or unlabelled ─► Idle (rebuilt next tick)
 
-## Snapshot
+  Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
+   ▲  └─ none: stays Idle            │ conflict on k         │ failed               │ main is the batch head
+   │                                 │ ─► exclude k          ▼                      │ ─► exclude members
+   │                                 │                    Replaying                 │    as merged
+   │                                 │ deadline              │ no culprit ──────────┘
+   │                                 │ ─► undecided          │ culprit k ─► exclude k
+   │                                 │                       │ no verdict, or names a change
+   │                                 │                       │ outside the batch ─► undecided
+   └──────────────── every exit ◄────┴───────────────────────┴─ deadline in any phase ─► undecided
 
-| Field | Source |
+  undecided: exclude every member still at its tested head
+```
+
+An exclusion keeps a PR out of batches until it is pushed, relabelled, or leaves the labelled
+set. Each attempt at a batch has its own key, which includes the time it started, and every
+batch commit carries `mq-batch: <key>`. So a batch tried again gets new commits and new runs,
+and is never judged by an earlier attempt's results. Every way a batch ends either moves main or excludes at least one member, so the queue
+cannot test the same batch forever. A result that names no member of the batch is undecided.
+
+`internal/machine/scenarios_test.go` drives `Step` through each scenario below and asserts the
+phases and the outcome.
+
+| Scenario | Ends |
 |---|---|
-| `Now` | clock |
-| `Base` | base branch head SHA |
-| `Changes` | changes carrying the queue label: id, head SHA, label time, `Ready` (the newest run of each of the change's required checks passed or was skipped on this head) |
-| `Batch` | the open batch branch, if any: key, base SHA, members (change id, head SHA, squash commit SHA), creation time |
-| `BaseDrift` | for an open batch whose base differs from `Base`: whether every path changed on the base branch since the batch base matches `base_drift_paths` |
-| `CI` | every run the CI system started for the batch head SHA, combined into one: running while any runs, passed only when all passed or were skipped, started at the first start, finished at the last finish, reruns pending if any has them |
-| `Replay` | the replay run for that CI run, with the same fields |
-| `Verdict` | the replay verdict record from the store, if written |
-| `Decision` | the decision record for the open batch's key, or for the candidate key when no batch is open |
-| `BaseFails` | whether a `base-fails` decision exists for the current `Base` |
-| `Limit` | 3 × the slowest of the last 20 completed batch CI runs + the CI job timeout |
+| batch passes | main fast-forwarded; members merged |
+| change k breaks a test | k excluded; the rest rebuilt |
+| failures are flaky or already on main | merged |
+| required runs never start, or never finish | members excluded, with the reason |
+| replay finishes without a verdict, or blames a change outside the batch | members excluded |
+| change k conflicts | k excluded; the rest rebuilt |
+| GitHub refuses the batch push or the fast-forward until the deadline | members excluded |
+| a person pushes to main, or an author pushes, mid-batch | nothing excluded; rebuilt |
+| an author pushes as the fast-forward lands | the tested change merged; the new commits batched again |
 
-## Decision table
+`internal/machine/explore_test.go` walks every state reachable with three PRs, batches of two,
+one author push, unlabel, relabel and push to main by a person, and every CI, replay and GitHub
+result, including results that never arrive. It runs in the batch and on main, not in the PR
+check.
 
-`Decide` returns exactly one action. Rows are checked top to bottom.
+## Verdict
 
-| # | Snapshot | Action |
-|---|---|---|
-| 1 | no batch, `BaseFails` | `Wait(base fails)` |
-| 2 | no batch, no ready change | `Wait(idle)` |
-| 3 | no batch, the candidate key has a decision | `Apply(decision)`: repeat its ejections or hold; never build |
-| 4 | no batch | `Build(candidate)`: create the branch and start CI. A change whose squash conflicts is ejected with the conflict marker, and the batch is built without it |
-| 5 | batch, a member lost the label or its head moved | `Discard(member changed)` |
-| 6 | batch, the base moved and `BaseDrift` is false | `Discard(base moved)` |
-| 7 | batch, no CI run, older than `start_limit` | `Discard(CI did not start)` |
-| 8 | batch, no CI run | `StartCI` |
-| 9 | CI not done, or reruns pending | `Wait(CI running)`, or `Discard(limit)` past `Limit` |
-| 10 | CI passed | `Publish(merged)` |
-| 11 | CI failed, no replay run | `StartReplay` (or `Discard(replay did not start)` past `start_limit`) |
-| 12 | replay not done, or reruns pending, or no verdict record | `Wait(replay running)`, or `Discard(limit)` past `Limit` |
-| 13 | verdict `culprit k` | `Eject([k], culprit)` |
-| 14 | verdict `base-fails` | `Record(base-fails)` and file or update one issue |
-| 15 | verdict `tip-passes` | `Publish(flake)` and file or update one flake issue per test |
-| 16 | verdict `undecided` | `Eject(all members, undecided)` |
+The replay reruns the failing tests of every failed required job at main and at each batch
+commit. A job that reported no test ids is one id: the whole job. `machine.Judge` decides, per
+test:
 
-`Discard` deletes the batch branch and writes no decision: the next tick builds again from
-what the forge shows. It is used only where the batch did not produce a result. Every row
-that writes a decision deletes the batch branch in the same action.
+| Results from main to the tip | Meaning |
+|---|---|
+| fails at main, and main's own required runs failed | main already had it; no change is blamed |
+| fails at main, and main's own required runs did not fail | the rerun is unreliable: undecided |
+| passes everywhere | flaky; no change is blamed |
+| passes, then fails from commit k to the tip | change k is a suspect |
+| anything else, a missing result, or absent at the tip | undecided |
 
-`Publish` merges each member in order through the forge's merge call, squashing, with the
-tested head SHA as a precondition. A member that is already merged is skipped, so an
-interrupted publish finishes on the next tick. Publishing stops at the first member the
-forge refuses (required review missing, branch rule, head moved). That member is ejected
-with the forge's reason, as a squash conflict is at build. The decision is recorded with
-the members merged so far and the refused member in `Ejected`, and the branch is deleted.
-The remaining members re-batch under a new key, because the membership changed. The base
-branch therefore only receives a prefix of a passing batch.
+The culprit is the earliest suspect. With no suspect the batch merges. A batch that fixes a red
+main therefore merges, and nothing waits for a person.
+
+## A tick
+
+```
+ read mq/state ─► observe ─► Step ─► write mq/state (non-force) ─► effect ─► report
+```
+
+1. Read the record and its commit from `mq/state`.
+2. Observe main, the labelled PRs, and, for the current phase only, the batch build, the
+   required runs or the replay. When the replay has finished, read the slot results from the
+   store and compute the verdict with `machine.Judge`.
+3. `Step`.
+4. Write the next record as a commit on `mq/state` whose parent is the commit read in step 1.
+   If `mq/state` moved, another tick acted; end this tick.
+5. Carry out the effect. Each is safe to repeat, and a crash before or after it is recovered by
+   the next tick repeating it. `BuildBatch` returns the build, which is passed to `Step` at
+   once.
+6. Report.
+
+The effects are `BuildBatch`, `StartReplay` and `FastForward`. The push of the batch branch
+starts the required runs; nothing dispatches them, so each runs once per batch. `TestEffects` asserts
+this list; adding to it changes this section and that test together.
+
+## Reporting
+
+After every tick, from the record and the observation. Errors are logged and ignored.
+
+- a `merge queue` commit status on every labelled PR's head: its position, testing (with the run
+  link), excluded and why;
+- a comment and label removal on each newly excluded PR, and for squash merges a comment linking
+  the commit and closing the PR;
+- one pinned `Merge queue` issue rewritten with the current batch and every excluded PR;
+- deletion of stale `mq/batch-*` branches and cancellation of their runs.
 
 ## Replay
 
-`mq plan` runs in the replay pipeline. It reads the failed batch run, takes the failed job
-whose workflow and job name sort first, and reads that job's report (see Test-result contract). It writes
-`runs/<key>/plan.json` with:
+The tick dispatches the replay workflow from the base branch, never from the batch, with the
+batch key, the commits and the failed jobs as inputs. So the workflow and the `mq` version that
+judge a batch are the ones already on main.
 
-- the commits: the base, then one per member;
-- the failing test ids. When the job failed without a failing case, the one id
-  `job:<workflow>/<job>`, whose result at each commit is the whole-job command's exit status
-  (0 is `pass`, anything else `fail`);
-- the job's rerun command.
+- `mq plan` reads each failed job's report and writes `replays/<head>/plan.json`: the commits,
+  the failing test ids, and each job's rerun command.
+- `mq slot <k>` checks out commit k, runs each job's rerun command with `MQ_TEST_IDS_FILE` naming
+  a file of that job's ids, and writes `replays/<head>/slot-<k>.json` from the JUnit produced.
+- The workflow's slot matrix comes from `mq plan`'s output, one entry per commit.
 
-`mq slot <k>` runs once per commit, in parallel. It checks out commit k and writes the test
-ids to a file. It runs the rerun command with `MQ_TEST_IDS_FILE` set to that file, or the whole-job
-command for a `job:` id. It then writes `runs/<key>/slot-<k>.json` with each
-id's result (`pass`, `fail` or `absent`), read from the JUnit the command produced. Test ids
-never pass through argv or environment values, which have size limits, and never through
-printed output, which build tools rewrite.
-
-On GitHub Actions, a job without a JUnit failure can replay without uploading a report.
-Each whole-job slot creates `mq/slot-<key16>-<n>` at its commit, dispatches the original workflow
-on that branch and reads the named job's conclusion through the Actions API. This preserves
-the original runner and setup. These branches do not match the batch push trigger and are deleted
-after observation. A skipped, cancelled or missing job leaves the slot undecided.
-
-`mq verdict` reads every slot file and writes `runs/<key>/verdict.json`. The rules, per
-failing test t with results at commits 0..n:
-
-| Condition | Verdict |
-|---|---|
-| a slot file is missing, or t is `absent` at the tip n | `undecided` |
-| any t fails at commit 0 (the base) | `base-fails` |
-| no t fails at any commit | `tip-passes` |
-| every failing t, once it fails at commit f, fails at every later commit | `culprit` at the smallest such f |
-| otherwise | `undecided` |
-
-A test absent at an earlier commit counts as passing there, because the change adding it
-has not been applied yet.
-
-## Outcomes
-
-The complete set. A test in `internal/core` asserts it, and the repository's review rule
-routes any change to it to the owner.
-
-| Outcome | Base branch | Members | Recorded under the key |
-|---|---|---|---|
-| `merged` | receives every member | merged | yes |
-| `flake` | receives every member | merged; flake issue per test | yes |
-| `culprit` | unchanged | member k ejected; the rest re-batch | yes |
-| `undecided` | unchanged | all ejected with the runs linked | yes |
-| `base-fails` | unchanged | labels stay; queue holds until the base moves | yes |
-
-## Not handled, by design
-
-Every case raised so far maps to an existing row. A new case is handled by an existing row,
-not by new code.
-
-| Case | Handled by |
-|---|---|
-| Two changes that only fail together | `culprit`: the later one is the first commit where the tests fail |
-| A flaky test during the replay | `undecided`: a pass after a failure. All members are ejected and relabelled by their authors or agents |
-| A runner lost during CI or replay | the CI system's per-job retry; `mq` waits while reruns are pending. A slot that still produces no file makes the verdict `undecided` |
-| Dependent changes in separate PRs or MRs | not supported: dependent changes go in one change |
-| Image or pin commits landing on the base branch | `base_drift_paths`; any other base move discards the batch |
-| The controller crashing mid-action | the next tick observes and repeats; every action is safe to repeat |
-| Two ticks running at once | the host runs one tick at a time; merges carry the head SHA precondition |
-| Running batches in parallel, or splitting a batch | not supported |
+Rerun commands run with no GitHub token. They run the batch's code on the same runner as
+`mq slot`, so a replay result is as trustworthy as a CI result on that runner, no more. The
+tick, not the replay, computes the verdict.
 
 ## Test-result contract
 
-Every test job in a repository using `mq` ends with:
+Every required job ends with, also when it fails:
 
 ```
-mq report --job "$JOB_NAME" --junit 'reports/**/*.xml' --rerun '<command that reads $MQ_TEST_IDS_FILE>' --whole '<the job command>'
+mq report --job "$JOB_NAME" --junit 'reports/**/*.xml' --rerun '<command reading $MQ_TEST_IDS_FILE>' --whole '<the job command>'
 ```
 
-`report` uploads the JUnit files and a `report.json` with both commands to
-`reports/<run>/<attempt>/<job>/`, where run is the workflow run or pipeline id and attempt the
-run attempt (GitHub Actions) or job retry count + 1 (GitLab CI), read from the CI environment. It runs when the job fails too (`if: always()` in Actions,
-`when: always` in GitLab CI). The requirement on the repository is that a test id written to
-JUnit is exactly the id its rerun command accepts. `mq report` checks this for pytest-style
-ids and refuses ids containing characters a build tool's log scrubber rewrites.
+`report` uploads the JUnit files and both commands to `reports/<run>/<attempt>/<job>/`. A test id
+written to JUnit must be exactly the id the rerun command accepts. A test must give the same
+result when rerun alone as in the full job; a job whose tests depend on each other omits
+`--rerun`, and its reruns run `--whole`.
 
-| Ecosystem | JUnit | Rerun reading the ids file |
-|---|---|---|
-| pytest | `--junitxml` | `pytest $(cat "$MQ_TEST_IDS_FILE")`, or the repository's wrapper |
-| Go | `gotestsum --junitfile` | `go test -run` built from the ids |
-| vitest, jest, Playwright | their junit reporters | test-name filter built from the ids |
-| .NET | JUnit logger | `--filter` built from the ids |
-| Gradle (Android) | built in | `--tests` per id |
-| Xcode | xcresult converted to JUnit | `-only-testing` per id |
+## Store
+
+S3-compatible object storage, written only by adding objects: test reports and replay results.
+No feature beyond GET, PUT and LIST is needed. The record is not in the store.
+
+| Key | Written by |
+|---|---|
+| `reports/<run>/<attempt>/<job>/` | `mq report` |
+| `replays/<head>/plan.json`, `slot-<k>.json` | `mq plan`, `mq slot` |
+
+## Record
+
+JSON with explicit field names and `"version": 1`, in the file `record.json` on `mq/state`. Each
+commit message is the tick's reason and the binary's version. A record with an unknown version
+is not read; the tick reports it and does nothing.
 
 ## Configuration
 
-`mergequeue.toml` at the repository root, read by every `mq` command:
+`mergequeue.toml` at the repository root:
 
 ```toml
-forge = "github"                 # or "gitlab"
-repository = "owner/name"        # or the GitLab project path
+repository = "owner/name"
 base_branch = "main"
 label = "merge-when-green"
 max_batch = 8
-base_drift_paths = []            # globs with **; a base move touching only these keeps the batch
+merge_method = "squash"          # or "merge"
 
 [admission]
-required_checks = ["PR static checks"]   # GitHub; GitLab uses the MR's head pipeline and approvals
+required_checks = ["PR checks"]  # a PR is ready when these passed on its head
 
 [ci]
-batch = []                              # workflows to dispatch on the batch branch; empty: the runs its push starts
+required = ["CI"]                # workflows that must pass on the batch head
 replay = ".github/workflows/mq-replay.yml"
-tick = ".github/workflows/mq-tick.yml"  # required by mq tick --loop
-job_timeout = "12m"
-start_limit = "5m"
+tick = ".github/workflows/mq-tick.yml"
+start_limit = "5m"               # Building, and Testing while no required run exists
+batch_timeout = "40m"            # Testing
+replay_limit = "40m"             # Replaying
+publish_limit = "5m"             # Publishing
 
 [store]
 url = "s3://bucket/prefix"
-region = "<region>"
+region = "us-east-1"
 # endpoint = "https://s3.example.com"
-# path_style = true              # defaults to true when endpoint is set
 ```
 
-Credentials come from the environment (`MQ_FORGE_TOKEN`, the standard AWS chain), never from
-the file.
+Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (both required; the
+push token must start workflows, so a GitHub App token, not the workflow's own) and the standard
+AWS chain.
 
-## Forge and CI adapters
+## Repository requirements
 
-On GitHub, `MQ_PUSH_TOKEN` (defaulting to `MQ_FORGE_TOKEN`) handles repository-content writes because pushes by the workflow token start no workflows. Reads, Actions dispatches, and issue writes use `MQ_FORGE_TOKEN`.
+- main has one writer, the queue. A ruleset restricts updates to main to the queue's App. Bots
+  that commit to the repository write to their own branch.
+- The App may push `mq/*` branches; nothing else does. Every tick commits to `mq/state`, and
+  each build moves a scratch `mq/tmp-*` branch, so no workflow may run on pushes to those
+  branches: filter every `on: push` by branch.
+- Every required workflow runs on a push to `mq/batch-*` branches, and every required job runs
+  `mq report`.
 
-| Forge operation | GitHub | GitLab |
-|---|---|---|
-| list labelled changes with head, label time and readiness | issues and pulls API, check runs on the head | merge requests API, head pipeline, approvals |
-| read the base head and changed paths since a SHA | refs, compare | repository branches, compare |
-| create the batch branch with squash commits | git push from a temporary clone | same |
-| delete a branch | refs API | branches API |
-| merge a change at a head SHA, squashing | `PUT /pulls/N/merge` with `sha` | `PUT /merge_requests/N/merge` with `sha` and `squash` |
-| eject: remove the label and comment | labels, issue comment | labels, MR note |
-| file or update an issue by title | issues API | issues API |
-
-| CI operation | GitHub Actions | GitLab CI |
-|---|---|---|
-| start the batch run | nothing when the push starts the workflows; otherwise `workflow_dispatch` of each configured workflow | nothing when the push starts the pipeline; otherwise pipeline create |
-| read the batch run | every workflow run for the batch head SHA | the pipeline for the batch head SHA |
-| read a run: state, conclusion, times, failed jobs | runs and jobs API | pipeline and jobs API |
-| reruns pending | a job rerun by the repository's retry service and not finished | a job with `retry` that is retrying |
-| retry a job lost to infrastructure | the repository's retry service | `retry: when: [runner_system_failure, stuck_or_timeout_failure]` |
-
-## The queue's own changes
-
-The deployment runs `mq` at a pinned image digest, so a merged change to `mq` does nothing
-until the pin moves. A queue too broken to merge its own repair is repaired by merging the
-fix, usually the pin's rollback, by hand with the forge's own merge.
-
-A repository's main recovery can also bypass the queue after confirming a revert on the current main head and passing the revert's PR checks.
+A person who pushes to main anyway does not break anything: the open batch is rebuilt on the new
+main.
 
 ## Hosting
 
-`mq` needs no host of its own. `mq tick` runs inside the repository's CI, in a tick workflow
-(GitHub Actions) or pipeline (GitLab CI) that runs one at a time: a concurrency group with
-`cancel-in-progress: false`, or a `resource_group`.
+`mq tick --loop` runs in a tick workflow, one at a time (a concurrency group with
+`cancel-in-progress: false`). It starts on a label, on a finished check, and on a push to main,
+and runs every minute while the record is not idle. An error is logged and retried on the next
+minute; the loop never exits while the record is not idle. Two minutes before the job timeout
+it dispatches the tick workflow again and exits.
 
-The tick workflow starts when a change is labelled, when a change's checks finish, on a push to
-the base branch (which lifts a hold on a failing base), and on a manual dispatch. It needs no
-trigger for batch or replay runs: while one is open, `mq tick --loop` is running and polls it. A schedule
-every 10 minutes is a backstop for a lost event; GitHub runs schedules best effort and drops
-most runs of a frequent one under load, so no recovery may depend on it.
+## Not handled
 
-It runs `mq tick --loop`:
-
-```
- tick; while a batch is open or a build is pending: wait 60 s, tick again
- queue idle, or held on a failing base: exit
- within 2 minutes of the job timeout: dispatch the tick workflow again, exit
-```
-
-Time limits therefore fire within a minute while there is work, and nothing runs while the
-queue is idle. Batch branch pushes and merges use a token whose writes start workflows (a
-GitHub App token on GitHub; the workflow's own token does not start push workflows).
-
-Each tick logs one JSON line with the snapshot summary, the action and the outcome.
-`mq status --json` prints the last decision time and the queue depth, for the deployment's
-alert: no batch finished for 30 minutes while changes are queued.
-
-## Rollout
-
-1. Prove on one GitHub repository, replacing its existing queue. The bar is 14 days with no human step needed to unstick the queue, every
-   decision reproduced by replaying the recorded snapshots through `Decide`, and every
-   `culprit` confirmed by its tests failing at that member.
-2. Then one repository at a time, starting with a single-repository GitLab project that
-   already merges on green. Each moves only after the previous one meets the same bar.
-3. A repository's rollback is restoring its previous queue configuration. The previous
-   queue is retired only after the last repository has run on `mq` for 14 days.
-
-Cross-repository gates (changes in several repositories tested together) are not in this
-design. They are designed separately after the single-repository rollout.
+| Case | Why |
+|---|---|
+| several batches at once | one batch at a time keeps one record and one verdict per head |
+| changes that depend on each other in separate PRs | put them in one PR |
+| GitLab | not implemented |
