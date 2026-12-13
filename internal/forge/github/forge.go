@@ -290,7 +290,12 @@ func (f *Forge) FileIssue(ctx context.Context, title, body string, labels []stri
 	if err != nil || found {
 		return err
 	}
-	_, err = f.api.Request(ctx, http.MethodPost, "/issues", map[string]any{"title": title, "body": body, "labels": labels}, nil)
+	issue := map[string]any{"title": title, "body": body}
+	// GitHub refuses "labels": null with 422.
+	if len(labels) > 0 {
+		issue["labels"] = labels
+	}
+	_, err = f.api.Request(ctx, http.MethodPost, "/issues", issue, nil)
 	return err
 }
 

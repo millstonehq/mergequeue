@@ -283,3 +283,28 @@ func TestPushTokenDefaultsToForgeToken(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFileIssueWithoutLabelsOmitsTheField(t *testing.T) {
+	var body map[string]json.RawMessage
+	f := testForge(t, func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, testRepo)
+		switch {
+		case path == "/issues" && r.Method == "GET":
+			_, _ = w.Write([]byte("[]"))
+		case path == "/issues" && r.Method == "POST":
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(201)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+	})
+	if err := f.FileIssue(t.Context(), "Merge queue: tests fail on base abc", "Replay reproduced it", nil); err != nil {
+		t.Fatal(err)
+	}
+	// GitHub answers 422 to "labels": null.
+	if _, ok := body["labels"]; ok {
+		t.Fatalf("issue body carries labels: %s", body["labels"])
+	}
+}
