@@ -1,0 +1,34 @@
+name: [[q .CIWorkflow]]
+
+on:
+  # Never mq/state or mq/tmp-*: the queue moves those on every tick and every build.
+  push:
+    branches:
+      - [[q .Base]]
+      - 'mq/batch-*'
+
+permissions:
+  contents: read
+[[- if .CAPath]]
+
+env:
+  AWS_CA_BUNDLE: ${{ github.workspace }}/[[.CAPath]]
+[[- end]]
+
+jobs:
+  tests:
+    name: [[q .JobName]]
+    runs-on: [[q .RunsOn]]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run the suite
+        run: tests/run.sh
+      - name: Report to the merge queue
+        if: always()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.[[.Secrets.S3KeyID]] }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.[[.Secrets.S3SecretKey]] }}
+        run: bin/mq report --job [[sh .JobName]] --whole 'tests/run.sh' --junit 'reports/*.xml' --rerun 'tests/run.sh'

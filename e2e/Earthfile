@@ -1,0 +1,15 @@
+VERSION 0.8
+
+# The end-to-end driver and the mq binary it tests, both for linux/$GOARCH. The driver's own
+# tests run first, so a driver that misreads the sandbox is never run against GitHub.
+binaries:
+    FROM ../+source
+    COPY . ./e2e
+    RUN CGO_ENABLED=0 go vet ./e2e && CGO_ENABLED=0 go test ./e2e/...
+    ARG TARGETARCH
+    ARG GOARCH=$TARGETARCH
+    ARG version=e2e
+    RUN CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath -o /out/mq-e2e ./e2e
+    COPY (../+build/mq --GOARCH=$GOARCH --version=$version) /out/mq
+    SAVE ARTIFACT /out/mq-e2e
+    SAVE ARTIFACT /out/mq

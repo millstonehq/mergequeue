@@ -1,0 +1,25 @@
+repository = [[q .Repository]]
+base_branch = [[q .Base]]
+label = [[q .Label]]
+max_batch = 4
+merge_method = [[q .Method]]
+
+[admission]
+required_checks = [ [[q .PRCheck]] ]
+
+[ci]
+required = [ [[q .CIWorkflow]] ]
+replay = ".github/workflows/mq-replay.yml"
+tick = ".github/workflows/mq-tick.yml"
+start_limit = "5m"
+batch_timeout = "15m"
+replay_limit = "15m"
+publish_limit = "5m"
+
+[store]
+url = [[q .Store.URL]]
+region = [[q .Store.Region]]
+[[- if .Store.Endpoint]]
+endpoint = [[q .Store.Endpoint]]
+[[- end]]
+path_style = [[.Store.PathStyle]]

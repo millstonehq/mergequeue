@@ -1,0 +1,79 @@
+name: mq-replay
+run-name: mq replay ${{ inputs.head }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: Batch key
+        required: true
+        type: string
+      head:
+        description: Batch head commit
+        required: true
+        type: string
+      commits:
+        description: Main, then each member's batch commit, comma-separated
+        required: true
+        type: string
+      jobs:
+        description: Failed jobs as a JSON array
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: [[q .RunsOn]]
+    timeout-minutes: 10
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Plan the replay
+        id: plan
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.[[.Secrets.S3KeyID]] }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.[[.Secrets.S3SecretKey]] }}
+[[- if .CAPath]]
+          AWS_CA_BUNDLE: ${{ github.workspace }}/[[.CAPath]]
+[[- end]]
+          MQ_HEAD: ${{ inputs.head }}
+          MQ_COMMITS: ${{ inputs.commits }}
+          MQ_JOBS: ${{ inputs.jobs }}
+        run: bin/mq plan | tee -a "$GITHUB_OUTPUT"
+
+  slot:
+    needs: plan
+    runs-on: [[q .RunsOn]]
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(needs.plan.outputs.slots) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # mq slot checks out commit k, so the base branch's mq and CA bundle are copied out first.
+      - name: Keep the base branch's mq
+        run: |
+          install -m 0755 bin/mq "$RUNNER_TEMP/mq"
+[[- if .CAPath]]
+          cp [[sh .CAPath]] "$RUNNER_TEMP/s3-ca.crt"
+[[- end]]
+      - name: Rerun the failed tests at this commit
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.[[.Secrets.S3KeyID]] }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.[[.Secrets.S3SecretKey]] }}
+[[- if .CAPath]]
+          AWS_CA_BUNDLE: ${{ runner.temp }}/s3-ca.crt
+[[- end]]
+          MQ_HEAD: ${{ inputs.head }}
+          MQ_SLOT: ${{ matrix.slot }}
+        run: '"$RUNNER_TEMP/mq" slot "$MQ_SLOT"'
