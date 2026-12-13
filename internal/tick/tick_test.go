@@ -219,8 +219,8 @@ func TestNewerRecordStops(t *testing.T) {
 	}
 }
 
-// A queue with no labelled pull requests is idle, not stopped. The sandbox's first end-to-end run
-// (mill run 49063879943) showed "The queue has stopped: idle" on every tick of an empty queue.
+// A queue with no labelled pull requests is idle: its ticks never post the stopped report, which
+// is only for a record this binary cannot read.
 func TestEmptyQueueIsNotStopped(t *testing.T) {
 	h := newHub()
 	res, err := queue(h, nil, nil).Tick(context.Background(), t0)
