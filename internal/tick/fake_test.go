@@ -31,6 +31,7 @@ type fakeHub struct {
 	replays    map[string]bool
 	verdict    func(head string) ([]string, []map[string]machine.TestResult)
 	n          int
+	issue      string // the queue issue's last body
 }
 
 func newHub(changes ...machine.Change) *fakeHub {
@@ -128,8 +129,14 @@ func (h *fakeHub) reporting() error {
 func (h *fakeHub) SetStatus(context.Context, string, forge.Status) error { return h.reporting() }
 func (h *fakeHub) Comment(context.Context, int, string, string) error    { return h.reporting() }
 func (h *fakeHub) Close(context.Context, int) error                      { return h.reporting() }
-func (h *fakeHub) UpsertIssue(context.Context, string, string, bool) error {
-	return h.reporting()
+func (h *fakeHub) UpsertIssue(_ context.Context, _ string, body string, _ bool) error {
+	if err := h.reporting(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.issue = body
+	return nil
 }
 func (h *fakeHub) DeleteBranches(context.Context, string) error { return h.reporting() }
 func (h *fakeHub) RemoveLabel(_ context.Context, id int) error {

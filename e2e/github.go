@@ -340,23 +340,44 @@ func (r *repo) openPR(ctx context.Context, branch, title string, c change) (pull
 	return pull{Number: pr.GetNumber(), Head: sha, Title: title}, nil
 }
 
-// checkPassed reports whether the newest check run named name on sha succeeded. It returns an
-// error when that run finished without succeeding.
-func (r *repo) checkPassed(ctx context.Context, sha, name string) (bool, error) {
-	runs, _, err := r.api.Checks.ListCheckRunsForRef(ctx, r.owner, r.name, sha, &gh.ListCheckRunsOptions{CheckName: gh.Ptr(name), Filter: gh.Ptr("latest")})
+// checkPassed reports whether the newest run of the PR workflow on sha succeeded. It returns an
+// error when that run finished without succeeding. It reads workflow runs rather than check
+// runs, so the driver's token needs no Checks permission.
+func (r *repo) checkPassed(ctx context.Context, sha string) (bool, error) {
+	runs, _, err := r.api.Actions.ListWorkflowRunsByFileName(ctx, r.owner, r.name, prWorkflow, &gh.ListWorkflowRunsOptions{HeadSHA: sha})
 	if err != nil {
 		return false, err
 	}
-	for _, run := range runs.CheckRuns {
-		if run.GetStatus() != "completed" {
-			return false, nil
-		}
-		if run.GetConclusion() != "success" {
-			return false, fmt.Errorf("check %q on %s concluded %s", name, sha[:12], run.GetConclusion())
-		}
-		return true, nil
+	if len(runs.WorkflowRuns) == 0 {
+		return false, nil
 	}
-	return false, nil
+	run := runs.WorkflowRuns[0] // newest first
+	if run.GetStatus() != "completed" {
+		return false, nil
+	}
+	if run.GetConclusion() != "success" {
+		return false, fmt.Errorf("%s on %s concluded %s", prWorkflow, sha[:12], run.GetConclusion())
+	}
+	return true, nil
+}
+
+// permanent reports whether err is a GitHub refusal that retrying cannot change: a missing
+// permission or a missing resource.
+func permanent(err error) bool {
+	var e *gh.ErrorResponse
+	if !errors.As(err, &e) || e.Response == nil {
+		return false
+	}
+	switch e.Response.StatusCode {
+	case http.StatusUnauthorized, http.StatusNotFound:
+		return true
+	case http.StatusForbidden:
+		// GitHub answers a rate limit with 403 too; that one passes.
+		var rate *gh.RateLimitError
+		var abuse *gh.AbuseRateLimitError
+		return !errors.As(err, &rate) && !errors.As(err, &abuse) && e.Response.Header.Get("X-Ratelimit-Remaining") != "0"
+	}
+	return false
 }
 
 // ticksIdle reports whether no run of the tick workflow is queued or running.

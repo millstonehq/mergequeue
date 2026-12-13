@@ -71,6 +71,8 @@ func (s *scenarioRun) until(ctx context.Context, what string, check func(context
 	for {
 		ok, d, err := check(ctx)
 		switch {
+		case err != nil && permanent(err):
+			return fmt.Errorf("%s: %w", what, err)
 		case err != nil && ctx.Err() == nil:
 			detail = "error: " + err.Error()
 		case ok:
@@ -90,7 +92,7 @@ func (s *scenarioRun) until(ctx context.Context, what string, check func(context
 func (s *scenarioRun) enqueue(ctx context.Context, prs ...pull) error {
 	for _, p := range prs {
 		err := s.until(ctx, fmt.Sprintf("%q passed on #%d", prCheck, p.Number), func(ctx context.Context) (bool, string, error) {
-			ok, err := s.r.checkPassed(ctx, p.Head, prCheck)
+			ok, err := s.r.checkPassed(ctx, p.Head)
 			return ok, "check not finished", err
 		})
 		if err != nil {

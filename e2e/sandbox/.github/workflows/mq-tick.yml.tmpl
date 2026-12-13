@@ -44,11 +44,7 @@ jobs:
         with:
           app-id: ${{ secrets.[[.Secrets.AppID]] }}
           private-key: ${{ secrets.[[.Secrets.AppKey]] }}
-          permission-actions: write
           permission-contents: write
-          permission-issues: write
-          permission-pull-requests: write
-          permission-statuses: write
           permission-workflows: write
       - name: Run the queue
         env:

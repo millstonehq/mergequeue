@@ -13,13 +13,14 @@ import (
 
 const issueTitle = "Merge queue"
 
+// reportStopped tells people the queue cannot read its own record and has stopped.
+func reportStopped(ctx context.Context, q Queue, reason string, note func(string, error)) {
+	note("report", q.Forge.UpsertIssue(ctx, issueTitle, "The queue has stopped: "+reason+".\n\nUpgrade the mq version the tick workflow runs.", true))
+}
+
 // report tells people what the tick did. It returns nothing: a failure here is logged through
 // note and never reaches the queue's progress (DESIGN.md guarantee 4).
 func report(ctx context.Context, q Queue, changes []machine.Change, prev, next machine.Record, runs *ci.Runs, reason string, note func(string, error)) {
-	if changes == nil {
-		note("report", q.Forge.UpsertIssue(ctx, issueTitle, "The queue has stopped: "+reason+".\n\nUpgrade the mq version the tick workflow runs.", true))
-		return
-	}
 	if equal(prev, next) {
 		return
 	}

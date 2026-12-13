@@ -21,6 +21,7 @@ const (
 	ciWorkflow    = "CI"        // the one required workflow
 	ciJob         = "tests"     // CI's job: the name mq report is given and the API reports
 	tickWorkflow  = "mq-tick.yml"
+	prWorkflow    = "pr.yml" // the PR workflow's file
 	caBundlePath  = ".mq/s3-ca.crt"
 	binaryPath    = "bin/mq"
 	issueTitle    = "Merge queue"

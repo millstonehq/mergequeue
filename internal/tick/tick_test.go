@@ -219,6 +219,26 @@ func TestNewerRecordStops(t *testing.T) {
 	}
 }
 
+// A queue with no labelled pull requests is idle, not stopped. The sandbox's first end-to-end run
+// (mill run 49063879943) showed "The queue has stopped: idle" on every tick of an empty queue.
+func TestEmptyQueueIsNotStopped(t *testing.T) {
+	h := newHub()
+	res, err := queue(h, nil, nil).Tick(context.Background(), t0)
+	if err != nil || res.Stopped || strings.Contains(h.issue, "stopped") {
+		t.Fatalf("result %+v err %v issue %q", res, err, h.issue)
+	}
+}
+
+func TestNewerRecordReportsStopped(t *testing.T) {
+	h := twoPRs()
+	if _, err := h.WriteRecord(context.Background(), []byte(`{"version": 99, "phase": "testing"}`), "", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue(h, nil, nil).Tick(context.Background(), t0); err != nil || !strings.Contains(h.issue, "stopped") {
+		t.Fatalf("err %v issue %q", err, h.issue)
+	}
+}
+
 func TestUnreadableRecordStartsOver(t *testing.T) {
 	h, now := twoPRs(), t0
 	if _, err := h.WriteRecord(context.Background(), []byte(`not json`), "", "x"); err != nil {

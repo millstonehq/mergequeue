@@ -124,7 +124,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	rec, resetReason, err := decode(data)
 	if errors.Is(err, errNewerRecord) {
 		line.Reason = err.Error()
-		report(ctx, q, nil, machine.Record{}, machine.Record{}, nil, err.Error(), note)
+		reportStopped(ctx, q, err.Error(), note)
 		return Result{Reason: err.Error(), Stopped: true}, nil
 	}
 	line.From = rec.Phase

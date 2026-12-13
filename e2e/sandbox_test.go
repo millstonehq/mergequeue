@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -203,11 +204,17 @@ func TestWorkflows(t *testing.T) {
 			if env["MQ_FORGE_TOKEN"] != "${{ github.token }}" || env["MQ_PUSH_TOKEN"] != "${{ steps.app.outputs.token }}" {
 				t.Errorf("tick tokens %v", env)
 			}
+			// The push token carries exactly what the README's setup asks of the App: commits and
+			// refs, including workflow files. Reads, comments, labels and dispatches use the forge token.
 			app := at(t, tickSteps[1], "with").(map[string]any)
-			for _, p := range []string{"actions", "contents", "issues", "pull-requests", "statuses", "workflows"} {
-				if app["permission-"+p] != "write" {
-					t.Errorf("the push token lacks %s write", p)
+			var pushPerms []string
+			for k, v := range app {
+				if strings.HasPrefix(k, "permission-") {
+					pushPerms = append(pushPerms, fmt.Sprintf("%s=%v", k, v))
 				}
+			}
+			if slices.Sort(pushPerms); !slices.Equal(pushPerms, []string{"permission-contents=write", "permission-workflows=write"}) {
+				t.Errorf("push token permissions %v, want contents and workflows write only", pushPerms)
 			}
 
 			replay := workflow(t, tree, "mq-replay.yml")
