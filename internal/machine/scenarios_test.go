@@ -19,6 +19,7 @@ type tick struct {
 	lands    bool          // the previous fast-forward moved main
 	push     int           // this PR pushed a new head before this tick
 	mainMove bool          // a person pushed to main before this tick
+	botAfter bool          // a bot committed on top of the landed fast-forward before this tick
 }
 
 type scenario struct {
@@ -62,6 +63,8 @@ var scenarios = []scenario{
 		ticks: []tick{{}, {build: built()}, {runs: failed}, {verdict: &Verdict{Kind: VerdictCulprit, Culprit: 99}}}},
 	{name: "change 2 conflicts", phases: "building idle building", out: map[int]string{2: "conflicts"},
 		ticks: []tick{{}, {build: &Build{Conflict: 2}}, {}}},
+	{name: "change 2 is already on main", phases: "building idle building", out: map[int]string{2: "already on main"},
+		ticks: []tick{{}, {build: &Build{AlreadyMerged: 2}}, {}}},
 	{name: "GitHub refuses the batch push", phases: "building building idle",
 		out:   map[int]string{1: "the batch could not", 2: "the batch could not"},
 		ticks: []tick{{}, {}, {wait: time.Hour}}},
@@ -72,6 +75,9 @@ var scenarios = []scenario{
 	{name: "fast-forward refused, main unmoved", phases: "building testing publishing publishing idle",
 		out:   map[int]string{1: "main could not", 2: "main could not"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {}, {wait: time.Hour}}},
+	{name: "a bot commits on top of the fast-forward before the next tick", phases: "building testing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, botAfter: true}}},
 	{name: "author pushes as the fast-forward lands", phases: "building testing publishing idle building",
 		merged: true, out: map[int]string{2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, push: 1}, {}}},
@@ -94,6 +100,9 @@ func TestScenarios(t *testing.T) {
 				if tk.mainMove {
 					main += "+person"
 				}
+				if tk.botAfter {
+					main += "+bot"
+				}
 				if tk.push != 0 {
 					changes[tk.push-1].Head += "'"
 				}
@@ -101,6 +110,7 @@ func TestScenarios(t *testing.T) {
 				if tk.verdict != nil {
 					obs.Replay = RunPassed
 				}
+				obs.Landed = rec.Phase == Publishing && strings.HasPrefix(main, rec.Head+"+")
 				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
 				phases = append(phases, string(rec.Phase))
 			}

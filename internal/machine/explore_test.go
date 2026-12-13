@@ -18,6 +18,8 @@ import (
 // It checks, on every transition:
 //   - main only moves to a batch head, by fast-forward from the batch's base, after the
 //     required runs passed or the replay found no culprit;
+//   - no PR is published twice at the same head, even when main moves on top of a
+//     fast-forward before the queue sees it land;
 //   - every non-idle record has members, a key and a deadline in the future;
 // and on the whole graph:
 //   - it has no cycle, so every path ends; the only state that repeats is an idle queue
@@ -40,8 +42,9 @@ type world struct {
 	heads      [prs]string
 	labelled   [prs]bool
 	labelledAt [prs]time.Time
-	merged     [prs]bool // squash mode keeps merged PRs open and labelled: the worst case
-	pushes     int       // external events left of each kind
+	merged     [prs]bool   // squash mode keeps merged PRs open and labelled: the worst case
+	published  [prs]string // the head each PR was last published at
+	pushes     int         // external events left of each kind
 	unlabels   int
 	relabels   int
 	mainMoves  int
@@ -66,7 +69,7 @@ func (w world) key() string {
 	if r.Phase != Idle {
 		remaining = fmt.Sprint(max(-1, int(r.Deadline.Sub(w.now)/time.Minute)))
 	}
-	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labelled, w.merged)
+	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labelled, w.merged, w.published)
 	for i := range prs {
 		if ex, ok := r.Excluded[i+1]; ok {
 			fmt.Fprintf(&b, "x%d:%s:%s:%v,", i+1, ex.Head, ex.Reason, w.labelledAt[i].After(ex.At))
@@ -78,7 +81,8 @@ func (w world) key() string {
 
 // observations lists every observation the adversary may present in w's phase.
 func observations(w world) []Observation {
-	base := Observation{Now: w.now, Main: w.main, Changes: w.changes()}
+	base := Observation{Now: w.now, Main: w.main, Changes: w.changes(),
+		Landed: w.rec.Phase == Publishing && strings.HasPrefix(w.main, w.rec.Head+"+")}
 	var out []Observation
 	switch w.rec.Phase {
 	case Building:
@@ -100,6 +104,9 @@ func observations(w world) []Observation {
 		for _, id := range append(ids(w.rec.Members), 99) {
 			o := base
 			o.Build = &Build{Conflict: id}
+			out = append(out, o)
+			o = base
+			o.Build = &Build{AlreadyMerged: id}
 			out = append(out, o)
 		}
 	case Testing:
@@ -202,7 +209,10 @@ func explore(t *testing.T, start world) *graph {
 					if lands {
 						n.main = eff.Head
 						for _, m := range next.Members {
-							n.merged[m.ID-1] = true
+							if n.published[m.ID-1] == m.Head {
+								t.Fatalf("PR %d published a second time at head %s\nfrom %s\neffect %+v", m.ID, m.Head, w.key(), eff)
+							}
+							n.merged[m.ID-1], n.published[m.ID-1] = true, m.Head
 						}
 					}
 					for _, e := range externals(n) {

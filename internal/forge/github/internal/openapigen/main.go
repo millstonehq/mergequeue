@@ -37,6 +37,7 @@ var operations = []struct{ method, path string }{
 	{"patch", "/repos/{owner}/{repo}/git/refs/{ref}"},
 	{"delete", "/repos/{owner}/{repo}/git/refs/{ref}"},
 	{"get", "/repos/{owner}/{repo}/git/commits/{commit_sha}"},
+	{"get", "/repos/{owner}/{repo}/compare/{basehead}"},
 	{"post", "/repos/{owner}/{repo}/git/commits"},
 	{"post", "/repos/{owner}/{repo}/git/trees"},
 	{"post", "/repos/{owner}/{repo}/git/blobs"},

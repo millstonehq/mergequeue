@@ -113,6 +113,20 @@ func (f *Forge) FastForward(ctx context.Context, base, head string) error {
 	return forge.ErrNotFastForward
 }
 
+func (f *Forge) Contains(ctx context.Context, ancestor, descendant string) (bool, error) {
+	cmp, _, err := f.api.Repositories.CompareCommits(ctx, f.owner, f.repo, ancestor, descendant, &gh.ListOptions{PerPage: 1})
+	if err != nil {
+		return false, err
+	}
+	switch cmp.GetStatus() {
+	case "ahead", "identical":
+		return true, nil
+	case "behind", "diverged":
+		return false, nil
+	}
+	return false, fmt.Errorf("comparing %s with %s: unknown status %q", ancestor, descendant, cmp.GetStatus())
+}
+
 // setBranch points branch at sha, creating it or moving it with force. The queue owns
 // every branch it calls this for.
 func (f *Forge) setBranch(ctx context.Context, branch, sha string) error {
@@ -181,6 +195,11 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 	}()
 
 	tip := base
+	first, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, base)
+	if err != nil {
+		return machine.Build{}, err
+	}
+	tipTree := first.GetTree().GetSHA()
 	var commits []string
 	for _, m := range members {
 		merged, resp, err := f.push.Repositories.Merge(ctx, f.owner, f.repo, gh.RepositoryMergeRequest{Base: tmp, Head: m.Head})
@@ -193,14 +212,14 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 		tree := merged.GetCommit().GetTree().GetSHA()
 		if status(resp) == http.StatusNoContent {
 			// The tip already contains the member's head: its tree is unchanged.
-			current, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, tip)
-			if err != nil {
-				return machine.Build{}, err
-			}
-			tree = current.GetTree().GetSHA()
+			tree = tipTree
 		}
 		if tree == "" {
 			return machine.Build{}, fmt.Errorf("GitHub returned no tree merging #%d", m.ID)
+		}
+		// A squash commit that changes nothing would publish the change a second time.
+		if method == forge.Squash && tree == tipTree {
+			return machine.Build{AlreadyMerged: m.ID}, nil
 		}
 		pr, _, err := f.api.PullRequests.Get(ctx, f.owner, f.repo, m.ID)
 		if err != nil {
@@ -216,7 +235,7 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 		if _, _, err := f.push.Git.UpdateRef(ctx, f.owner, f.repo, "heads/"+tmp, gh.UpdateRef{SHA: sha, Force: gh.Ptr(true)}); err != nil {
 			return machine.Build{}, err
 		}
-		tip = sha
+		tip, tipTree = sha, tree
 		commits = append(commits, sha)
 	}
 	if err := f.setBranch(ctx, branch, tip); err != nil {

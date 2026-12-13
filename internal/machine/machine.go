@@ -78,6 +78,9 @@ type Build struct {
 	Head     string   // pushed batch head
 	Commits  []string // one per member, in order; the last is Head
 	Conflict int      // member id whose commit could not be applied
+	// AlreadyMerged is a member id whose squash commit would leave the tree unchanged:
+	// main already has its change.
+	AlreadyMerged int
 }
 
 type VerdictKind string
@@ -103,6 +106,7 @@ type Observation struct {
 	Runs    RunState // Testing: the batch head's required runs
 	Replay  RunState // Replaying: the replay run
 	Verdict *Verdict // Replaying: computed by the tick from the slot results
+	Landed  bool     // Publishing: main is not Head but has Head in its history
 }
 
 type EffectKind string
@@ -167,6 +171,12 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			}
 			exclude(&rec, obs, "conflicts with main or an earlier change in the batch", obs.Build.Conflict)
 			return idle(rec), Effect{}, "conflict"
+		case obs.Build != nil && obs.Build.AlreadyMerged != 0:
+			if !isMember(rec, obs.Build.AlreadyMerged) {
+				return undecided(rec, obs, "the build reported a change outside the batch as already on main")
+			}
+			exclude(&rec, obs, "already on main", obs.Build.AlreadyMerged)
+			return idle(rec), Effect{}, "already on main"
 		case obs.Build != nil && obs.Build.Head != "" && len(obs.Build.Commits) == len(rec.Members) &&
 			obs.Build.Commits[len(obs.Build.Commits)-1] == obs.Build.Head:
 			rec.Phase, rec.Head, rec.Commits, rec.Deadline = Testing, obs.Build.Head, slices.Clone(obs.Build.Commits), obs.Now.Add(cfg.BatchTimeout)
@@ -218,7 +228,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		return rec, Effect{}, "replaying"
 
 	case Publishing:
-		if obs.Main == rec.Head {
+		if obs.Main == rec.Head || obs.Landed {
 			exclude(&rec, obs, "merged", ids(rec.Members)...)
 			return idle(rec), Effect{}, "merged"
 		}
@@ -232,7 +242,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 
 // moved reports why a batch can no longer be published as tested.
 func moved(rec Record, obs Observation) string {
-	if rec.Phase == Publishing && obs.Main == rec.Head {
+	if rec.Phase == Publishing && (obs.Main == rec.Head || obs.Landed) {
 		return ""
 	}
 	if obs.Main != rec.Base {

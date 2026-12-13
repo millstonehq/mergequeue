@@ -2,6 +2,7 @@ package github
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -53,6 +54,33 @@ func TestRecord(t *testing.T) {
 	}
 	if fake.ref("heads/mq/state") != second {
 		t.Fatal("a refused write moved mq/state")
+	}
+}
+
+func TestContains(t *testing.T) {
+	fake := newFake(t)
+	f := fake.forge(t)
+	ctx := t.Context()
+	a := fake.commit("a", "t1")
+	b := fake.commit("b", "t2", a)
+	c := fake.commit("c", "t3", b)
+	d := fake.commit("d", "t4", a)
+	for _, tc := range []struct {
+		ancestor, descendant string
+		want                 bool
+	}{
+		{a, c, true},  // ahead
+		{c, c, true},  // identical
+		{c, a, false}, // behind
+		{b, d, false}, // diverged
+	} {
+		got, err := f.Contains(ctx, tc.ancestor, tc.descendant)
+		if err != nil || got != tc.want {
+			t.Errorf("Contains(%s, %s) = %v, %v; want %v", fake.get(tc.ancestor).Message, fake.get(tc.descendant).Message, got, err, tc.want)
+		}
+	}
+	if _, err := f.Contains(ctx, a, "0000000000000000000000000000000000000000"); err == nil {
+		t.Error("Contains with an unknown commit returned no error")
 	}
 }
 
@@ -183,16 +211,42 @@ func TestBuildBatchMerge(t *testing.T) {
 	}
 }
 
+// A squash commit that changes nothing would publish the change a second time, so the
+// member is refused. Merge mode records the merge as usual.
 func TestBuildBatchMemberAlreadyInBase(t *testing.T) {
 	b := newBatchRepo(t)
 	root := b.fake.get(b.base).Parents[0]
 	b.members = []machine.Member{{ID: 1, Head: root}}
 	b.key = machine.BatchKey(b.base, b.members, attempt1)
-	build := b.build(t, forge.Squash)
+
+	if build := b.build(t, forge.Squash); build.AlreadyMerged != 1 || build.Head != "" || build.Commits != nil {
+		t.Fatalf("squash build %+v, want #1 already merged", build)
+	}
+	if got := b.fake.ref("heads/" + machine.BatchBranch(b.key)); got != "" {
+		t.Fatalf("the batch branch was pushed at %s", got)
+	}
+
+	build := b.build(t, forge.Merge)
 	b.checkBuilt(t, build)
 	// GitHub answers 204 when there is nothing to merge; the commit keeps base's tree.
 	if tree := b.fake.get(build.Head).Tree; tree != "t1" {
 		t.Fatalf("tree %s, want base's t1", tree)
+	}
+}
+
+// A change already on main under another commit (an earlier squash of it) merges cleanly
+// and leaves the tree as it was.
+func TestSquashOfMergedChangeIsRefused(t *testing.T) {
+	b := newBatchRepo(t)
+	b.fake.applied[b.members[1].Head] = true
+	refs := maps.Clone(b.fake.refs)
+
+	build := b.build(t, forge.Squash)
+	if build.AlreadyMerged != 2 || build.Head != "" || build.Commits != nil {
+		t.Fatalf("build %+v, want #2 already merged", build)
+	}
+	if !maps.Equal(b.fake.refs, refs) {
+		t.Fatalf("refs after the refusal %v, before %v", b.fake.refs, refs)
 	}
 }
 

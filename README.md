@@ -86,12 +86,12 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Building: ready pull requests
     Building --> Testing: batch branch pushed
-    Building --> Idle: conflict, change removed
+    Building --> Idle: conflict or already on main, change removed
     Testing --> Publishing: CI passed
     Testing --> Replaying: CI failed
     Replaying --> Publishing: no change to blame
     Replaying --> Idle: culprit removed
-    Publishing --> Idle: main moved
+    Publishing --> Idle: main reached the batch head
     Building --> Idle: deadline
     Testing --> Idle: deadline
     Replaying --> Idle: deadline or no verdict

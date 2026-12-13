@@ -40,6 +40,7 @@ type fakeGitHub struct {
 	statuses  map[string][]map[string]any // head -> commit statuses, newest first
 	failReads map[string]bool             // heads whose check runs answer 500
 	conflicts map[string]bool             // heads that conflict when merged
+	applied   map[string]bool             // heads whose change the base already has: merging them keeps its tree
 	refuseFF  map[string]bool             // refs whose non-force updates are refused as not a fast-forward
 	pageSize  int                         // 0: honour per_page
 	requests  []fakeRequest
@@ -83,7 +84,7 @@ func newFake(t *testing.T) *fakeGitHub {
 		refs: map[string]string{}, commits: map[string]fakeCommit{}, blobs: map[string][]byte{},
 		trees: map[string]map[string]string{}, pulls: map[int]*fakePull{}, issues: map[int]*fakeIssue{},
 		checkRuns: map[string][]map[string]any{}, statuses: map[string][]map[string]any{},
-		failReads: map[string]bool{}, conflicts: map[string]bool{}, refuseFF: map[string]bool{},
+		failReads: map[string]bool{}, conflicts: map[string]bool{}, applied: map[string]bool{}, refuseFF: map[string]bool{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -301,6 +302,24 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, http.StatusOK, commitJSON(params["commit_sha"], c))
+	case "GET /compare/{basehead}":
+		base, head, _ := strings.Cut(params["basehead"], "...")
+		_, okBase := f.commits[base]
+		_, okHead := f.commits[head]
+		if !okBase || !okHead {
+			message(w, http.StatusNotFound, "Not Found")
+			return
+		}
+		status := "diverged"
+		switch {
+		case base == head:
+			status = "identical"
+		case f.isAncestor(base, head):
+			status = "ahead"
+		case f.isAncestor(head, base):
+			status = "behind"
+		}
+		reply(w, http.StatusOK, map[string]any{"status": status, "commits": []any{}, "files": []any{}})
 	case "POST /git/commits":
 		c := fakeCommit{Message: str("message"), Tree: str("tree")}
 		parents, _ := body["parents"].([]any)
@@ -350,6 +369,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			c := fakeCommit{Message: "Merge " + head + " into " + base, Tree: "tree(" + f.commits[tip].Tree + "+" + head + ")", Parents: []string{tip, head}}
+			if f.applied[head] {
+				c.Tree = f.commits[tip].Tree
+			}
 			sha := f.id(c.Message, c.Tree, strings.Join(c.Parents, ","))
 			f.commits[sha] = c
 			f.refs["heads/"+base] = sha

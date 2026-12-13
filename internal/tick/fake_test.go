@@ -102,6 +102,20 @@ func (h *fakeHub) descends(c, a string) bool {
 	return false
 }
 
+func (h *fakeHub) Contains(_ context.Context, ancestor, descendant string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.descends(descendant, ancestor), nil
+}
+
+// push moves main to a new commit on top of it, as a bot or a person pushing to main does.
+func (h *fakeHub) push(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.parents[name], h.main = h.main, name
+	h.mainLog = append(h.mainLog, name)
+}
+
 func (h *fakeHub) FastForward(_ context.Context, base, head string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

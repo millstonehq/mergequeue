@@ -41,8 +41,12 @@ type Forge interface {
 	// BuildBatch makes base plus one commit per member (method decides merge or squash), in
 	// order, and pushes it as mq/batch-<first 16 hex of key>. If that branch already holds a
 	// build of key, it returns its head without building. A member whose commit cannot be
-	// applied is returned as Build.Conflict and nothing is pushed.
+	// applied is returned as Build.Conflict and nothing is pushed. In squash mode, a member
+	// whose commit would leave the tree unchanged is returned as Build.AlreadyMerged and
+	// nothing is pushed.
 	BuildBatch(ctx context.Context, key, base string, members []machine.Member, method MergeMethod) (machine.Build, error)
+	// Contains reports whether descendant is ancestor or has ancestor in its history.
+	Contains(ctx context.Context, ancestor, descendant string) (bool, error)
 	// FastForward moves the base branch from base to head without force. It returns
 	// ErrNotFastForward when the base branch is no longer base. Moving to a head the branch
 	// already points at succeeds.

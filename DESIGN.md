@@ -20,6 +20,7 @@ tests in the same commit as the code it checks is refused in review.
 | 6 | two ticks never both act on one record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`) |
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken" |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
+| 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
 
 ## State machine
 
@@ -31,7 +32,8 @@ returns the next record and at most one effect.
                   main moved, or a member was pushed or unlabelled ─► Idle (rebuilt next tick)
 
   Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
-   ▲  └─ none: stays Idle            │ conflict on k         │ failed               │ main is the batch head
+   ▲  └─ none: stays Idle            │ conflict on k,        │ failed               │ main is, or contains,
+   │                                 │ or k already on main  │                      │ the batch head
    │                                 │ ─► exclude k          ▼                      │ ─► exclude members
    │                                 │                    Replaying                 │    as merged
    │                                 │ deadline              │ no culprit ──────────┘
@@ -60,6 +62,8 @@ phases and the outcome.
 | required runs never start, or never finish | members excluded, with the reason |
 | replay finishes without a verdict, or blames a change outside the batch | members excluded |
 | change k conflicts | k excluded; the rest rebuilt |
+| change k's squash commit would change nothing (main already has it) | k excluded; the rest rebuilt |
+| a bot commits on top of the fast-forward before the next tick | members merged; nothing batched again |
 | GitHub refuses the batch push or the fast-forward until the deadline | members excluded |
 | a person pushes to main, or an author pushes, mid-batch | nothing excluded; rebuilt |
 | an author pushes as the fast-forward lands | the tested change merged; the new commits batched again |

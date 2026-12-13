@@ -69,6 +69,30 @@ func TestBatchMerges(t *testing.T) {
 	checkMain(t, h)
 }
 
+// A bot commits on top of the fast-forward before the next tick reads main. The batch is
+// merged and nothing is built or published again.
+func TestLandedAfterBotCommit(t *testing.T) {
+	h, now := twoPRs(), t0
+	q := queue(h, nil, nil)
+	for range 20 {
+		now = now.Add(time.Minute)
+		if _, err := q.Tick(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		if h.main != "m0" {
+			break
+		}
+	}
+	if h.main != "m0+1+2" {
+		t.Fatalf("main %s, want the batch m0+1+2", h.main)
+	}
+	h.push("bot")
+	res := run(t, q, &now, 20)
+	if !res.Idle || h.main != "bot" || h.builds != 1 {
+		t.Fatalf("main %s after %d builds, last result %+v", h.main, h.builds, res)
+	}
+}
+
 // The incident of 2026-12-13: an issue request GitHub refused stopped the queue for an hour.
 func TestReportingFailuresDoNotStopTheQueue(t *testing.T) {
 	h, now := twoPRs(), t0

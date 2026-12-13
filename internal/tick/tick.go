@@ -138,6 +138,14 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		note("read pull requests", err)
 		return Result{Phase: rec.Phase}, err
 	}
+	// A main that moved on top of the head being published means the fast-forward landed.
+	// Not knowing must not read as "main moved": that would batch the published PRs again.
+	if rec.Phase == machine.Publishing && obs.Main != rec.Head {
+		if obs.Landed, err = q.Forge.Contains(ctx, rec.Head, obs.Main); err != nil {
+			note("compare main with the published head", err)
+			return Result{Phase: rec.Phase}, err
+		}
+	}
 	// Phase-specific reads that fail leave their field empty; the phase deadline still runs.
 	var runs ci.Runs
 	switch rec.Phase {
