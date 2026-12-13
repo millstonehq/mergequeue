@@ -101,11 +101,11 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 	if err != nil {
 		return tick.Queue{}, nil, err
 	}
-	// Dispatching the replay and tick workflows uses the push token: a run started with the
-	// workflow's own token starts no further workflows.
+	// GitHub starts a workflow_dispatch run for the workflow's own token, unlike a push, so
+	// reading runs and dispatching the replay and tick workflows need no write to contents.
 	a, err := actions.New(actions.Config{
 		Repository: cfg.Repository, BaseBranch: cfg.BaseBranch, Required: cfg.CI.Required,
-		ReplayWorkflow: cfg.CI.Replay, TickWorkflow: cfg.CI.Tick, Token: push,
+		ReplayWorkflow: cfg.CI.Replay, TickWorkflow: cfg.CI.Tick, Token: token,
 	})
 	if err != nil {
 		return tick.Queue{}, nil, err

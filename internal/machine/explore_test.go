@@ -103,13 +103,13 @@ func observations(w world) []Observation {
 			out = append(out, o)
 		}
 	case Testing:
-		for _, r := range []RunState{RunNone, RunRunning, RunPassed, RunFailed} {
+		for _, r := range []RunState{RunUnknown, RunNone, RunRunning, RunPassed, RunFailed} {
 			o := base
 			o.Runs = r
 			out = append(out, o)
 		}
 	case Replaying:
-		for _, r := range []RunState{RunNone, RunRunning, RunFailed} {
+		for _, r := range []RunState{RunUnknown, RunNone, RunRunning, RunFailed} {
 			o := base
 			o.Replay = r
 			out = append(out, o)

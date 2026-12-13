@@ -204,14 +204,18 @@ Pin the checksum in CI rather than reading `SHA256SUMS` at run time.
    region = "us-east-1"
    ```
 
-2. Create a GitHub App that can write contents, pull requests, issues, statuses and actions.
-   Add a ruleset so that only the App can update main and `mq/*` branches.
+2. Create a GitHub App that can write contents and workflows. Add a ruleset so that only the
+   App can update main and `mq/*` branches.
 3. Add a tick workflow that runs `mq tick --loop` one at a time (a concurrency group with
-   `cancel-in-progress: false`), with App tokens in `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN`. Pushes
-   made with the workflow's own token start no workflows, so batch branches would never be
-   tested.
-4. End every required job with `mq report`, so a failed batch can rerun just its failed tests.
-5. Add a replay workflow that runs `mq plan`, then `mq slot <k>` for each point in the batch.
+   `cancel-in-progress: false`). Put an App token in `MQ_PUSH_TOKEN`: pushes made with the
+   workflow's own token start no workflows, so batch branches would never be tested.
+   `MQ_FORGE_TOKEN` can be the workflow's own token with actions, issues, pull requests and
+   statuses write; it is limited to 1,000 requests an hour, which covers about four labelled
+   pull requests ticking every minute. Use an App token there too for a busier queue.
+4. Every required workflow runs on a push to `mq/batch-*` with no path filter, and no workflow
+   runs on pushes to `mq/state` or `mq/tmp-*`.
+5. End every required job with `mq report`, so a failed batch can rerun just its failed tests.
+6. Add a replay workflow that runs `mq plan`, then `mq slot <k>` for each point in the batch.
 
 With `merge_method = "merge"`, main gets one merge commit per pull request and GitHub marks each
 one merged. With `squash`, main gets one commit per pull request and `mq` closes each one with a

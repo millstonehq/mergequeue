@@ -31,7 +31,7 @@ type Config struct {
 	ReplayWorkflow string   // workflow file, e.g. .github/workflows/mq-replay.yml
 	TickWorkflow   string   // workflow file, e.g. .github/workflows/mq-tick.yml
 	BaseURL        string   // API root; https://api.github.com when empty
-	Token          string   // must be able to start workflows (a GitHub App token)
+	Token          string   // needs actions: write; the workflow's own token can dispatch runs
 	HTTPClient     *http.Client
 }
 
@@ -310,8 +310,11 @@ func (a *Actions) findReplay(ctx context.Context, head string) (*workflowRun, er
 // belongs to one batch key.
 func (a *Actions) Replay(ctx context.Context, key, head string) (ci.Replay, error) {
 	run, err := a.findReplay(ctx, head)
-	if err != nil || run == nil {
+	if err != nil {
 		return ci.Replay{}, err
+	}
+	if run == nil {
+		return ci.Replay{State: machine.RunNone}, nil
 	}
 	return ci.Replay{State: run.state(), URL: run.HTMLURL}, nil
 }

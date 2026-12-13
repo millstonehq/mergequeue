@@ -66,7 +66,8 @@ type Change struct {
 type RunState string
 
 const (
-	RunNone    RunState = ""
+	RunUnknown RunState = ""     // the tick could not read the runs
+	RunNone    RunState = "none" // the runs were read and none exists
 	RunRunning RunState = "running"
 	RunPassed  RunState = "passed" // every required workflow ran and passed
 	RunFailed  RunState = "failed" // a required workflow failed or finished without running

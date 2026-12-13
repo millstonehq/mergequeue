@@ -193,9 +193,14 @@ region = "us-east-1"
 # endpoint = "https://s3.example.com"
 ```
 
-Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (both required; the
-push token must start workflows, so a GitHub App token, not the workflow's own) and the standard
-AWS chain.
+Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (both required) and
+the standard AWS chain. The push token creates the batch commits and moves branches, and its
+pushes must start workflows, so it is a GitHub App token with contents and workflows write. The
+forge token reads pull requests and runs, reports, and dispatches the replay and tick workflows;
+the workflow's own token works, since GitHub starts `workflow_dispatch` runs for it. That token
+is limited to 1,000 requests an hour per repository, and a tick makes about 4 plus 3 for each
+labelled pull request, so a queue that often holds more than 4 labelled pull requests needs an
+App token here as well.
 
 ## Repository requirements
 

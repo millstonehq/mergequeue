@@ -85,7 +85,7 @@ func (h *fakeHub) BuildBatch(_ context.Context, key, base string, members []mach
 		h.parents[next], tip = tip, next
 		commits = append(commits, next)
 	}
-	if h.runs[tip] == machine.RunNone { // the push of the batch branch starts the required runs
+	if h.runs[tip] == machine.RunUnknown { // the push of the batch branch starts the required runs
 		h.runs[tip] = machine.RunRunning
 	}
 	return machine.Build{Head: tip, Commits: commits}, nil
@@ -148,6 +148,9 @@ func (h *fakeHub) Runs(_ context.Context, head string) (ci.Runs, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	state := h.runs[head]
+	if state == machine.RunUnknown {
+		state = machine.RunNone
+	}
 	if state == machine.RunRunning { // runs finish one tick after they start
 		state = machine.RunPassed
 		if h.failed[head] {
@@ -178,7 +181,7 @@ func (h *fakeHub) Replay(_ context.Context, _, head string) (ci.Replay, error) {
 	if h.replays[head] {
 		return ci.Replay{State: machine.RunPassed}, nil
 	}
-	return ci.Replay{}, nil
+	return ci.Replay{State: machine.RunNone}, nil
 }
 
 func (h *fakeHub) Cancel(context.Context, string) error { return h.reporting() }

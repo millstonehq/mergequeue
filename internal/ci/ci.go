@@ -18,7 +18,7 @@ type Job struct {
 
 // Runs is the combined state of the required workflows on one commit.
 type Runs struct {
-	// RunNone: no required workflow has a run. RunRunning: any is queued or running, or one has
+	// RunNone: no required workflow has a run. A Runs returned with an error is RunUnknown. RunRunning: any is queued or running, or one has
 	// no run yet. RunPassed: every required workflow's newest run succeeded. RunFailed: every
 	// one finished and any did not succeed (failed, cancelled, timed out).
 	State  machine.RunState
