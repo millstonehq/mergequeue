@@ -17,7 +17,7 @@ import (
 	"github.com/millstonehq/mergequeue/internal/store"
 )
 
-// slot is replays/<head>/slot-<k>.json.
+// slot is replays/<replay-id>/slot-<k>.json.
 type slot struct {
 	Index   int                           `json:"index"`
 	Commit  string                        `json:"commit"`
@@ -28,15 +28,15 @@ type slot struct {
 // batch's, and none of it needs to write to the repository.
 var withheld = []string{"MQ_PUSH_TOKEN", "MQ_FORGE_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"}
 
-// Slot is `mq slot [--head sha] <k>`. It checks out commit k of the plan, reruns each
-// job's planned ids there and writes replays/<head>/slot-<k>.json. The head comes from
+// Slot is `mq slot [--head replay-id] <k>`. It checks out commit k of the plan, reruns each
+// job's planned ids there and writes replays/<replay-id>/slot-<k>.json. The head comes from
 // --head or MQ_HEAD.
 func Slot(ctx context.Context, s store.Store, args []string) error {
 	flags := flag.NewFlagSet("slot", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	head := flags.String("head", os.Getenv("MQ_HEAD"), "batch head commit")
+	head := flags.String("head", os.Getenv("MQ_HEAD"), "replay identifier")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 1 {
-		return errors.New("usage: mq slot --head sha <k>")
+		return errors.New("usage: mq slot --head replay-id <k>")
 	}
 	k, err := strconv.Atoi(flags.Arg(0))
 	if err != nil {
@@ -114,6 +114,9 @@ func rerun(ctx context.Context, job planJob) (map[string]machine.TestResult, err
 	if err != nil && !errors.As(err, &exit) {
 		return nil, err
 	}
+	if exit != nil && exit.ExitCode() < 0 {
+		return results, nil
+	}
 	if job.Whole {
 		r := machine.Pass
 		if err != nil {
@@ -124,16 +127,31 @@ func rerun(ctx context.Context, job planJob) (map[string]machine.TestResult, err
 		}
 		return results, nil
 	}
-	found, _, readErr := readJUnit(job.JUnit, job.TestID)
+	found, documents, readErr := readJUnit(job.JUnit, job.TestID)
 	if readErr != nil {
 		fmt.Fprintf(os.Stderr, "mq slot: reading JUnit for %s: %v; its tests are absent\n", JobID(job.Workflow, job.Name), readErr)
 		return results, nil
 	}
+	if len(documents) == 0 {
+		return results, nil
+	}
+	extra := 0
+	for id := range found {
+		if _, requested := results[id]; !requested {
+			extra++
+		}
+	}
+	if extra > 0 {
+		fmt.Fprintf(os.Stderr, "rerun ran %d tests that were not requested: the rerun command ignores $MQ_TEST_IDS_FILE\n", extra)
+	}
 	for _, id := range job.IDs {
-		switch found[id] {
-		case junit.Pass:
+		result, present := found[id]
+		switch {
+		case !present:
+			results[id] = machine.NotFound
+		case result == junit.Pass:
 			results[id] = machine.Pass
-		case junit.Fail:
+		case result == junit.Fail:
 			results[id] = machine.Fail
 		}
 	}
@@ -141,13 +159,16 @@ func rerun(ctx context.Context, job planJob) (map[string]machine.TestResult, err
 }
 
 // merge combines two results for one id from different jobs: a failure anywhere is a
-// failure, and a pass beats a missing result.
+// failure. A pass takes precedence over a test not found, which takes precedence over
+// a missing answer.
 func merge(a, b machine.TestResult) machine.TestResult {
 	switch {
 	case a == machine.Fail || b == machine.Fail:
 		return machine.Fail
 	case a == machine.Pass || b == machine.Pass:
 		return machine.Pass
+	case a == machine.NotFound || b == machine.NotFound:
+		return machine.NotFound
 	}
 	return machine.Absent
 }
@@ -167,25 +188,48 @@ func childEnv(env []string) []string {
 // ReadSlots returns the replay's planned test ids and one result map per plan commit. A slot
 // that never reported, or reported for another commit, is nil. With no plan it returns no
 // tests, which machine.Judge reads as undecided.
-func ReadSlots(ctx context.Context, s store.Store, head string) (tests []string, slots []map[string]machine.TestResult, err error) {
-	planKey, err := replayKey(head, "plan.json")
+func ReadSlots(ctx context.Context, s store.Store, id string) ([]string, []map[string]machine.TestResult, error) {
+	round, attempt, err := parseReplayID(id)
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := getJSON[plan](ctx, s, planKey)
-	if err != nil || p == nil {
-		return nil, nil, err
-	}
-	slots = make([]map[string]machine.TestResult, len(p.Commits))
-	for k, commit := range p.Commits {
-		key, _ := replayKey(head, "slot-"+strconv.Itoa(k)+".json")
-		got, err := getJSON[slot](ctx, s, key)
+	for n := attempt; n >= 1; n-- {
+		key, _ := replayKey(attemptID(round, n), "plan.json")
+		p, err := getJSON[plan](ctx, s, key)
 		if err != nil {
 			return nil, nil, err
 		}
-		if got != nil && got.Index == k && got.Commit == commit && got.Results != nil {
-			slots[k] = got.Results
+		if p != nil {
+			slots, err := readSlotAttempts(ctx, s, p, round, attempt)
+			return p.Tests, slots, err
 		}
 	}
-	return p.Tests, slots, nil
+	return nil, nil, nil
+}
+
+// readSlotAttempts keeps the first answer to each test at each commit.
+func readSlotAttempts(ctx context.Context, s store.Store, p *plan, round string, attempts int) ([]map[string]machine.TestResult, error) {
+	slots := make([]map[string]machine.TestResult, len(p.Commits))
+	for n := 1; n <= attempts; n++ {
+		for k, commit := range p.Commits {
+			key, _ := replayKey(attemptID(round, n), "slot-"+strconv.Itoa(k)+".json")
+			got, err := getJSON[slot](ctx, s, key)
+			if err != nil {
+				return nil, err
+			}
+			if got == nil || got.Index != k || got.Commit != commit || got.Results == nil {
+				continue
+			}
+			if slots[k] == nil {
+				slots[k] = got.Results
+				continue
+			}
+			for id, result := range got.Results {
+				if !machine.Answered(slots[k][id]) {
+					slots[k][id] = result
+				}
+			}
+		}
+	}
+	return slots, nil
 }

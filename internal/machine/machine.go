@@ -44,15 +44,19 @@ type Exclusion struct {
 }
 
 type Record struct {
-	Version  int
-	Phase    Phase
-	Base     string   // main when the batch was built
-	Members  []Member // batch order
-	Key      string   // BatchKey(Base, Members, the time the batch was started)
-	Head     string   // batch head commit, from Testing on
-	Commits  []string // one per member, the batch commit after applying it; Head is the last
-	Deadline time.Time
-	Excluded map[int]Exclusion
+	Version       int
+	Phase         Phase
+	Base          string      // main when the batch was built
+	Members       []Member    // batch order
+	Key           string      // BatchKey(Base, Members, the time the batch was started)
+	Head          string      // batch head commit, from Testing on
+	Commits       []string    // one per member, the batch commit after applying it; Head is the last
+	ReplayJobs    []ReplayJob // ordered failed jobs captured when testing finishes
+	ReplayRound   int         // index into ReplayJobs
+	ReplayRetry   int         // retries after the first dispatch of this round
+	ReplayUnclear bool        // an earlier round ended without a verdict clearing its job
+	Deadline      time.Time
+	Excluded      map[int]Exclusion
 	// Candidate is the tested batch rebuilt on a main that moved only at ignored paths. It
 	// is set only in Publishing, and is what main is fast-forwarded to. Base, Head, Commits
 	// and Key stay the tested values.
@@ -116,18 +120,29 @@ type Verdict struct {
 	Kind    VerdictKind
 	Culprit int // member id
 	Tests   []string
+	Missing bool // an undecided verdict has missing answers
+}
+
+// ReplayJob identifies a failed CI job and its report.
+type ReplayJob struct {
+	Workflow    string `json:"workflow"`
+	RunID       string `json:"run_id"`
+	Attempt     int    `json:"attempt"`
+	Name        string `json:"name"`
+	Unavailable bool   `json:"unavailable,omitempty"` // there is no rerun command
 }
 
 // Observation is what the tick read this time. Fields for other phases are ignored.
 type Observation struct {
-	Now     time.Time
-	Main    string
-	Changes []Change
-	Build   *Build   // Building: the stored build result for Record.Key
-	Runs    RunState // Testing: the batch head's required runs
-	Replay  RunState // Replaying: the replay run
-	Verdict *Verdict // Replaying: computed by the tick from the slot results
-	Landed  bool     // Publishing: main is not the published head but has it in its history
+	ReplayJobs []ReplayJob // Testing: failed jobs in replay order
+	Now        time.Time
+	Main       string
+	Changes    []Change
+	Build      *Build   // Building: the stored build result for Record.Key
+	Runs       RunState // Testing: the batch head's required runs
+	Replay     RunState // Replaying: the replay run
+	Verdict    *Verdict // Replaying: computed by the tick from the slot results
+	Landed     bool     // Publishing: main is not the published head but has it in its history
 	// MainIgnorable: Testing, Replaying or Publishing, main is not the base but descends
 	// from Base, and its tree differs from Base's only at ignored paths.
 	MainIgnorable bool
@@ -155,7 +170,8 @@ type Effect struct {
 	Members []Member
 	Key     string
 	Head    string
-	Commits []string // StartReplay: main, then one per member
+	Job     *ReplayJob // StartReplay: selected job, if replay is split into rounds
+	Commits []string   // StartReplay: main, then one per member
 }
 
 type Config struct {
@@ -221,6 +237,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		case RunPassed:
 			return publish(rec, obs, cfg, "passed")
 		case RunFailed:
+			rec.ReplayJobs = slices.Clone(obs.ReplayJobs)
 			rec.Phase, rec.Deadline = Replaying, obs.Now.Add(cfg.ReplayLimit)
 			return rec, replay(rec), "failed"
 		}
@@ -236,13 +253,26 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 
 	case Replaying:
 		if v := obs.Verdict; v != nil {
-			switch v.Kind {
-			case VerdictMerge:
-				return publish(rec, obs, cfg, "replay found no culprit")
-			case VerdictCulprit:
-				if isMember(rec, v.Culprit) {
-					exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
-					return idle(rec), Effect{}, "culprit"
+			if v.Kind == VerdictCulprit && isMember(rec, v.Culprit) {
+				exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
+				return idle(rec), Effect{}, "culprit"
+			}
+			if v.Kind == VerdictMerge || (v.Kind == VerdictUndecided && len(rec.ReplayJobs) > 0) {
+				if v.Missing && len(rec.ReplayJobs) > 0 &&
+					!rec.ReplayJobs[rec.ReplayRound].Unavailable && rec.ReplayRetry < MaxReplayAttempts-1 {
+					rec.ReplayRetry++
+					rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
+					return rec, replay(rec), "asking again for missing replay results"
+				}
+				rec.ReplayUnclear = rec.ReplayUnclear || v.Kind == VerdictUndecided
+				if rec.ReplayRound+1 < len(rec.ReplayJobs) {
+					rec.ReplayRound++
+					rec.ReplayRetry = 0
+					rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
+					return rec, replay(rec), "replaying next failed job"
+				}
+				if !rec.ReplayUnclear {
+					return publish(rec, obs, cfg, "replay found no culprit")
 				}
 			}
 			return undecided(rec, obs, "the replay did not identify a culprit")
@@ -336,8 +366,28 @@ func idle(rec Record) Record {
 	return Record{Version: Version, Phase: Idle, Excluded: rec.Excluded}
 }
 
+// MaxReplayAttempts bounds the initial dispatch and retries for one job.
+const MaxReplayAttempts = 3
+
+// ReplayID identifies the workflow and stored results for this round.
+func (rec Record) ReplayID() string {
+	if len(rec.ReplayJobs) == 0 {
+		return rec.Head
+	}
+	id := fmt.Sprintf("%s-r%d", rec.Head, rec.ReplayRound+1)
+	if rec.ReplayRetry > 0 {
+		id += fmt.Sprintf("-a%d", rec.ReplayRetry+1)
+	}
+	return id
+}
+
 func replay(rec Record) Effect {
-	return Effect{Kind: StartReplay, Key: rec.Key, Head: rec.Head, Commits: append([]string{rec.Base}, rec.Commits...)}
+	effect := Effect{Kind: StartReplay, Key: rec.Key, Head: rec.ReplayID(), Commits: append([]string{rec.Base}, rec.Commits...)}
+	if len(rec.ReplayJobs) > 0 {
+		job := rec.ReplayJobs[rec.ReplayRound]
+		effect.Job = &job
+	}
+	return effect
 }
 
 func build(rec Record) Effect {
@@ -434,34 +484,45 @@ func BatchKey(base string, members []Member, started time.Time) string {
 type TestResult string
 
 const (
-	Pass   TestResult = "pass"
-	Fail   TestResult = "fail"
-	Absent TestResult = "absent"
+	Pass     TestResult = "pass"
+	Fail     TestResult = "fail"
+	Absent   TestResult = "absent"
+	NotFound TestResult = "not_found"
 )
 
-// Judge returns the verdict from the replay. tests are the failing test ids of every failed
-// required job; a job that reported no test ids is one id, the whole job. slots[k] holds
+// Judge returns the verdict from the replay. tests are the failing test ids for the round; a job that reported no test ids is one id, the whole job. slots[k] holds
 // the results at main plus the first k members; a nil slot never reported. mainFailed says
 // whether main's own required runs failed.
 //
 // Per test: failing at main means main already had the failure, and passing everywhere
-// means it is flaky; neither blames a member. A test failing at main while main's own runs
+// means it is flaky; neither blames a member. A test not found before its first failure
+// does not fail there. A test not found at the tip makes the round undecided. A test failing at main while main's own runs
 // did not fail says the rerun is unreliable, so it is undecided. Otherwise the test must fail from its first
 // failing slot onward, and that slot's member is a suspect. The culprit is the earliest
-// suspect. Anything that cannot be read this way is undecided.
+// suspect. An incomplete test cannot clear the round or hide a complete suspect.
 func Judge(tests []string, slots []map[string]TestResult, members []Member, mainFailed bool) Verdict {
 	verdict := Verdict{Kind: VerdictUndecided, Tests: tests}
-	if len(tests) == 0 || len(slots) != len(members)+1 || slices.ContainsFunc(slots, func(s map[string]TestResult) bool { return s == nil }) {
+	if len(tests) == 0 || len(slots) != len(members)+1 {
+		verdict.Missing = true
 		return verdict
 	}
 	culprit := len(slots)
+	var suspects []string
+	invalid := false
 	for _, test := range tests {
-		if r := slots[len(slots)-1][test]; r != Pass && r != Fail {
-			return verdict
+		if slices.ContainsFunc(slots, func(slot map[string]TestResult) bool {
+			return !Answered(slot[test])
+		}) {
+			verdict.Missing = true
+			continue
+		}
+		if slots[len(slots)-1][test] == NotFound {
+			invalid = true
+			continue
 		}
 		if slots[0][test] == Fail {
 			if !mainFailed {
-				return verdict
+				invalid = true
 			}
 			continue
 		}
@@ -469,15 +530,30 @@ func Judge(tests []string, slots []map[string]TestResult, members []Member, main
 		if first < 0 {
 			continue
 		}
-		for _, s := range slots[first:] {
-			if s[test] != Fail {
-				return verdict
-			}
+		if slices.ContainsFunc(slots[first:], func(slot map[string]TestResult) bool { return slot[test] != Fail }) {
+			invalid = true
+			continue
 		}
-		culprit = min(culprit, first)
+		if first < culprit {
+			culprit = first
+			suspects = nil
+		}
+		if first == culprit {
+			suspects = append(suspects, test)
+		}
 	}
+	if invalid {
+		return verdict
+	}
+
 	if culprit == len(slots) {
+		if verdict.Missing {
+			return verdict
+		}
 		return Verdict{Kind: VerdictMerge, Tests: tests}
 	}
-	return Verdict{Kind: VerdictCulprit, Culprit: members[culprit-1].ID, Tests: tests}
+	return Verdict{Kind: VerdictCulprit, Culprit: members[culprit-1].ID, Tests: suspects}
 }
+
+// Answered reports whether a replay established a test's result or absence at a commit.
+func Answered(r TestResult) bool { return r == Pass || r == Fail || r == NotFound }

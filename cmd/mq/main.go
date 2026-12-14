@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/millstonehq/mergequeue/internal/ci"
 	"github.com/millstonehq/mergequeue/internal/ci/actions"
 	"github.com/millstonehq/mergequeue/internal/config"
 	"github.com/millstonehq/mergequeue/internal/forge/github"
@@ -31,6 +32,7 @@ const usage = `usage: mq <command>
 
   tick [--loop [--job-timeout 12m]]   read GitHub and the queue's state, take one action;
                                       with --loop, until the queue is idle
+  report --start --job name --rerun command
   report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]
                                       upload a required job's JUnit and rerun commands
   plan                                write the replay plan (reads MQ_HEAD, MQ_COMMITS, MQ_JOBS)
@@ -113,6 +115,9 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 	}
 	q := tick.Queue{
 		Forge: f, CI: a, Config: cfg.Machine, Method: cfg.MergeMethod, Ignore: cfg.IgnoreSet, Version: version, Log: log,
+		OrderReplayJobs: func(ctx context.Context, failed []ci.Job) ([]ci.Job, error) {
+			return replay.OrderJobs(ctx, s, failed)
+		},
 		ReadSlots: func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error) {
 			return replay.ReadSlots(ctx, s, head)
 		},

@@ -2,8 +2,8 @@
 
 `mq` tests up to N labeled pull requests together with one CI run on top of main. When the run
 passes, main is fast-forwarded to the tested commit.
-When it fails, `mq` reruns only the failed tests at main, main+1, ... main+n in one parallel
-round, and removes the first change from which they fail.
+When it fails, `mq` replays one failed job per round at main, main+1, ... main+n in parallel.
+A culprit is excluded and the rest of the batch is rebuilt.
 
 ## Guarantees
 
@@ -36,7 +36,7 @@ returns the next record and at most one effect.
    │                                 │ or k already on main  │                      │ the batch head
    │                                 │ ─► exclude k          ▼                      │ ─► exclude members
    │                                 │                    Replaying                 │    as merged
-   │                                 │ deadline              │ no culprit ──────────┘
+   │                                 │ deadline              │ all rounds clear ────┘
    │                                 │ ─► undecided          │ culprit k ─► exclude k
    │                                 │                       │ no verdict, or names a change
    │                                 │                       │ outside the batch ─► undecided
@@ -81,8 +81,8 @@ check.
 
 ## Verdict
 
-The replay reruns the failing tests of every failed required job at main and at each batch
-commit. A job that reported no test ids is one id: the whole job. `machine.Judge` decides, per
+Each replay round reruns the failing tests of one failed required job at main and at each
+batch commit. A job that reported no test ids is one id: the whole job. `machine.Judge` decides, per
 test:
 
 | Results from main to the tip | Meaning |
@@ -90,10 +90,13 @@ test:
 | fails at main, and main's own required runs failed | main already had it; no change is blamed |
 | fails at main, and main's own required runs did not fail | the rerun is unreliable: undecided |
 | passes everywhere | flaky; no change is blamed |
-| passes, then fails from commit k to the tip | change k is a suspect |
-| anything else, a missing result, or absent at the tip | undecided |
+| passes or does not exist before commit k, then fails from k to the tip | change k is a suspect |
+| anything else, a missing result, or test not found at the tip | undecided |
 
-The culprit is the earliest suspect. With no suspect the batch merges. A batch that fixes a red
+The culprit is the earliest suspect in the round. A test with a missing answer
+cannot clear its job or hide a suspect identified by a complete test. The queue
+can continue to other failed jobs when a round cannot clear its job. The batch
+merges only when every round has a verdict with no suspect. A batch that fixes a red
 main therefore merges, and nothing waits for a person.
 
 ## A tick
@@ -132,13 +135,25 @@ After every tick, from the record and the observation. Errors are logged and ign
 ## Replay
 
 The tick dispatches the replay workflow from the base branch, never from the batch, with the
-batch key, the commits and the failed jobs as inputs. So the workflow and the `mq` version that
+batch key, the commits and the selected failed job as inputs. So the workflow and the `mq` version that
 judge a batch are the ones already on main.
 
-- `mq plan` reads each failed job's report and writes `replays/<head>/plan.json`: the commits,
-  the failing test ids, and each job's rerun command.
-- `mq slot <k>` checks out commit k, runs each job's rerun command with `MQ_TEST_IDS_FILE` naming
-  a file of that job's ids, and writes `replays/<head>/slot-<k>.json` from the JUnit produced.
+- The tick records the failed jobs ordered by workflow and job name, with jobs reporting
+  failing test ids first. Every finished round advances to the next job unless it finds
+  a culprit. A round with missing answers retries only slots with missing results,
+  for up to three attempts total, if the job has a rerun command.
+- The workflow's `head` input is the replay identifier `<batch-head>-r<round>`. The
+  `commits` input contains the actual checkout SHAs. The workflow uses the identifier in
+  its run name and passes it to both commands as `MQ_HEAD`. Retries use the suffix
+  `-a2` or `-a3`, and the first answer for each test and commit is retained.
+- `mq plan` reads the selected job's report and writes `replays/<replay-id>/plan.json`.
+- `mq slot <k>` checks out commit k, runs the planned command with `MQ_TEST_IDS_FILE`
+  naming a file of the job's ids, and writes `replays/<replay-id>/slot-<k>.json`.
+  A completed rerun with a readable report records a requested test omitted from that
+  report as not found. A slot that never reports, a command killed by a signal, or an
+  unreadable or missing report leaves a missing answer. A test not found at the tip
+  leaves the round undecided without triggering a retry.
+  A test-selective rerun warns if JUnit contains unrequested ids and ignores those ids.
 - The workflow's slot matrix comes from `mq plan`'s output, one entry per commit.
 
 Rerun commands run with no GitHub token. They run the batch's code on the same runner as
@@ -146,6 +161,15 @@ Rerun commands run with no GitHub token. They run the batch's code on the same r
 tick, not the replay, computes the verdict.
 
 ## Test-result contract
+
+A required job can record its whole-job command before running its work:
+
+```
+mq report --start --job "$JOB_NAME" --rerun '<the job command>'
+```
+
+The start report is kept separately from the final results so a lost runner leaves its
+command available for a whole-job rerun. A job with neither report remains absent.
 
 Every required job ends with, also when it fails:
 
@@ -166,7 +190,7 @@ No feature beyond GET, PUT and LIST is needed. The record is not in the store.
 | Key | Written by |
 |---|---|
 | `reports/<run>/<attempt>/<job>/` | `mq report` |
-| `replays/<head>/plan.json`, `slot-<k>.json` | `mq plan`, `mq slot` |
+| `replays/<replay-id>/plan.json`, `slot-<k>.json` | `mq plan`, `mq slot` |
 
 ## Ignored paths
 
@@ -279,6 +303,6 @@ it dispatches the tick workflow again and exits.
 
 | Case | Why |
 |---|---|
-| several batches at once | one batch at a time keeps one record and one verdict per head |
+| several batches at once | one batch at a time keeps one record per head |
 | a PR based on another PR's branch | not queued; only PRs based on the base branch are, in label order |
 | GitLab | not implemented |

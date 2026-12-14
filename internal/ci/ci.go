@@ -9,12 +9,7 @@ import (
 
 // Job is one failed job of a required run, final attempt. RunID, Attempt and Name locate the
 // job's report in the store: reports/<RunID>/<Attempt>/<Name>/.
-type Job struct {
-	Workflow string `json:"workflow"`
-	RunID    string `json:"run_id"`
-	Attempt  int    `json:"attempt"`
-	Name     string `json:"name"`
-}
+type Job = machine.ReplayJob
 
 // Runs is the combined state of the required workflows on one commit.
 type Runs struct {

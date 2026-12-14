@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/millstonehq/mergequeue/internal/ci"
 	"github.com/millstonehq/mergequeue/internal/machine"
 	"github.com/millstonehq/mergequeue/internal/store/dir"
 )
@@ -306,5 +307,181 @@ func TestReportLargeAndUnsafe(t *testing.T) {
 	keys, err := s.List(ctx, "reports/100/2/")
 	if err != nil || len(keys) != 0 {
 		t.Fatalf("unsafe report wrote %d objects: %v", len(keys), err)
+	}
+}
+
+func TestRoundWarnsAboutUnrequestedTests(t *testing.T) {
+	commits := repository(t, 1)
+	head := commits[0] + "-r2"
+	s := testStore(t)
+	r := report{Whole: "true", Rerun: `printf '%s' '<testsuite><testcase name="requested"/><testcase name="extra"><failure/></testcase></testsuite>' > result.xml`, JUnit: "result.xml"}
+	if err := s.Put(t.Context(), "reports/1/1/unit/0.xml", []byte(`<testsuite><testcase name="requested"><failure/></testcase></testsuite>`)); err != nil {
+		t.Fatal(err)
+	}
+	r.Files = 1
+	if err := putJSON(t.Context(), s, "reports/1/1/unit/report.json", r); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--head", head, "--commits", commits[0], "--jobs", `[{"workflow":"checks","name":"unit","run_id":"1","attempt":1}]`}
+	if err := Plan(t.Context(), s, args, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	stderr := os.Stderr
+	os.Stderr = out
+	err = Slot(t.Context(), s, []string{"--head", head, "0"})
+	os.Stderr = stderr
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "rerun ran 1 tests that were not requested: the rerun command ignores $MQ_TEST_IDS_FILE") {
+		t.Fatalf("missing warning: %s", log)
+	}
+	tests, slots, err := ReadSlots(t.Context(), s, head)
+	if err != nil || !reflect.DeepEqual(tests, []string{"requested"}) ||
+		!reflect.DeepEqual(slots, []map[string]machine.TestResult{{"requested": machine.Pass}}) {
+		t.Fatalf("tests %v, slots %v, error %v", tests, slots, err)
+	}
+}
+
+func TestOrderJobsPrefersFailingTestIDs(t *testing.T) {
+	s := testStore(t)
+	idJob := ci.Job{Workflow: "later", Name: "unit", RunID: "1", Attempt: 1}
+	wholeZ := ci.Job{Workflow: "first", Name: "z", RunID: "2", Attempt: 1}
+	wholeA := ci.Job{Workflow: "first", Name: "a", RunID: "2", Attempt: 1}
+	if err := putJSON(t.Context(), s, "reports/1/1/unit/report.json", report{Rerun: "true", Files: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(t.Context(), "reports/1/1/unit/0.xml", []byte(`<testsuite><testcase name="test"><failure/></testcase></testsuite>`)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := OrderJobs(t.Context(), s, []ci.Job{wholeZ, idJob, wholeA, wholeA})
+	wholeA.Unavailable, wholeZ.Unavailable = true, true
+	if want := []ci.Job{idJob, wholeA, wholeZ}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordered jobs %v, error %v; want %v", got, err, want)
+	}
+}
+
+func TestStartReportAndRetryOnlyMissingSlots(t *testing.T) {
+	commits := repository(t, 2)
+	s := testStore(t)
+	t.Setenv("GITHUB_RUN_ID", "1")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
+	if err := Report(t.Context(), s, []string{"--start", "--job", "unit", "--rerun", "true"}); err != nil {
+		t.Fatal(err)
+	}
+	round := commits[1] + "-r1"
+	planRound := func(id string) string {
+		t.Helper()
+		var out bytes.Buffer
+		args := []string{"--head", id, "--commits", strings.Join(commits, ","), "--jobs",
+			`[{"workflow":"checks","name":"unit","run_id":"1","attempt":1}]`}
+		if err := Plan(t.Context(), s, args, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	runSlot := func(id, index string) {
+		t.Helper()
+		if err := Slot(t.Context(), s, []string{"--head", id, index}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := planRound(round); got != "slots=[0,1]\n" {
+		t.Fatalf("initial plan: %s", got)
+	}
+	runSlot(round, "0")
+	if got := planRound(round + "-a2"); got != "slots=[1]\n" {
+		t.Fatalf("expected only the missing slot, got %s", got)
+	}
+	runSlot(round+"-a2", "1")
+	tests, slots, err := ReadSlots(t.Context(), s, round+"-a2")
+	id := JobID("checks", "unit")
+	if err != nil || !reflect.DeepEqual(tests, []string{id}) || !reflect.DeepEqual(slots,
+		[]map[string]machine.TestResult{{id: machine.Pass}, {id: machine.Pass}}) {
+		t.Fatalf("tests %v, slots %v, error %v", tests, slots, err)
+	}
+}
+
+func TestMissingTestDoesNotHideCulprit(t *testing.T) {
+	slots := []map[string]machine.TestResult{
+		{"broken": machine.Pass},
+		{"broken": machine.Fail},
+	}
+	members := []machine.Member{{ID: 1}}
+	verdict := machine.Judge([]string{"absent", "broken"}, slots, members, false)
+	if verdict.Kind != machine.VerdictCulprit || verdict.Culprit != 1 ||
+		!reflect.DeepEqual(verdict.Tests, []string{"broken"}) {
+		t.Fatalf("verdict %+v", verdict)
+	}
+	verdict = machine.Judge([]string{"broken"}, []map[string]machine.TestResult{nil, {"broken": machine.Pass}}, members, false)
+	if verdict.Kind != machine.VerdictUndecided || !verdict.Missing {
+		t.Fatalf("missing slot yielded %+v", verdict)
+	}
+}
+
+func TestReplayDistinguishesMissingAnswerFromTestNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		middle  machine.TestResult
+		tip     machine.TestResult
+		retry   string
+		verdict machine.Verdict
+	}{
+		{"test introduced at tip", "", machine.NotFound, machine.Fail, "slots=[]\n", machine.Verdict{Kind: machine.VerdictCulprit, Culprit: 2}},
+		{"middle rerun killed", `if [ "$(cat step)" = 1 ]; then kill -KILL "$$"; fi`, machine.Absent, machine.Fail, "slots=[1]\n", machine.Verdict{Kind: machine.VerdictUndecided, Missing: true}},
+		{"middle report unreadable", `if [ "$(cat step)" = 1 ]; then printf '<' > result.xml; fi`, machine.Absent, machine.Fail, "slots=[1]\n", machine.Verdict{Kind: machine.VerdictUndecided, Missing: true}},
+		{"middle report missing", `if [ "$(cat step)" = 1 ]; then rm result.xml; fi`, machine.Absent, machine.Fail, "slots=[1]\n", machine.Verdict{Kind: machine.VerdictUndecided, Missing: true}},
+		{"test not found at tip", `printf '<testsuite/>' > result.xml`, machine.NotFound, machine.NotFound, "slots=[]\n", machine.Verdict{Kind: machine.VerdictUndecided}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			commits := repository(t, 3)
+			s := testStore(t)
+			failure := `<testsuite><testcase name="broken"><failure/></testcase></testsuite>`
+			writeFile(t, "result.xml", failure)
+			command := fmt.Sprintf(`printf '<testsuite/>' > result.xml
+if [ "$(cat step)" = 2 ]; then printf '%%s' '%s' > result.xml; fi
+%s`, failure, tc.command)
+			runReport(t, s, "1", "1", "--job", "unit", "--junit", "result.xml", "--rerun", command, "--whole", "false")
+			round := commits[2] + "-r1"
+			planRound := func(id string) string {
+				t.Helper()
+				var out bytes.Buffer
+				if err := Plan(t.Context(), s, []string{"--head", id, "--commits", strings.Join(commits, ","), "--jobs",
+					`[{"workflow":"checks","name":"unit","run_id":"1","attempt":1}]`}, &out); err != nil {
+					t.Fatal(err)
+				}
+				return out.String()
+			}
+			if got := planRound(round); got != "slots=[0,1,2]\n" {
+				t.Fatalf("initial plan: %s", got)
+			}
+			for k := range commits {
+				if err := Slot(t.Context(), s, []string{"--head", round, fmt.Sprint(k)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tests, slots, err := ReadSlots(t.Context(), s, round)
+			wantSlots := []map[string]machine.TestResult{{"broken": machine.NotFound}, {"broken": tc.middle}, {"broken": tc.tip}}
+			if err != nil || !reflect.DeepEqual(slots, wantSlots) {
+				t.Fatalf("slots %v, want %v, error %v", slots, wantSlots, err)
+			}
+			got := machine.Judge(tests, slots, []machine.Member{{ID: 1}, {ID: 2}}, false)
+			if got.Kind != tc.verdict.Kind || got.Culprit != tc.verdict.Culprit || got.Missing != tc.verdict.Missing {
+				t.Fatalf("verdict %+v, want %+v", got, tc.verdict)
+			}
+			if got := planRound(round + "-a2"); got != tc.retry {
+				t.Fatalf("retry plan %q, want %q", got, tc.retry)
+			}
+		})
 	}
 }

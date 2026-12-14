@@ -260,8 +260,14 @@ the queue keeps growing.
    makes while it builds a batch.
 3. **End every required job with `mq report`, and run it also when the job fails.** The job
    needs the `mq` binary, `mergequeue.toml` in its checkout and write access to the S3 bucket.
-   `--job` is the job's name as CI shows it. If a failed job sends no report, `mq` has no
-   failed tests to rerun and removes the whole batch.
+   `--job` is the job's name as CI shows it.
+
+   **Record the whole-job command before running tests.** After checkout and installing
+   `mq`, run `mq report --start --job tests --rerun './run-tests'`. Use the same job name
+   in both reports. If the runner stops before the final report, `mq` can rerun the whole
+   job. A replay slot that returns no answer can run up to three times. If no culprit is
+   found, all failed jobs must have a clear replay verdict for the batch to publish.
+   A job with neither report cannot be rerun.
 
 ### For fast reruns
 
@@ -292,6 +298,11 @@ A job on GitHub Actions, where `./run-tests` is your test command:
     steps:
       - uses: actions/checkout@v4
       # mq must be on PATH: see Install
+      - name: Record the rerun command
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MQ_S3_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MQ_S3_SECRET }}
+        run: mq report --start --job tests --rerun './run-tests'
       - run: ./run-tests --junit-xml reports/tests.xml
       - name: Report to mq
         if: ${{ !cancelled() }}

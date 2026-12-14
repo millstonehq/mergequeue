@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -110,4 +113,30 @@ func loadForTest(t *testing.T) (cfg config.Config, s store.Store) {
 		t.Fatal(err)
 	}
 	return cfg, s
+}
+
+func TestReportStartFromCLI(t *testing.T) {
+	inConfiguredDir(t)
+	t.Setenv("GITHUB_RUN_ID", "1")
+	t.Setenv("GITHUB_RUN_ATTEMPT", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPut || r.URL.Path != "/bucket/prefix/reports/1/1/unit/start.json" ||
+			string(body) != `{"rerun":"./run-tests"}` {
+			t.Errorf("unexpected report request: %s %s, body %q, error %v", r.Method, r.URL.Path, body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	cfg := configText + "endpoint = \"" + server.URL + "\"\n"
+	if err := os.WriteFile("mergequeue.toml", []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	args := []string{"report", "--start", "--job", "unit", "--rerun", "./run-tests"}
+	if err := run(t.Context(), args, &out, &out, os.Getenv); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -306,8 +306,7 @@ func (a *Actions) findReplay(ctx context.Context, head string) (*workflowRun, er
 	return found, err
 }
 
-// Replay reads the replay run for head. key is not part of the run's identity: a head
-// belongs to one batch key.
+// Replay reads the run named for this replay identifier.
 func (a *Actions) Replay(ctx context.Context, key, head string) (ci.Replay, error) {
 	run, err := a.findReplay(ctx, head)
 	if err != nil {
@@ -322,14 +321,17 @@ func (a *Actions) Replay(ctx context.Context, key, head string) (ci.Replay, erro
 // Cancel cancels the unfinished runs for head on batch branches, and its replay. Runs for
 // head on any other branch (main, after a fast-forward) are left alone.
 func (a *Actions) Cancel(ctx context.Context, head string) error {
-	runs, err := a.runsFor(ctx, head)
-	if err != nil {
-		return err
-	}
 	var cancel []workflowRun
-	for _, run := range runs {
-		if !run.done() && strings.HasPrefix(run.HeadBranch, batchBranchPrefix) {
-			cancel = append(cancel, run)
+	// Round identifiers name replay runs only.
+	if !strings.Contains(head, "-r") {
+		runs, err := a.runsFor(ctx, head)
+		if err != nil {
+			return err
+		}
+		for _, run := range runs {
+			if !run.done() && strings.HasPrefix(run.HeadBranch, batchBranchPrefix) {
+				cancel = append(cancel, run)
+			}
 		}
 	}
 	replay, err := a.findReplay(ctx, head)

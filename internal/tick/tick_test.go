@@ -276,3 +276,118 @@ func TestUnreadableRecordStartsOver(t *testing.T) {
 }
 
 var _ = errors.New
+
+type roundCI struct {
+	*fakeHub
+	jobs       []ci.Job
+	dispatched []string
+}
+
+func (c *roundCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
+	r, err := c.fakeHub.Runs(ctx, head)
+	if r.State == machine.RunFailed {
+		r.Failed = c.jobs
+	}
+	return r, err
+}
+
+func (c *roundCI) StartReplay(ctx context.Context, key, head string, commits []string, jobs []ci.Job) error {
+	if len(jobs) != 1 || !slices.Equal(commits, []string{"m0", "m0+1", "m0+1+2"}) {
+		return errors.New("expected one job at all three commits")
+	}
+	c.dispatched = append(c.dispatched, jobs[0].Name)
+	return c.fakeHub.StartReplay(ctx, key, head, commits, jobs)
+}
+
+func TestReplayRounds(t *testing.T) {
+	for _, culprit := range []bool{false, true} {
+		name := "six flaky jobs clear one at a time"
+		if culprit {
+			name = "first round excludes only the culprit"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := twoPRs()
+			h.failed["m0+1+2"] = true
+			names := []string{"a", "b", "c", "d", "e", "f"}
+			c := &roundCI{fakeHub: h}
+			for _, name := range names {
+				c.jobs = append(c.jobs, ci.Job{Workflow: "checks", Name: name})
+			}
+			q := queue(h, nil, c)
+			q.OrderReplayJobs = func(_ context.Context, jobs []ci.Job) ([]ci.Job, error) { return jobs, nil }
+			h.verdict = func(string) ([]string, []map[string]machine.TestResult) {
+				last := machine.Pass
+				if culprit {
+					last = machine.Fail
+				}
+				return []string{"test"}, []map[string]machine.TestResult{{"test": machine.Pass}, {"test": machine.Pass}, {"test": last}}
+			}
+			now := t0
+			want := names
+			if culprit {
+				want = names[:1]
+			}
+			for i := range want {
+				for j := 0; len(c.dispatched) <= i && j < 10; j++ {
+					run(t, q, &now, 1)
+				}
+				if !slices.Equal(c.dispatched, want[:i+1]) || h.main != "m0" {
+					t.Fatalf("round %d: dispatched %v, main %s", i+1, c.dispatched, h.main)
+				}
+			}
+			res := run(t, q, &now, 20)
+			wantMain := "m0+1+2"
+			if culprit {
+				wantMain = "m0+1"
+			}
+			if !res.Idle || h.main != wantMain || !slices.Equal(c.dispatched, want) {
+				t.Fatalf("result %+v, main %s, dispatched %v", res, h.main, c.dispatched)
+			}
+		})
+	}
+}
+
+func TestReplayMissingAnswers(t *testing.T) {
+	const round = "m0+1+2-r1"
+	for _, tc := range []struct {
+		name          string
+		jobs          []ci.Job
+		passedAttempt string
+		culpritRound  string
+		wantDispatch  []string
+		wantMain      string
+	}{
+		{"killed job passes on replay", []ci.Job{{Name: "lost"}}, round, "", []string{round}, "m0+1+2"},
+		{"missing slot answers on second attempt", []ci.Job{{Name: "lost"}}, round + "-a2", "", []string{round, round + "-a2"}, "m0+1+2"},
+		{"three empty answers end undecided", []ci.Job{{Name: "lost"}}, "", "", []string{round, round + "-a2", round + "-a3"}, "m0"},
+		{"missing answers do not hide a culprit", []ci.Job{{Name: "lost"}, {Name: "broken"}}, "", "m0+1+2-r2", []string{round, round + "-a2", round + "-a3", "m0+1+2-r2"}, "m0+1"},
+		{"job without any report ends undecided", []ci.Job{{Name: "unreported", Unavailable: true}}, "", "", []string{round}, "m0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := twoPRs()
+			h.failed["m0+1+2"] = true
+			c := &roundCI{fakeHub: h, jobs: tc.jobs}
+			q := queue(h, nil, c)
+			q.OrderReplayJobs = func(_ context.Context, jobs []ci.Job) ([]ci.Job, error) { return jobs, nil }
+			var attempts []string
+			h.verdict = func(id string) ([]string, []map[string]machine.TestResult) {
+				attempts = append(attempts, id)
+				switch id {
+				case tc.passedAttempt:
+					p := map[string]machine.TestResult{"job": machine.Pass}
+					return []string{"job"}, []map[string]machine.TestResult{p, p, p}
+				case tc.culpritRound:
+					p := map[string]machine.TestResult{"broken": machine.Pass}
+					return []string{"broken"}, []map[string]machine.TestResult{p, p, {"broken": machine.Fail}}
+				default:
+					return []string{"job"}, []map[string]machine.TestResult{nil, nil, nil}
+				}
+			}
+			now := t0
+			res := run(t, q, &now, 25)
+			if !res.Idle || h.main != tc.wantMain || !slices.Equal(attempts, tc.wantDispatch) {
+				t.Fatalf("result %+v, main %s, observed attempts %v", res, h.main, attempts)
+			}
+		})
+	}
+}

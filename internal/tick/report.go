@@ -77,6 +77,9 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 		note("delete batch branches", q.Forge.DeleteBranches(ctx, ""))
 		if prev.Head != "" && reason != "merged" {
 			note("cancel runs", q.CI.Cancel(ctx, prev.Head))
+			if prev.ReplayID() != prev.Head {
+				note("cancel replay", q.CI.Cancel(ctx, prev.ReplayID()))
+			}
 		}
 	}
 

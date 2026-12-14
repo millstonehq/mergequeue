@@ -21,14 +21,15 @@ import (
 type SlotReader func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error)
 
 type Queue struct {
-	Forge     forge.Forge
-	CI        ci.CI
-	ReadSlots SlotReader
-	Config    machine.Config
-	Method    forge.MergeMethod
-	Ignore    ignore.Set // [ignore] paths
-	Version   string     // the binary's version, written with every record
-	Log       io.Writer
+	Forge           forge.Forge
+	CI              ci.CI
+	ReadSlots       SlotReader
+	OrderReplayJobs func(context.Context, []ci.Job) ([]ci.Job, error)
+	Config          machine.Config
+	Method          forge.MergeMethod
+	Ignore          ignore.Set // [ignore] paths
+	Version         string     // the binary's version, written with every record
+	Log             io.Writer
 }
 
 // Result says what one tick did.
@@ -41,17 +42,21 @@ type Result struct {
 
 // record is the stored form of machine.Record.
 type record struct {
-	Version   int                       `json:"version"`
-	Writer    string                    `json:"writer"`
-	Phase     machine.Phase             `json:"phase"`
-	Base      string                    `json:"base,omitempty"`
-	Members   []member                  `json:"members,omitempty"`
-	Key       string                    `json:"key,omitempty"`
-	Head      string                    `json:"head,omitempty"`
-	Commits   []string                  `json:"commits,omitempty"`
-	Deadline  time.Time                 `json:"deadline,omitzero"`
-	Excluded  map[int]machine.Exclusion `json:"excluded,omitempty"`
-	Candidate *candidate                `json:"candidate,omitempty"`
+	Version       int                       `json:"version"`
+	Writer        string                    `json:"writer"`
+	Phase         machine.Phase             `json:"phase"`
+	Base          string                    `json:"base,omitempty"`
+	Members       []member                  `json:"members,omitempty"`
+	Key           string                    `json:"key,omitempty"`
+	Head          string                    `json:"head,omitempty"`
+	Commits       []string                  `json:"commits,omitempty"`
+	Deadline      time.Time                 `json:"deadline,omitzero"`
+	Excluded      map[int]machine.Exclusion `json:"excluded,omitempty"`
+	ReplayJobs    []ci.Job                  `json:"replay_jobs,omitempty"`
+	ReplayRetry   int                       `json:"replay_retry,omitempty"`
+	ReplayUnclear bool                      `json:"replay_unclear,omitempty"`
+	ReplayRound   int                       `json:"replay_round,omitempty"`
+	Candidate     *candidate                `json:"candidate,omitempty"`
 }
 
 type candidate struct {
@@ -67,7 +72,8 @@ type member struct {
 
 func encode(r machine.Record, writer string) ([]byte, error) {
 	out := record{Version: machine.Version, Writer: writer, Phase: r.Phase, Base: r.Base, Key: r.Key,
-		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded}
+		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded,
+		ReplayJobs: r.ReplayJobs, ReplayRound: r.ReplayRound, ReplayRetry: r.ReplayRetry, ReplayUnclear: r.ReplayUnclear}
 	if c := r.Candidate; c != nil {
 		out.Candidate = &candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
 	}
@@ -97,6 +103,13 @@ func decode(data []byte) (machine.Record, string, error) {
 	}
 	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
 		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded}
+	if in.ReplayRound < 0 || (in.ReplayRound != 0 && in.ReplayRound >= len(in.ReplayJobs)) ||
+		in.ReplayRetry < 0 || in.ReplayRetry >= machine.MaxReplayAttempts ||
+		(in.ReplayRetry > 0 && len(in.ReplayJobs) == 0) {
+		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay round and was reset", nil
+	}
+	out.ReplayJobs, out.ReplayRound = in.ReplayJobs, in.ReplayRound
+	out.ReplayRetry, out.ReplayUnclear = in.ReplayRetry, in.ReplayUnclear
 	if c := in.Candidate; c != nil {
 		out.Candidate = &machine.Candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
 	}
@@ -177,12 +190,20 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		runs, err = q.CI.Runs(ctx, rec.Head)
 		note("read runs", err)
 		obs.Runs = runs.State
+		if obs.Runs == machine.RunFailed && q.OrderReplayJobs != nil {
+			obs.ReplayJobs, err = q.OrderReplayJobs(ctx, runs.Failed)
+			note("order failed jobs", err)
+			if err != nil {
+				obs.Runs = machine.RunUnknown
+			}
+		}
 	case machine.Replaying:
-		replay, err := q.CI.Replay(ctx, rec.Key, rec.Head)
+		replay, err := q.CI.Replay(ctx, rec.Key, rec.ReplayID())
 		note("read replay", err)
 		obs.Replay = replay.State
-		if replay.State == machine.RunPassed || replay.State == machine.RunFailed {
-			tests, slots, err := q.ReadSlots(ctx, rec.Head)
+		if replay.State == machine.RunPassed || replay.State == machine.RunFailed ||
+			(len(rec.ReplayJobs) > 0 && replay.State == machine.RunRunning && now.After(rec.Deadline)) {
+			tests, slots, err := q.ReadSlots(ctx, rec.ReplayID())
 			note("read replay results", err)
 			mainRuns, mainErr := q.CI.Runs(ctx, rec.Base)
 			note("read main's runs", mainErr)
@@ -251,6 +272,13 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 
 	switch effect.Kind {
 	case machine.StartReplay:
+		if effect.Job != nil {
+			if obs.Replay == machine.RunRunning && prev.ReplayID() != next.ReplayID() {
+				note("cancel expired replay", q.CI.Cancel(ctx, prev.ReplayID()))
+			}
+			note("start replay", q.CI.StartReplay(ctx, effect.Key, effect.Head, effect.Commits, []ci.Job{*effect.Job}))
+			break
+		}
 		if len(runs.Failed) == 0 && rec.Phase != machine.Testing {
 			runs, err = q.CI.Runs(ctx, effect.Head)
 			note("read runs", err)

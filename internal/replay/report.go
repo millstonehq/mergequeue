@@ -21,6 +21,10 @@ import (
 	"github.com/millstonehq/mergequeue/internal/store"
 )
 
+type startReport struct {
+	Rerun string `json:"rerun"`
+}
+
 // report is report.json under a job's report prefix.
 type report struct {
 	Rerun string           `json:"rerun,omitempty"` // empty: the job's tests are rerun only as a whole
@@ -35,13 +39,14 @@ type report struct {
 func Report(ctx context.Context, s store.Store, args []string) error {
 	flags := flag.NewFlagSet("report", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	start := flags.Bool("start", false, "record the whole-job rerun command before work begins")
 	job := flags.String("job", "", "CI job name")
 	pattern := flags.String("junit", "", "JUnit path or glob")
 	rerun := flags.String("rerun", "", "command reading MQ_TEST_IDS_FILE")
 	whole := flags.String("whole", "", "whole-job command")
 	id := flags.String("test-id", string(junit.Classname), "classname, file or id")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return errors.New("usage: mq report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]")
+		return errors.New("usage: mq report --start --job name --rerun command or mq report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]")
 	}
 	run := os.Getenv("GITHUB_RUN_ID")
 	attempt, err := strconv.Atoi(os.Getenv("GITHUB_RUN_ATTEMPT"))
@@ -51,6 +56,12 @@ func Report(ctx context.Context, s store.Store, args []string) error {
 	prefix, err := reportPrefix(run, attempt, *job)
 	if err != nil {
 		return err
+	}
+	if *start {
+		if *rerun == "" || *whole != "" || *pattern != "" {
+			return errors.New("mq report --start requires --rerun and accepts no --whole or --junit")
+		}
+		return putJSON(ctx, s, prefix+"start.json", startReport{Rerun: *rerun})
 	}
 	return upload(ctx, s, prefix, report{Rerun: *rerun, Whole: *whole, JUnit: *pattern, ID: junit.Convention(*id)})
 }
