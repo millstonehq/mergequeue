@@ -6,19 +6,30 @@ tests at every commit in the batch, in one parallel round, and removes the pull 
 broke them. It runs as a job in your own GitHub Actions and keeps test reports in an S3 bucket,
 so there is no server to operate.
 
-## Why use a merge queue
+## Why
 
-Two pull requests can each pass CI and still break the main branch together: one renames a
-function, the other adds a new call to the old name. CI on a pull request tests it against the
-main branch as it was when CI ran, not against what will be on main when it merges.
+The usual setup runs the full test suite on every push to a pull request and requires a branch
+to be up to date with main before it merges. Each rule costs a full run every time it fires, and
+the runs multiply with the number of open pull requests:
 
-A merge queue closes that gap by testing each change on top of everything ahead of it. The
-simple way, one change at a time, costs one full CI run per change. With a 20-minute suite that
-is three merges an hour.
+- A pull request pushed five times during review runs the suite five times, and its author waits
+  the length of the suite for each verdict.
+- Every merge puts every other open pull request behind main. Each one rebases and runs the
+  suite again, and only one of them merges next. Ten waiting pull requests take
+  10 + 9 + ... + 1 = 55 full runs to land. With a 20-minute suite using 200 runner-minutes, that
+  is 11,000 runner-minutes and 200 minutes, with authors rebasing throughout.
+- Dropping the up-to-date rule lands combinations that were never tested together, and main
+  breaks.
 
-`mq` tests a batch of changes with one CI run. When the run passes, the whole batch merges.
-When it fails, `mq` does not rerun the suite to find out why. It reruns only the tests that
-failed, at every step of the batch at once, and removes the change where they start failing.
+`mq` takes the full suite off the pull request:
+
+- On the pull request, run only static checks: lint, format, typecheck, build. Keep them under
+  60 seconds, so the author gets a verdict while still looking at the change. List them in
+  `[admission] required_checks`.
+- In the queue, the full suite runs once per batch, on the commit main will become. The same ten
+  pull requests, all passing, take two batch runs of 8 and 2: 400 runner-minutes and 40 minutes.
+
+When a change in a batch breaks a test, `mq` finds it by rerunning only the failed tests:
 
 ```mermaid
 gantt
@@ -36,16 +47,13 @@ gantt
     A B D together, merge     :b3, after b2, 20m
 ```
 
-In this example the four changes take 80 minutes one at a time and 44 minutes with `mq`. When
-nothing fails, the batch merges after one run: 20 minutes instead of 80.
-
 ## How it works
 
 ```mermaid
 flowchart TD
     L([pull request labeled]) --> R{its own checks<br/>passed?}
     R -- no --> W([waits])
-    R -- yes --> B[build a batch branch:<br/>main + one commit per change,<br/>oldest first]
+    R -- yes --> B[build a batch branch:<br/>main + one commit per change,<br/>in label order]
     B --> CI[full CI run on the batch]
     CI -- passes --> M([move main to the tested commit])
     CI -- fails --> P[rerun the failed tests at main,<br/>main+A, main+A+B, ...<br/>all in parallel]
@@ -54,13 +62,19 @@ flowchart TD
     P -- anything else --> U([remove the batch's changes])
 ```
 
-main only ever moves to a commit that CI tested. `mq` never merges a pull request through the
-GitHub API: it fast-forwards main to the batch commit, so what lands is exactly what passed.
+`mq` never calls GitHub's merge API. main moves only by fast-forward, to a commit CI tested.
+
+### Order, and pull requests that depend on each other
+
+`mq` queues only pull requests whose base is main, in the order they were labeled, and tests
+each one on top of everything labeled before it. It knows nothing about stacks:
+
+- A pull request based on another pull request's branch is never queued. Retarget it to main,
+  or merge the two as one pull request.
+- A pull request that needs another one's code without containing it must be labeled after it.
+  Labeled first, it fails at its own point in the batch and is removed.
 
 ### Finding the change that broke a test
-
-Each rerun checks out one point in the batch and runs only the failing tests there. The first
-point from which they fail to the end of the batch names the change that broke them.
 
 ```mermaid
 flowchart LR
@@ -70,18 +84,20 @@ flowchart LR
     classDef fail fill:#ffe3e3,stroke:#c92a2a,color:#1b1b1b
 ```
 
-A test that fails at main too, while main's own CI is red, was already broken, and a test that
-passes at every point is flaky. Neither blames a change, so the batch merges. A test that fails
-at main while main's own CI is green means the reruns cannot be trusted, and the batch is
-removed rather than merged. A batch that fixes a red main therefore
-merges without anyone stepping in.
+| Failed test, rerun at main | At the batch's commits | Result |
+|---|---|---|
+| passes | fails from change k on | change k removed, the rest batched again |
+| passes | passes everywhere | flaky: the batch merges |
+| fails, and main's own CI is red | any | already broken on main: the batch merges |
+| fails, and main's own CI is green | any | reruns not trusted: the batch is removed |
 
-### How every batch ends
+A batch that fixes a red main therefore merges with nobody stepping in.
 
-Every batch ends in one of three ways: main moves, one change is removed, or, when CI or the
-reruns give no usable answer before a deadline, every change in the batch is removed with the
-reason. A removed pull request comes back when its author pushes to it or labels it again. So
-the queue never tests the same batch twice and always returns to idle.
+### How a batch ends
+
+When CI or the reruns give no usable answer before the phase's deadline, every pull request in
+the batch is removed, with the reason. A removed pull request comes back when its author pushes
+to it or labels it again.
 
 ```mermaid
 stateDiagram-v2
@@ -135,9 +151,6 @@ S3-compatible bucket.
 
 ## Compared with other merge queues
 
-Every queue below tests changes together before merging them. They differ in where they run and
-in what a failed batch costs.
-
 | Queue | Runs as | After a failed batch | License or plan |
 |---|---|---|---|
 | [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | part of GitHub | removes the failing pull request and rebuilds every group behind it | private repositories need Enterprise Cloud |
@@ -150,33 +163,96 @@ in what a failed batch costs.
 
 Use mq when:
 
-- **CI is the expensive part.** Finding a culprit costs one short round of reruns of the failed
-  tests, not more full CI runs.
-- **You can't or won't add a hosted service.** Nothing outside your Actions and your bucket gets
-  access to the repository, and the setup moves with the repository when it changes hands.
+- CI is expensive. Finding a culprit costs one round of reruns of the failed tests, not more
+  full CI runs.
+- No hosted service may have write access to the repository. Nothing outside your Actions and
+  your bucket does.
 
 Use something else when:
 
 - Your CI is cheap: GitHub's built-in merge queue needs no setup.
+- You merge stacks of pull requests built on each other's branches. mq queues only pull requests
+  based on main.
 - Your tests can't be rerun one by one. mq still works, but each rerun is the whole failed job.
 - You need several batches in flight at once.
 - Bots or people need to push to main directly. mq expects to be main's only writer.
 
+## Cost
+
+These numbers are arithmetic, not measurements. They assume a full CI run takes 20 minutes from
+push to result (its longest chain of jobs) and 200 runner-minutes in total. A batch holds 8 pull requests. A replay slot spends 3 minutes
+checking out and setting up, then 1 minute on the failed tests. All 9 slots (main plus 8
+commits) get a runner at once.
+
+### One batch of 8
+
+| Strategy | All 8 pass | One breaks a test |
+|---|---|---|
+| one at a time | 1,600 runner-minutes, 160 minutes | 1,600 runner-minutes, 160 minutes |
+| split the batch, full CI on both halves each round | 200 runner-minutes, 20 minutes | 1,400 runner-minutes, 80 minutes |
+| `mq`, failed tests rerun by id | 200 runner-minutes, 20 minutes | 436 runner-minutes, 44 minutes |
+| `mq`, no test ids (each failed job rerun whole, 15 minutes) | 200 runner-minutes, 20 minutes | 562 runner-minutes, 58 minutes |
+
+With one broken change, `mq` spends one failed run (200), one replay (9 slots of 4 minutes, 36)
+and one run of the other 7 (200). Splitting needs three rounds of two full runs to isolate one
+change in 8.
+
+### A busy queue
+
+With the queue always full, each pull request that breaks a test costs one failed run and one
+replay; every other pull request costs an eighth of a passing run. Per merged pull request:
+
+| Pull requests that break a test | `mq` runner-minutes | `mq` merges an hour | one at a time runner-minutes | one at a time merges an hour |
+|---|---|---|---|---|
+| 2% | 30 | 20 | 204 | 2.9 |
+| 10% | 51 | 11.6 | 222 | 2.7 |
+| 25% | 104 | 5.7 | 267 | 2.3 |
+
+At 10% without test ids, `mq` spends 65 runner-minutes per merged pull request and merges 8.9
+an hour.
+
+The merges-an-hour column is the queue's capacity. Label pull requests faster than that for
+long and the queue grows without limit.
+
+### Tuning
+
+- Report test ids. Each replay slot then runs only the failed tests, not every failed job in
+  full: 436 runner-minutes against 562 in the batch table.
+- Put the checks that fail most often in `[admission] required_checks`, so a pull request is
+  batched only after they pass. Each pull request that breaks a test in a batch costs a full CI
+  run, because a replay removes one change.
+- Keep the longest chain of jobs short. It sets the time of every batch: at 20 minutes a batch
+  of 8 merges at most 24 pull requests an hour, at 60 minutes at most 8. Split a long job
+  rather than raise `batch_timeout`.
+- Keep job setup short. Every replay slot repeats checkout, toolchain install and cache
+  restore, and a batch of 8 has 9 slots: 10 minutes of setup is 90 runner-minutes per failed
+  batch before any test runs.
+- Fix flaky tests. A test that is flaky during the replay gives no verdict, and the whole batch
+  is removed.
+- Lower `max_batch` when batches often hold more than one broken change. A larger batch costs
+  less per pull request when it passes, and needs one more full run for each extra broken
+  change when it fails.
+
+## Requirements
+
+- GitHub Actions for the required workflows, run on every push to `mq/batch-*`.
+- An S3-compatible bucket for test reports and replay results.
+- A GitHub App that can write contents and workflows, and a ruleset making it main's only
+  writer.
+- Recommended: JUnit reports whose test ids your rerun command accepts. The rerun command runs
+  the ids listed one per line in `$MQ_TEST_IDS_FILE`. An id is `classname::name` by default;
+  `mq report --test-id file` or `--test-id id` builds it from the test case's `file` or `id`
+  attribute instead. Without ids, each failed job is rerun whole.
+
 ## Install
 
-Each [release](https://github.com/millstonehq/mergequeue/releases) carries `mq-linux-amd64`,
-`mq-linux-arm64` and `SHA256SUMS`. The same binaries are `/mq` in the multi-arch image
-`ghcr.io/millstonehq/mergequeue:<version>`.
+No release is published yet. Build `mq` with Go 1.26:
 
 ```sh
-version=v0.1.0
-curl -fsSLO "https://github.com/millstonehq/mergequeue/releases/download/$version/mq-linux-amd64"
-curl -fsSLO "https://github.com/millstonehq/mergequeue/releases/download/$version/SHA256SUMS"
-sha256sum -c --ignore-missing SHA256SUMS
-install -m 0755 mq-linux-amd64 /usr/local/bin/mq
+git clone https://github.com/millstonehq/mergequeue
+cd mergequeue
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 ```
-
-Pin the checksum in CI rather than reading `SHA256SUMS` at run time.
 
 ## Set up a repository
 
@@ -221,8 +297,8 @@ Pin the checksum in CI rather than reading `SHA256SUMS` at run time.
 
 ### Files that bots commit to main
 
-A bot that commits to main, such as an image updater writing pins, would otherwise restart the
-batch under test on every commit. List the files it writes:
+Each commit a bot makes to main, such as an image updater writing pins, restarts the batch
+under test. List the files it writes:
 
 ```toml
 [ignore]
@@ -268,7 +344,8 @@ test-report contract.
 ## Limits
 
 - One batch at a time per repository.
-- Changes that depend on each other go in one pull request.
+- Pull requests are tested in label order, and only those based on main
+  ([Order](#order-and-pull-requests-that-depend-on-each-other)).
 - A test that is flaky during the reruns themselves gives no verdict, and the whole batch is
   removed. The authors push or relabel.
 - A test must give the same result when its rerun command runs it alone as it does in the full

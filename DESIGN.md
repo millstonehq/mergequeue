@@ -280,5 +280,5 @@ it dispatches the tick workflow again and exits.
 | Case | Why |
 |---|---|
 | several batches at once | one batch at a time keeps one record and one verdict per head |
-| changes that depend on each other in separate PRs | put them in one PR |
+| a PR based on another PR's branch | not queued; only PRs based on the base branch are, in label order |
 | GitLab | not implemented |
