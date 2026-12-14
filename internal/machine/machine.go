@@ -36,7 +36,7 @@ type Member struct {
 }
 
 // Exclusion keeps a PR out of batches until its head changes, its label is added again,
-// or it leaves the labelled set (merged, closed or unlabelled).
+// or it leaves the labeled set (merged, closed or unlabeled).
 type Exclusion struct {
 	Head   string    `json:"head"`
 	At     time.Time `json:"at"`
@@ -78,10 +78,10 @@ type CandidateResult struct {
 
 // Change is an open PR carrying the queue label.
 type Change struct {
-	ID         int
-	Head       string
-	LabelledAt time.Time
-	Ready      bool // its own required checks passed on Head
+	ID        int
+	Head      string
+	LabeledAt time.Time
+	Ready     bool // its own required checks passed on Head
 }
 
 type RunState string
@@ -359,11 +359,11 @@ func exclude(rec *Record, obs Observation, reason string, idsToExclude ...int) {
 	}
 }
 
-// prune lifts exclusions whose PR left the labelled set, moved its head or was relabelled.
+// prune lifts exclusions whose PR left the labeled set, moved its head or was relabeled.
 func prune(rec *Record, obs Observation) {
 	for id, ex := range rec.Excluded {
 		i := slices.IndexFunc(obs.Changes, func(c Change) bool { return c.ID == id })
-		if i < 0 || obs.Changes[i].Head != ex.Head || obs.Changes[i].LabelledAt.After(ex.At) {
+		if i < 0 || obs.Changes[i].Head != ex.Head || obs.Changes[i].LabeledAt.After(ex.At) {
 			delete(rec.Excluded, id)
 		}
 	}
@@ -377,7 +377,7 @@ func candidates(rec Record, obs Observation, cfg Config) []Member {
 		}
 	}
 	slices.SortFunc(ready, func(a, b Change) int {
-		return cmp.Or(a.LabelledAt.Compare(b.LabelledAt), cmp.Compare(a.ID, b.ID))
+		return cmp.Or(a.LabeledAt.Compare(b.LabeledAt), cmp.Compare(a.ID, b.ID))
 	})
 	var members []Member
 	for _, c := range ready[:min(len(ready), max(cfg.MaxBatch, 0))] {

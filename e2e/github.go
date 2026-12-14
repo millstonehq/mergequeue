@@ -227,10 +227,10 @@ func (r *repo) blob(ctx context.Context, content []byte) (string, error) {
 	if statusOf(resp) == http.StatusConflict {
 		r.logf("the repository is empty; creating %s with a first commit", sandboxBase)
 		_, _, err = r.api.Repositories.CreateFile(ctx, r.owner, r.name, "README.md", &gh.RepositoryContentFileOptions{
-			Message: gh.Ptr("e2e: initialise the repository"), Content: []byte("mq end-to-end sandbox\n"), Branch: gh.Ptr(sandboxBase),
+			Message: gh.Ptr("e2e: initialize the repository"), Content: []byte("mq end-to-end sandbox\n"), Branch: gh.Ptr(sandboxBase),
 		})
 		if err != nil {
-			return "", fmt.Errorf("initialise the empty repository: %w", err)
+			return "", fmt.Errorf("initialize the empty repository: %w", err)
 		}
 		b, _, err = r.api.Git.CreateBlob(ctx, r.owner, r.name, request)
 	}
@@ -397,7 +397,7 @@ func (r *repo) ticksIdle(ctx context.Context) (bool, error) {
 func (r *repo) addLabel(ctx context.Context, number int) error {
 	_, _, err := r.api.Issues.AddLabelsToIssue(ctx, r.owner, r.name, number, []string{sandboxLabel})
 	if err == nil {
-		r.logf("labelled #%d", number)
+		r.logf("labeled #%d", number)
 	}
 	return err
 }
@@ -438,7 +438,7 @@ func (r *repo) comments(ctx context.Context, number int) ([]string, error) {
 	return bodies, nil
 }
 
-func (r *repo) labelled(ctx context.Context, number int) (bool, error) {
+func (r *repo) labeled(ctx context.Context, number int) (bool, error) {
 	labels, _, err := r.api.Issues.ListLabelsByIssue(ctx, r.owner, r.name, number, &gh.ListOptions{PerPage: 100})
 	if err != nil {
 		return false, err

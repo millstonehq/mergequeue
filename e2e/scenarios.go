@@ -166,11 +166,11 @@ func (s *scenarioRun) removed(ctx context.Context, p pull, reason string) (bool,
 	commented := slices.ContainsFunc(comments, func(c string) bool {
 		return strings.Contains(c, commentMarker) && strings.Contains(c, removedComment) && strings.Contains(c, reason)
 	})
-	labelled, err := s.r.labelled(ctx, p.Number)
+	labeled, err := s.r.labeled(ctx, p.Number)
 	if err != nil {
 		return false, "", err
 	}
-	return commented && !labelled, fmt.Sprintf("#%d removal comment naming %q: %v, labelled: %v", p.Number, reason, commented, labelled), nil
+	return commented && !labeled, fmt.Sprintf("#%d removal comment naming %q: %v, labeled: %v", p.Number, reason, commented, labeled), nil
 }
 
 // all combines checks; it holds when every one does.

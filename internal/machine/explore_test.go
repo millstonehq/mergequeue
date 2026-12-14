@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// The explorer builds every state the queue can reach with three labelled PRs, a batch of
+// The explorer builds every state the queue can reach with three labeled PRs, a batch of
 // at most two, and an adversary that picks every observation each tick: builds that never
 // land or conflict, runs that never start or never finish, replays that crash or return
 // any verdict (including a culprit outside the batch), fast-forwards that are refused,
@@ -42,26 +42,26 @@ var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 const prs = 3
 
 type world struct {
-	rec        Record
-	now        time.Time
-	main       string
-	heads      [prs]string
-	labelled   [prs]bool
-	labelledAt [prs]time.Time
-	merged     [prs]bool   // squash mode keeps merged PRs open and labelled: the worst case
-	published  [prs]string // the head each PR was last published at
-	pushes     int         // external events left of each kind
-	unlabels   int
-	relabels   int
-	mainMoves  int
-	pins       int // commits to main at ignored paths left
+	rec       Record
+	now       time.Time
+	main      string
+	heads     [prs]string
+	labeled   [prs]bool
+	labeledAt [prs]time.Time
+	merged    [prs]bool   // squash mode keeps merged PRs open and labeled: the worst case
+	published [prs]string // the head each PR was last published at
+	pushes    int         // external events left of each kind
+	unlabels  int
+	relabels  int
+	mainMoves int
+	pins      int // commits to main at ignored paths left
 }
 
 func (w world) changes() []Change {
 	var out []Change
 	for i := range prs {
-		if w.labelled[i] {
-			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabelledAt: w.labelledAt[i], Ready: true})
+		if w.labeled[i] {
+			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabeledAt: w.labeledAt[i], Ready: true})
 		}
 	}
 	return out
@@ -76,13 +76,13 @@ func (w world) key() string {
 	if r.Phase != Idle {
 		remaining = fmt.Sprint(max(-1, int(r.Deadline.Sub(w.now)/time.Minute)))
 	}
-	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labelled, w.merged, w.published)
+	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labeled, w.merged, w.published)
 	if c := r.Candidate; c != nil {
 		fmt.Fprintf(&b, "c%s>%s|", c.Base, c.Head)
 	}
 	for i := range prs {
 		if ex, ok := r.Excluded[i+1]; ok {
-			fmt.Fprintf(&b, "x%d:%s:%s:%v,", i+1, ex.Head, ex.Reason, w.labelledAt[i].After(ex.At))
+			fmt.Fprintf(&b, "x%d:%s:%s:%v,", i+1, ex.Head, ex.Reason, w.labeledAt[i].After(ex.At))
 		}
 	}
 	fmt.Fprintf(&b, "|%d%d%d%d%d", w.pushes, w.unlabels, w.relabels, w.mainMoves, w.pins)
@@ -178,22 +178,22 @@ func observations(w world) []Observation {
 func externals(w world) []world {
 	out := []world{w}
 	for i := range prs {
-		if w.pushes > 0 && w.labelled[i] {
+		if w.pushes > 0 && w.labeled[i] {
 			n := w
 			n.pushes--
 			n.heads[i] += "'"
 			out = append(out, n)
 		}
-		if w.unlabels > 0 && w.labelled[i] {
+		if w.unlabels > 0 && w.labeled[i] {
 			n := w
 			n.unlabels--
-			n.labelled[i] = false
+			n.labeled[i] = false
 			out = append(out, n)
 		}
 		if w.relabels > 0 && !w.merged[i] {
 			n := w
 			n.relabels--
-			n.labelled[i], n.labelledAt[i] = true, w.now
+			n.labeled[i], n.labeledAt[i] = true, w.now
 			out = append(out, n)
 		}
 	}
@@ -335,7 +335,7 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 	}
 	for id, ex := range next.Excluded {
 		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == ex.Head }) {
-			fail(fmt.Sprintf("exclusion of %d for a head that is not labelled", id))
+			fail(fmt.Sprintf("exclusion of %d for a head that is not labeled", id))
 		}
 	}
 }
@@ -385,7 +385,7 @@ func TestEveryPathEndsIdle(t *testing.T) {
 		// Without commits at ignored paths the graph is the one explored before [ignore]
 		// paths existed.
 		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 1536219},
-		// Unlabelling and relabelling only lift exclusions, and a rejected rebuild excludes
+		// Unlabeling and relabeling only lift exclusions, and a rejected rebuild excludes
 		// nothing. Without them this walk takes seconds; with relabel it takes minutes.
 		{"one commit at ignored paths", world{pushes: 1, mainMoves: 1, pins: 1}, 0},
 	} {
@@ -398,9 +398,9 @@ func TestEveryPathEndsIdle(t *testing.T) {
 
 func everyPathEndsIdle(t *testing.T, budget world, want int) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
-		heads: [prs]string{"a", "b", "c"}, labelled: [prs]bool{true, true, true},
-		labelledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushes:     budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
+		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
+		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
+		pushes:    budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
 	g := explore(t, start)
 	if want != 0 && len(g.states) != want {
 		t.Errorf("%d states, want %d", len(g.states), want)

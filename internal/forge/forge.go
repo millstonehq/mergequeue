@@ -80,7 +80,7 @@ const (
 	StatusFailure StatusState = "failure"
 )
 
-// Status is the "merge queue" commit status on a labelled PR's head.
+// Status is the "merge queue" commit status on a labeled PR's head.
 type Status struct {
 	State       StatusState
 	Description string // at most 140 characters

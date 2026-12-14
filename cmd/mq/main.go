@@ -1,4 +1,5 @@
-// Command mq is a batching merge queue for GitHub. See DESIGN.md.
+// Command mq tests labeled pull requests in batches and fast-forwards main to the commit that
+// passed. See DESIGN.md.
 package main
 
 import (

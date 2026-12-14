@@ -121,7 +121,7 @@ type logLine struct {
 }
 
 // Tick runs one turn. It returns an error when the record cannot be read or written, or
-// main and the labelled PRs cannot be read. A failed CI read, effect or report is logged; the
+// main and the labeled PRs cannot be read. A failed CI read, effect or report is logged; the
 // next tick retries it and the phase deadline bounds how long.
 func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	line := logLine{Version: q.Version}

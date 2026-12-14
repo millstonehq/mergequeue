@@ -44,7 +44,7 @@ type fakeGitHub struct {
 	conflicts map[string]bool             // heads that conflict when merged
 	applied   map[string]bool             // heads whose change the base already has: merging them keeps its tree
 	refuseFF  map[string]bool             // refs whose non-force updates are refused as not a fast-forward
-	pageSize  int                         // 0: honour per_page
+	pageSize  int                         // 0: honor per_page
 	requests  []fakeRequest
 	created   []map[string]any // commit statuses posted
 }

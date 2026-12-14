@@ -1,7 +1,7 @@
 # mergequeue design
 
-`mq` is a batching merge queue for GitHub. It tests up to N labelled pull requests together with
-one CI run on top of main. When the run passes, main is fast-forwarded to the tested commit.
+`mq` tests up to N labeled pull requests together with one CI run on top of main. When the run
+passes, main is fast-forwarded to the tested commit.
 When it fails, `mq` reruns only the failed tests at main, main+1, ... main+n in one parallel
 round, and removes the first change from which they fail.
 
@@ -29,7 +29,7 @@ returns the next record and at most one effect.
 
 ```
                 every phase except Idle, on any tick:
-                  main moved, or a member was pushed or unlabelled ─► Idle (rebuilt next tick)
+                  main moved, or a member was pushed or unlabeled ─► Idle (rebuilt next tick)
 
   Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
    ▲  └─ none: stays Idle            │ conflict on k,        │ failed               │ main is, or contains,
@@ -45,7 +45,7 @@ returns the next record and at most one effect.
   undecided: exclude every member still at its tested head
 ```
 
-An exclusion keeps a PR out of batches until it is pushed, relabelled, or leaves the labelled
+An exclusion keeps a PR out of batches until it is pushed, relabeled, or leaves the labeled
 set. Each attempt at a batch has its own key, which includes the time it started, and every
 batch commit carries `mq-batch: <key>`. So a batch tried again gets new commits and new runs,
 and is never judged by an earlier attempt's results. Every way a batch ends either moves main or excludes at least one member, so the queue
@@ -103,7 +103,7 @@ main therefore merges, and nothing waits for a person.
 ```
 
 1. Read the record and its commit from `mq/state`.
-2. Observe main, the labelled PRs, and, for the current phase only, the batch build, the
+2. Observe main, the labeled PRs, and, for the current phase only, the batch build, the
    required runs or the replay. When the replay has finished, read the slot results from the
    store and compute the verdict with `machine.Judge`.
 3. `Step`.
@@ -122,7 +122,7 @@ this list; adding to it changes this section and that test together.
 
 After every tick, from the record and the observation. Errors are logged and ignored.
 
-- a `merge queue` commit status on every labelled PR's head: its position, testing (with the run
+- a `merge queue` commit status on every labeled PR's head: its position, testing (with the run
   link), excluded and why;
 - a comment and label removal on each newly excluded PR, and for squash merges a comment linking
   the commit and closing the PR;
@@ -250,7 +250,7 @@ pushes must start workflows, so it is a GitHub App token with contents and workf
 forge token reads pull requests and runs, reports, and dispatches the replay and tick workflows;
 the workflow's own token works, since GitHub starts `workflow_dispatch` runs for it. That token
 is limited to 1,000 requests an hour per repository, and a tick makes about 4 plus 3 for each
-labelled pull request, so a queue that often holds more than 4 labelled pull requests needs an
+labeled pull request, so a queue that often holds more than 4 labeled pull requests needs an
 App token here as well.
 
 ## Repository requirements

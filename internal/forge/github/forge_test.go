@@ -23,17 +23,17 @@ func TestChanges(t *testing.T) {
 	add := func(n int, labels []string, events ...map[string]any) {
 		fake.pulls[n] = &fakePull{Number: n, Title: "PR", Head: "head" + string(rune('0'+n)), Base: "main", State: "open", Labels: labels, Events: events}
 	}
-	// 1: relabelled; the newer labeled event counts, not the other label's.
+	// 1: relabeled; the newer labeled event counts, not the other label's.
 	add(1, []string{"queue"}, labeled("queue", t0), labeled("queue", t0.Add(time.Hour)), labeled("other", t0.Add(2*time.Hour)))
 	// 2: its check runs cannot be read.
 	add(2, []string{"queue", "other"}, labeled("queue", t0))
-	// 3: not labelled.
+	// 3: not labeled.
 	add(3, nil)
 	// 4: lint failed, then a rerun passed; unit is a commit status.
 	add(4, []string{"queue"}, labeled("queue", t0))
 	// 5: unit's newest status failed.
 	add(5, []string{"queue"}, labeled("queue", t0))
-	// 6: labelled, but the label event cannot be found.
+	// 6: labeled, but the label event cannot be found.
 	add(6, []string{"queue"})
 	fake.pulls[7] = &fakePull{Number: 7, Head: "head7", Base: "release", State: "open", Labels: []string{"queue"}}
 
@@ -53,10 +53,10 @@ func TestChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[int]machine.Change{
-		1: {ID: 1, Head: "head1", LabelledAt: t0.Add(time.Hour), Ready: true},
-		2: {ID: 2, Head: "head2", LabelledAt: t0, Ready: false},
-		4: {ID: 4, Head: "head4", LabelledAt: t0, Ready: true},
-		5: {ID: 5, Head: "head5", LabelledAt: t0, Ready: false},
+		1: {ID: 1, Head: "head1", LabeledAt: t0.Add(time.Hour), Ready: true},
+		2: {ID: 2, Head: "head2", LabeledAt: t0, Ready: false},
+		4: {ID: 4, Head: "head4", LabeledAt: t0, Ready: true},
+		5: {ID: 5, Head: "head5", LabeledAt: t0, Ready: false},
 		6: {ID: 6, Head: "head6", Ready: false},
 	}
 	if len(got) != len(want) {
@@ -64,7 +64,7 @@ func TestChanges(t *testing.T) {
 	}
 	for _, c := range got {
 		w, ok := want[c.ID]
-		if !ok || c.Head != w.Head || c.Ready != w.Ready || !c.LabelledAt.Equal(w.LabelledAt) {
+		if !ok || c.Head != w.Head || c.Ready != w.Ready || !c.LabeledAt.Equal(w.LabeledAt) {
 			t.Errorf("got %+v, want %+v", c, w)
 		}
 	}

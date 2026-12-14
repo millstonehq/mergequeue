@@ -1,8 +1,10 @@
 # mergequeue
 
-`mq` is a merge queue for GitHub. You label a pull request, and `mq` merges it once it has
-passed the full test suite together with everything merged before it. It runs as a job in your
-own GitHub Actions and keeps test reports in an S3 bucket, so there is no server to operate.
+`mq` tests labeled pull requests in batches, on top of main, and merges each batch by
+fast-forwarding main to the commit that passed. When a batch fails, it reruns only the failed
+tests at every commit in the batch, in one parallel round, and removes the pull request that
+broke them. It runs as a job in your own GitHub Actions and keeps test reports in an S3 bucket,
+so there is no server to operate.
 
 ## Why use a merge queue
 
@@ -41,7 +43,7 @@ nothing fails, the batch merges after one run: 20 minutes instead of 80.
 
 ```mermaid
 flowchart TD
-    L([pull request labelled]) --> R{its own checks<br/>passed?}
+    L([pull request labeled]) --> R{its own checks<br/>passed?}
     R -- no --> W([waits])
     R -- yes --> B[build a batch branch:<br/>main + one commit per change,<br/>oldest first]
     B --> CI[full CI run on the batch]
@@ -109,7 +111,7 @@ that enforces it.
 ```mermaid
 flowchart LR
     subgraph github [GitHub]
-        PR[labelled pull requests]
+        PR[labeled pull requests]
         CIR[Actions runs]
         ST["mq/state branch<br/>the queue's state"]
     end
@@ -136,7 +138,7 @@ S3-compatible bucket.
 Every queue below tests changes together before merging them. They differ in where they run and
 in what a failed batch costs.
 
-| Queue | Runs as | After a failed batch | Licence or plan |
+| Queue | Runs as | After a failed batch | License or plan |
 |---|---|---|---|
 | [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | part of GitHub | removes the failing pull request and rebuilds every group behind it | private repositories need Enterprise Cloud |
 | [GitLab merge trains](https://docs.gitlab.com/ci/pipelines/merge_trains/) | part of GitLab | removes the failing merge request and restarts every pipeline behind it | Premium or Ultimate |
@@ -210,7 +212,7 @@ Pin the checksum in CI rather than reading `SHA256SUMS` at run time.
    `cancel-in-progress: false`). Put an App token in `MQ_PUSH_TOKEN`: pushes made with the
    workflow's own token start no workflows, so batch branches would never be tested.
    `MQ_FORGE_TOKEN` can be the workflow's own token with actions, issues, pull requests and
-   statuses write; it is limited to 1,000 requests an hour, which covers about four labelled
+   statuses write; it is limited to 1,000 requests an hour, which covers about four labeled
    pull requests ticking every minute. Use an App token there too for a busier queue.
 4. Every required workflow runs on a push to `mq/batch-*` with no path filter, and no workflow
    runs on pushes to `mq/state` or `mq/tmp-*`.
@@ -258,7 +260,7 @@ test-report contract.
 
 ## Following the queue
 
-- Each labelled pull request gets a `merge queue` commit status: its position, in the batch
+- Each labeled pull request gets a `merge queue` commit status: its position, in the batch
   (with a link to the run), or removed and why.
 - A removed pull request gets a comment and loses the label.
 - One pinned issue titled `Merge queue` shows the current batch and every removed pull request.

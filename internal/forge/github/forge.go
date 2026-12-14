@@ -16,7 +16,7 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// statusContext is the commit status the queue sets on every labelled PR's head.
+// statusContext is the commit status the queue sets on every labeled PR's head.
 const statusContext = "merge queue"
 
 type ForgeConfig struct {
@@ -163,13 +163,13 @@ func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
 	}
 	var changes []machine.Change
 	for _, pr := range pulls {
-		if !labelled(pr, f.cfg.Label) {
+		if !hasLabel(pr, f.cfg.Label) {
 			continue
 		}
 		change := machine.Change{ID: pr.GetNumber(), Head: pr.GetHead().GetSHA()}
-		at, err := f.labelledAt(ctx, change.ID)
+		at, err := f.labeledAt(ctx, change.ID)
 		if err == nil {
-			change.LabelledAt = at
+			change.LabeledAt = at
 			change.Ready, err = f.ready(ctx, change.Head)
 		}
 		if err != nil {
@@ -181,7 +181,7 @@ func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
 	return changes, nil
 }
 
-func labelled(pr *gh.PullRequest, label string) bool {
+func hasLabel(pr *gh.PullRequest, label string) bool {
 	for _, l := range pr.Labels {
 		if l.GetName() == label {
 			return true
@@ -190,8 +190,8 @@ func labelled(pr *gh.PullRequest, label string) bool {
 	return false
 }
 
-// labelledAt is the time of the newest labeled event for the queue label.
-func (f *Forge) labelledAt(ctx context.Context, id int) (time.Time, error) {
+// labeledAt is the time of the newest labeled event for the queue label.
+func (f *Forge) labeledAt(ctx context.Context, id int) (time.Time, error) {
 	events, err := all(func(o gh.ListOptions) ([]*gh.IssueEvent, *gh.Response, error) {
 		return f.api.Issues.ListIssueEvents(ctx, f.owner, f.repo, id, &o)
 	})

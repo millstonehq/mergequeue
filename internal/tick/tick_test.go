@@ -21,8 +21,8 @@ var limits = machine.Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeo
 
 func twoPRs() *fakeHub {
 	return newHub(
-		machine.Change{ID: 1, Head: "a", LabelledAt: t0.Add(-2 * time.Minute), Ready: true},
-		machine.Change{ID: 2, Head: "b", LabelledAt: t0.Add(-time.Minute), Ready: true})
+		machine.Change{ID: 1, Head: "a", LabeledAt: t0.Add(-2 * time.Minute), Ready: true},
+		machine.Change{ID: 2, Head: "b", LabeledAt: t0.Add(-time.Minute), Ready: true})
 }
 
 func queue(h *fakeHub, f forge.Forge, c ci.CI) Queue {
@@ -115,7 +115,7 @@ func TestCulpritRemovedAndTheRestMerge(t *testing.T) {
 		t.Fatalf("main %s, want m0+1 (change 1 alone)", h.main)
 	}
 	if slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
-		t.Fatalf("change 2 still labelled")
+		t.Fatalf("change 2 still labeled")
 	}
 	checkMain(t, h)
 }
@@ -244,7 +244,7 @@ func TestNewerRecordStops(t *testing.T) {
 	}
 }
 
-// A queue with no labelled pull requests is idle: its ticks never post the stopped report, which
+// A queue with no labeled pull requests is idle: its ticks never post the stopped report, which
 // is only for a record this binary cannot read.
 func TestEmptyQueueIsNotStopped(t *testing.T) {
 	h := newHub()
