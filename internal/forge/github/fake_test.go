@@ -34,6 +34,8 @@ type fakeGitHub struct {
 	commits   map[string]fakeCommit
 	blobs     map[string][]byte
 	trees     map[string]map[string]string // tree -> path -> blob
+	listings  map[string][]map[string]any  // tree -> recursive listing, for trees the tests describe in full
+	truncated map[string]bool              // trees whose listing GitHub cuts short
 	pulls     map[int]*fakePull
 	issues    map[int]*fakeIssue
 	checkRuns map[string][]map[string]any // head -> check runs
@@ -82,7 +84,7 @@ func newFake(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{
 		t: t, api: loadOpenAPI(t),
 		refs: map[string]string{}, commits: map[string]fakeCommit{}, blobs: map[string][]byte{},
-		trees: map[string]map[string]string{}, pulls: map[int]*fakePull{}, issues: map[int]*fakeIssue{},
+		trees: map[string]map[string]string{}, listings: map[string][]map[string]any{}, truncated: map[string]bool{}, pulls: map[int]*fakePull{}, issues: map[int]*fakeIssue{},
 		checkRuns: map[string][]map[string]any{}, statuses: map[string][]map[string]any{},
 		failReads: map[string]bool{}, conflicts: map[string]bool{}, applied: map[string]bool{}, refuseFF: map[string]bool{},
 	}
@@ -348,6 +350,20 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		sha := f.id(fmt.Sprint(entries))
 		f.trees[sha] = entries
 		reply(w, http.StatusCreated, map[string]any{"sha": sha, "tree": []any{}, "truncated": false})
+	case "GET /git/trees/{tree_sha}":
+		sha := params["tree_sha"]
+		listing, ok := f.listings[sha]
+		if !ok {
+			blobs, known := f.trees[sha]
+			if !known {
+				message(w, http.StatusNotFound, "Not Found")
+				return
+			}
+			for path, b := range blobs {
+				listing = append(listing, map[string]any{"path": path, "mode": "100644", "type": "blob", "sha": b})
+			}
+		}
+		reply(w, http.StatusOK, map[string]any{"sha": sha, "url": f.srv.URL + "/trees/" + sha, "tree": listing, "truncated": f.truncated[sha]})
 	case "GET /contents/{path}":
 		c, ok := f.commits[r.URL.Query().Get("ref")]
 		blob, found := f.trees[c.Tree][params["path"]]

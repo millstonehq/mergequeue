@@ -32,7 +32,11 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 		}
 		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
 		if ex.Reason == "merged" {
-			body := fmt.Sprintf("%s\nMerged by the merge queue in %s.", marker, prev.Head)
+			published := prev.Head
+			if prev.Candidate != nil {
+				published = prev.Candidate.Head
+			}
+			body := fmt.Sprintf("%s\nMerged by the merge queue in %s.", marker, published)
 			note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
 			if q.Method == forge.Squash {
 				note("close", q.Forge.Close(ctx, c.ID))

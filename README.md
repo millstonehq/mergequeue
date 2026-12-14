@@ -217,6 +217,27 @@ Pin the checksum in CI rather than reading `SHA256SUMS` at run time.
 5. End every required job with `mq report`, so a failed batch can rerun just its failed tests.
 6. Add a replay workflow that runs `mq plan`, then `mq slot <k>` for each point in the batch.
 
+### Files that bots commit to main
+
+A bot that commits to main, such as an image updater writing pins, would otherwise restart the
+batch under test on every commit. List the files it writes:
+
+```toml
+[ignore]
+paths = ["deploy/**/images/kustomization.yaml"]
+```
+
+A commit on main that changes only listed files leaves the batch under test alone. When the
+batch passes, `mq` rebuilds it on current main without running CI and publishes that rebuild,
+provided its files outside the listed paths are identical to the tested ones. Otherwise the
+batch is tested again on the new main.
+
+- Globs match a file's whole path: `*` stays within one directory, `**` crosses directories.
+- No required check may read a listed file, since the published commit has contents CI did not
+  test there.
+- Put the bot on the ruleset's bypass list for main, beside the App.
+- Needs `merge_method = "squash"`.
+
 With `merge_method = "merge"`, main gets one merge commit per pull request and GitHub marks each
 one merged. With `squash`, main gets one commit per pull request and `mq` closes each one with a
 link to its commit.

@@ -12,8 +12,8 @@ import (
 // DESIGN.md and this list together.
 func TestForgeHasNoMergeCall(t *testing.T) {
 	want := []string{
-		"BuildBatch", "Changes", "Close", "Comment", "Contains", "DeleteBranches", "FastForward", "Main",
-		"ReadRecord", "RemoveLabel", "SetStatus", "UpsertIssue", "WriteRecord",
+		"BuildBatch", "BuildCandidate", "Changes", "Close", "Comment", "Contains", "DeleteBranches", "FastForward", "Main",
+		"ReadRecord", "RemoveLabel", "SetStatus", "Tree", "UpsertIssue", "WriteRecord",
 	}
 	typ := reflect.TypeFor[Forge]()
 	var got []string

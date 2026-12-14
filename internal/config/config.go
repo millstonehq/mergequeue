@@ -10,6 +10,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/ignore"
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
@@ -37,7 +38,11 @@ type Config struct {
 		Endpoint  string
 		PathStyle *bool `toml:"path_style"`
 	}
-	Machine machine.Config `toml:"-"`
+	Ignore struct {
+		Paths []string
+	}
+	Machine   machine.Config `toml:"-"`
+	IgnoreSet ignore.Set     `toml:"-"`
 }
 
 func Load(filename string) (Config, error) {
@@ -65,6 +70,14 @@ func (c *Config) validate() error {
 	if c.CI.Replay == "" || c.CI.Tick == "" {
 		return fmt.Errorf("ci.replay and ci.tick are required")
 	}
+	set, err := ignore.New(c.Ignore.Paths)
+	if err != nil {
+		return fmt.Errorf("[ignore] paths: %w", err)
+	}
+	if !set.Empty() && c.MergeMethod != forge.Squash {
+		return fmt.Errorf("[ignore] paths needs merge_method squash")
+	}
+	c.IgnoreSet = set
 	c.Machine.MaxBatch = c.MaxBatch
 	for _, limit := range []struct {
 		name  string

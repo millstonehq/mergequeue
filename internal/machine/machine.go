@@ -53,6 +53,27 @@ type Record struct {
 	Commits  []string // one per member, the batch commit after applying it; Head is the last
 	Deadline time.Time
 	Excluded map[int]Exclusion
+	// Candidate is the tested batch rebuilt on a main that moved only at ignored paths. It
+	// is set only in Publishing, and is what main is fast-forwarded to. Base, Head, Commits
+	// and Key stay the tested values.
+	Candidate *Candidate
+}
+
+// Candidate is the batch's commits rebuilt on Base, without CI.
+type Candidate struct {
+	Base    string
+	Head    string
+	Commits []string
+}
+
+// CandidateResult is the result of the DoCandidate effect. Rejected says why the rebuild
+// cannot be published: a conflict, an unreadable tree, or a file outside the ignored paths
+// that differs from the tested tree.
+type CandidateResult struct {
+	Base     string
+	Head     string
+	Commits  []string
+	Rejected string
 }
 
 // Change is an open PR carrying the queue label.
@@ -106,7 +127,13 @@ type Observation struct {
 	Runs    RunState // Testing: the batch head's required runs
 	Replay  RunState // Replaying: the replay run
 	Verdict *Verdict // Replaying: computed by the tick from the slot results
-	Landed  bool     // Publishing: main is not Head but has Head in its history
+	Landed  bool     // Publishing: main is not the published head but has it in its history
+	// MainIgnorable: Testing, Replaying or Publishing, main is not the base but descends
+	// from Base, and its tree differs from Base's only at ignored paths.
+	MainIgnorable bool
+	// MainBehind: Publishing, main is a proper ancestor of the base being published from.
+	MainBehind bool
+	Candidate  *CandidateResult // Publishing: the result of DoCandidate this tick
 }
 
 type EffectKind string
@@ -116,10 +143,11 @@ const (
 	DoBuild     EffectKind = "build"        // push Base + Members as mq/batch-<key>, store Build
 	StartReplay EffectKind = "start-replay" // start the replay for Head unless started
 	FastForward EffectKind = "fast-forward" // move main from Base to Head, refused if main moved
+	DoCandidate EffectKind = "candidate"    // rebuild Members on Base without CI, return CandidateResult
 )
 
 // Effects is every effect Step can return. Adding one changes DESIGN.md and TestEffects.
-var Effects = []EffectKind{DoBuild, StartReplay, FastForward}
+var Effects = []EffectKind{DoBuild, StartReplay, FastForward, DoCandidate}
 
 type Effect struct {
 	Kind    EffectKind
@@ -191,7 +219,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 	case Testing:
 		switch obs.Runs {
 		case RunPassed:
-			return publishing(rec, obs, cfg), Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "passed"
+			return publish(rec, obs, cfg, "passed")
 		case RunFailed:
 			rec.Phase, rec.Deadline = Replaying, obs.Now.Add(cfg.ReplayLimit)
 			return rec, replay(rec), "failed"
@@ -210,7 +238,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		if v := obs.Verdict; v != nil {
 			switch v.Kind {
 			case VerdictMerge:
-				return publishing(rec, obs, cfg), Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "replay found no culprit"
+				return publish(rec, obs, cfg, "replay found no culprit")
 			case VerdictCulprit:
 				if isMember(rec, v.Culprit) {
 					exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
@@ -228,24 +256,43 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		return rec, Effect{}, "replaying"
 
 	case Publishing:
-		if obs.Main == rec.Head || obs.Landed {
+		base, head := target(rec)
+		if obs.Main == head || obs.Landed {
 			exclude(&rec, obs, "merged", ids(rec.Members)...)
 			return idle(rec), Effect{}, "merged"
 		}
 		if obs.Now.After(rec.Deadline) {
 			return undecided(rec, obs, "main could not be moved to the tested commit")
 		}
-		return rec, Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, "publishing"
+		if obs.MainBehind {
+			return rec, Effect{}, "main read is behind"
+		}
+		if obs.Main != base {
+			// moved() let this through, so main changed only at ignored paths.
+			if c := obs.Candidate; c != nil && c.Base == obs.Main {
+				if c.Rejected != "" {
+					return idle(rec), Effect{}, c.Rejected
+				}
+				if len(c.Commits) != len(rec.Members) || c.Commits[len(c.Commits)-1] != c.Head {
+					return idle(rec), Effect{}, "the rebuild on main returned no usable commits"
+				}
+				rec.Candidate = &Candidate{Base: c.Base, Head: c.Head, Commits: slices.Clone(c.Commits)}
+				return rec, Effect{Kind: FastForward, Base: c.Base, Head: c.Head}, "rebuilt on main"
+			}
+			return rec, candidate(rec, obs), "main moved at ignored paths"
+		}
+		return rec, Effect{Kind: FastForward, Base: base, Head: head}, "publishing"
 	}
 	return idle(rec), Effect{}, "unknown phase " + string(rec.Phase)
 }
 
 // moved reports why a batch can no longer be published as tested.
 func moved(rec Record, obs Observation) string {
-	if rec.Phase == Publishing && (obs.Main == rec.Head || obs.Landed) {
+	base, head := target(rec)
+	if rec.Phase == Publishing && (obs.Main == head || obs.Landed || obs.MainBehind) {
 		return ""
 	}
-	if obs.Main != rec.Base {
+	if obs.Main != base && !obs.MainIgnorable {
 		return "main moved"
 	}
 	for _, m := range rec.Members {
@@ -262,9 +309,27 @@ func undecided(rec Record, obs Observation, why string) (Record, Effect, string)
 	return idle(rec), Effect{}, why
 }
 
-func publishing(rec Record, obs Observation, cfg Config) Record {
+// publish enters Publishing. On a main that moved only at ignored paths, the batch is first
+// rebuilt on it.
+func publish(rec Record, obs Observation, cfg Config, why string) (Record, Effect, string) {
 	rec.Phase, rec.Deadline = Publishing, obs.Now.Add(cfg.PublishLimit)
-	return rec
+	if obs.Main != rec.Base {
+		return rec, candidate(rec, obs), why + "; main moved at ignored paths"
+	}
+	return rec, Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, why
+}
+
+// target is the base main is published from and the head it is published to: the
+// candidate's when there is one, otherwise the tested batch's.
+func target(rec Record) (base, head string) {
+	if rec.Candidate != nil {
+		return rec.Candidate.Base, rec.Candidate.Head
+	}
+	return rec.Base, rec.Head
+}
+
+func candidate(rec Record, obs Observation) Effect {
+	return Effect{Kind: DoCandidate, Base: obs.Main, Members: rec.Members, Key: rec.Key}
 }
 
 func idle(rec Record) Record {
@@ -338,6 +403,11 @@ func ids(members []Member) []int {
 func clone(rec Record) Record {
 	rec.Members = slices.Clone(rec.Members)
 	rec.Commits = slices.Clone(rec.Commits)
+	if rec.Candidate != nil {
+		c := *rec.Candidate
+		c.Commits = slices.Clone(c.Commits)
+		rec.Candidate = &c
+	}
 	excluded := make(map[int]Exclusion, len(rec.Excluded))
 	for k, v := range rec.Excluded {
 		excluded[k] = v

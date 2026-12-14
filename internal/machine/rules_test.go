@@ -38,7 +38,7 @@ func TestMachineImportsOnlyStdlib(t *testing.T) {
 // The effects are a closed set (DESIGN.md "A tick"); adding one changes this test and the
 // design together.
 func TestEffects(t *testing.T) {
-	want := []EffectKind{DoBuild, StartReplay, FastForward}
+	want := []EffectKind{DoBuild, StartReplay, FastForward, DoCandidate}
 	if !slices.Equal(Effects, want) {
 		t.Fatalf("Effects = %v, want %v", Effects, want)
 	}

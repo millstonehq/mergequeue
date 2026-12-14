@@ -179,21 +179,42 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 	if existing, ok, err := f.existingBuild(ctx, branch, key, base, len(members)); err != nil || ok {
 		return existing, err
 	}
-
-	// Each member is merged on a scratch branch only to have GitHub compute the merged tree;
-	// the batch commit is then made from that tree, so its message and parents are the
-	// queue's own.
 	tmp := tmpPrefix + key[:16]
-	if err := f.setBranch(ctx, tmp, base); err != nil {
-		return machine.Build{}, err
-	}
 	// A scratch branch left behind by a failed delete is removed by DeleteBranches.
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		f.deleteBranch(cleanup, tmp)
 	}()
+	build, err := f.buildOn(ctx, tmp, key, base, members, method)
+	if err != nil || build.Head == "" {
+		return build, err
+	}
+	if err := f.setBranch(ctx, branch, build.Head); err != nil {
+		return machine.Build{}, err
+	}
+	return build, nil
+}
 
+func (f *Forge) BuildCandidate(ctx context.Context, key, base string, members []machine.Member, method forge.MergeMethod) (machine.Build, error) {
+	if len(members) == 0 || len(key) < 16 || base == "" {
+		return machine.Build{}, fmt.Errorf("a candidate needs a key, a base and at least one member")
+	}
+	if method != forge.Merge && method != forge.Squash {
+		return machine.Build{}, fmt.Errorf("unknown merge method %q", method)
+	}
+	// The scratch branch stays until DeleteBranches, so the candidate's commits are reachable
+	// when the fast-forward to them runs.
+	return f.buildOn(ctx, tmpPrefix+key[:16], key, base, members, method)
+}
+
+// buildOn makes base plus one commit per member on the scratch branch tmp. Each member is
+// merged there only to have GitHub compute the merged tree; the commit is then made from
+// that tree, so its message and parents are the queue's own.
+func (f *Forge) buildOn(ctx context.Context, tmp, key, base string, members []machine.Member, method forge.MergeMethod) (machine.Build, error) {
+	if err := f.setBranch(ctx, tmp, base); err != nil {
+		return machine.Build{}, err
+	}
 	tip := base
 	first, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, base)
 	if err != nil {
@@ -238,10 +259,30 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 		tip, tipTree = sha, tree
 		commits = append(commits, sha)
 	}
-	if err := f.setBranch(ctx, branch, tip); err != nil {
-		return machine.Build{}, err
-	}
 	return machine.Build{Head: tip, Commits: commits}, nil
+}
+
+func (f *Forge) Tree(ctx context.Context, commit string) ([]forge.Entry, error) {
+	c, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, commit)
+	if err != nil {
+		return nil, err
+	}
+	t, _, err := f.api.Git.GetTree(ctx, f.owner, f.repo, c.GetTree().GetSHA(), true)
+	if err != nil {
+		return nil, err
+	}
+	if t.GetTruncated() {
+		return nil, forge.ErrIncomplete
+	}
+	var out []forge.Entry
+	for _, e := range t.Entries {
+		// A directory is implied by the leaves under it.
+		if e.GetType() == "tree" {
+			continue
+		}
+		out = append(out, forge.Entry{Path: e.GetPath(), Mode: e.GetMode(), Type: e.GetType(), SHA: e.GetSHA()})
+	}
+	return out, nil
 }
 
 // commitFor returns the message and parents of member m's batch commit on top of tip.

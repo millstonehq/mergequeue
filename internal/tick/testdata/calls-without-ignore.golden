@@ -1,0 +1,488 @@
+== batch merges
+ReadRecord
+Main
+Changes
+WriteRecord 
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "building",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "deadline": "2026-01-01T00:06:00Z"
+}
+BuildBatch m0 [{1 a} {2 b}]
+WriteRecord r1
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "testing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "head": "m0+1+2",
+  "commits": [
+    "m0+1",
+    "m0+1+2"
+  ],
+  "deadline": "2026-01-01T00:31:00Z"
+}
+report
+report
+report
+ReadRecord
+Main
+Changes
+Runs m0+1+2
+WriteRecord r2
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "publishing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "head": "m0+1+2",
+  "commits": [
+    "m0+1",
+    "m0+1+2"
+  ],
+  "deadline": "2026-01-01T00:07:00Z"
+}
+FastForward m0 m0+1+2
+report
+report
+report
+ReadRecord
+Main
+Changes
+WriteRecord r3
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "idle",
+  "excluded": {
+    "1": {
+      "head": "a",
+      "at": "2026-01-01T00:03:00Z",
+      "reason": "merged"
+    },
+    "2": {
+      "head": "b",
+      "at": "2026-01-01T00:03:00Z",
+      "reason": "merged"
+    }
+  }
+}
+report
+report
+report
+report
+report
+report
+ReadRecord
+Main
+Changes
+== culprit removed
+ReadRecord
+Main
+Changes
+WriteRecord 
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "building",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "deadline": "2026-01-01T00:06:00Z"
+}
+BuildBatch m0 [{1 a} {2 b}]
+WriteRecord r1
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "testing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "head": "m0+1+2",
+  "commits": [
+    "m0+1",
+    "m0+1+2"
+  ],
+  "deadline": "2026-01-01T00:31:00Z"
+}
+report
+report
+report
+ReadRecord
+Main
+Changes
+Runs m0+1+2
+WriteRecord r2
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "replaying",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "head": "m0+1+2",
+  "commits": [
+    "m0+1",
+    "m0+1+2"
+  ],
+  "deadline": "2026-01-01T00:32:00Z"
+}
+StartReplay m0+1+2 [m0 m0+1 m0+1+2]
+report
+report
+report
+ReadRecord
+Main
+Changes
+Replay m0+1+2
+Runs m0
+WriteRecord r3
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "idle",
+  "excluded": {
+    "2": {
+      "head": "b",
+      "at": "2026-01-01T00:03:00Z",
+      "reason": "broke [t]"
+    }
+  }
+}
+report
+report
+report
+report
+report
+report
+report
+ReadRecord
+Main
+Changes
+WriteRecord r4
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "building",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    }
+  ],
+  "key": "key#2",
+  "deadline": "2026-01-01T00:09:00Z"
+}
+BuildBatch m0 [{1 a}]
+WriteRecord r5
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "testing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    }
+  ],
+  "key": "key#2",
+  "head": "m0+1",
+  "commits": [
+    "m0+1"
+  ],
+  "deadline": "2026-01-01T00:34:00Z"
+}
+report
+report
+ReadRecord
+Main
+Changes
+Runs m0+1
+WriteRecord r6
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "publishing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    }
+  ],
+  "key": "key#2",
+  "head": "m0+1",
+  "commits": [
+    "m0+1"
+  ],
+  "deadline": "2026-01-01T00:10:00Z"
+}
+FastForward m0 m0+1
+report
+report
+ReadRecord
+Main
+Changes
+WriteRecord r7
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "idle",
+  "excluded": {
+    "1": {
+      "head": "a",
+      "at": "2026-01-01T00:06:00Z",
+      "reason": "merged"
+    }
+  }
+}
+report
+report
+report
+report
+ReadRecord
+Main
+Changes
+== main moves mid-batch
+ReadRecord
+Main
+Changes
+WriteRecord 
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "building",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "deadline": "2026-01-01T00:06:00Z"
+}
+BuildBatch m0 [{1 a} {2 b}]
+WriteRecord r1
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "testing",
+  "base": "m0",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#1",
+  "head": "m0+1+2",
+  "commits": [
+    "m0+1",
+    "m0+1+2"
+  ],
+  "deadline": "2026-01-01T00:31:00Z"
+}
+report
+report
+report
+ReadRecord
+Main
+Changes
+Runs m0+1+2
+WriteRecord r2
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "idle"
+}
+report
+report
+report
+report
+report
+ReadRecord
+Main
+Changes
+WriteRecord r3
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "building",
+  "base": "person",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#2",
+  "deadline": "2026-01-01T00:08:00Z"
+}
+BuildBatch person [{1 a} {2 b}]
+WriteRecord r4
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "testing",
+  "base": "person",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#2",
+  "head": "person+1+2",
+  "commits": [
+    "person+1",
+    "person+1+2"
+  ],
+  "deadline": "2026-01-01T00:33:00Z"
+}
+report
+report
+report
+ReadRecord
+Main
+Changes
+Runs person+1+2
+WriteRecord r5
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "publishing",
+  "base": "person",
+  "members": [
+    {
+      "id": 1,
+      "head": "a"
+    },
+    {
+      "id": 2,
+      "head": "b"
+    }
+  ],
+  "key": "key#2",
+  "head": "person+1+2",
+  "commits": [
+    "person+1",
+    "person+1+2"
+  ],
+  "deadline": "2026-01-01T00:09:00Z"
+}
+FastForward person person+1+2
+report
+report
+report
+ReadRecord
+Main
+Changes
+WriteRecord r6
+{
+  "version": 1,
+  "writer": "test",
+  "phase": "idle",
+  "excluded": {
+    "1": {
+      "head": "a",
+      "at": "2026-01-01T00:05:00Z",
+      "reason": "merged"
+    },
+    "2": {
+      "head": "b",
+      "at": "2026-01-01T00:05:00Z",
+      "reason": "merged"
+    }
+  }
+}
+report
+report
+report
+report
+report
+report
+ReadRecord
+Main
+Changes

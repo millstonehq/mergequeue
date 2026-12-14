@@ -40,6 +40,7 @@ var operations = []struct{ method, path string }{
 	{"get", "/repos/{owner}/{repo}/compare/{basehead}"},
 	{"post", "/repos/{owner}/{repo}/git/commits"},
 	{"post", "/repos/{owner}/{repo}/git/trees"},
+	{"get", "/repos/{owner}/{repo}/git/trees/{tree_sha}"},
 	{"post", "/repos/{owner}/{repo}/git/blobs"},
 	{"get", "/repos/{owner}/{repo}/contents/{path}"},
 	{"post", "/repos/{owner}/{repo}/merges"},

@@ -50,11 +50,12 @@ func run(t *testing.T, q Queue, now *time.Time, n int) Result {
 	return res
 }
 
-// checkMain asserts main only ever moved to the head of a batch whose required runs passed.
+// checkMain asserts the queue only ever moved main to the head of a batch whose required
+// runs passed.
 func checkMain(t *testing.T, h *fakeHub) {
 	t.Helper()
 	for _, m := range h.mainLog[1:] {
-		if h.runs[m] != machine.RunPassed && !h.replays[m] {
+		if !h.pushed[m] && h.runs[m] != machine.RunPassed && !h.replays[m] {
 			t.Fatalf("main moved to %s, which neither passed nor was replayed", m)
 		}
 	}

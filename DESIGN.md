@@ -12,7 +12,7 @@ tests in the same commit as the code it checks is refused in review.
 
 | # | Guarantee | Enforced by |
 |---|---|---|
-| 1 | main only ever points at a commit that passed every required workflow, or whose reruns blame no change in the batch | the only write to main is `FastForward` from the batch's base to its tested head (`TestForgeHasNoMergeCall` pins `forge.Forge`'s methods); `TestEveryPathEndsIdle` checks every entry to Publishing |
+| 1 | main moves only by fast-forward to a commit that passed every required workflow, or whose reruns blame no change in the batch; or, with `[ignore] paths` set, to a rebuild of that batch on current main whose files outside those paths are identical to the tested tree | the only write to main is `FastForward` from the batch's base to its tested head, or from the main a rebuild was made on to that rebuild (`TestForgeHasNoMergeCall` pins `forge.Forge`'s methods); `TestEveryPathEndsIdle` checks every entry to Publishing and every fast-forward target; `TestRenamedIgnoredFileDrops` checks the tree comparison |
 | 2 | every batch ends, and the queue returns to idle with nothing left to batch, whatever CI, GitHub and authors do | `TestEveryPathEndsIdle`: no cycle in the reachable state graph, every end state idle |
 | 3 | no GitHub write is needed for the queue to leave any phase | removal is an exclusion in the record; deadline exits only change the record (`TestScenarios`, "GitHub refuses ...") |
 | 4 | reporting never stops progress | the reporter returns no error; `TestReportingFailuresDoNotStopTheQueue` runs a batch to merged with every reporting call failing |
@@ -64,13 +64,19 @@ phases and the outcome.
 | change k conflicts | k excluded; the rest rebuilt |
 | change k's squash commit would change nothing (main already has it) | k excluded; the rest rebuilt |
 | a bot commits on top of the fast-forward before the next tick | members merged; nothing batched again |
+| a commit at ignored paths lands on main while the batch is tested or replayed | batch kept; on a pass it is rebuilt on main and published without CI |
+| a person pushes outside ignored paths after such a commit | nothing excluded; rebuilt and tested |
+| the rebuild differs outside ignored paths | nothing excluded; rebuilt and tested |
+| main reads behind the rebuild's base | no effect that tick |
 | GitHub refuses the batch push or the fast-forward until the deadline | members excluded |
 | a person pushes to main, or an author pushes, mid-batch | nothing excluded; rebuilt |
 | an author pushes as the fast-forward lands | the tested change merged; the new commits batched again |
 
 `internal/machine/explore_test.go` walks every state reachable with three PRs, batches of two,
 one author push, unlabel, relabel and push to main by a person, and every CI, replay and GitHub
-result, including results that never arrive. It runs in the batch and on main, not in the PR
+result, including results that never arrive: 1,536,219 states. A second walk adds one commit at
+ignored paths and every rebuild result (accepted, rejected, malformed, built on an older main,
+never returned) and drops unlabel and relabel: 211,865 states. Both run on main, not in the PR
 check.
 
 ## Verdict
@@ -104,11 +110,11 @@ main therefore merges, and nothing waits for a person.
 4. Write the next record as a commit on `mq/state` whose parent is the commit read in step 1.
    If `mq/state` moved, another tick acted; end this tick.
 5. Carry out the effect. Each is safe to repeat, and a crash before or after it is recovered by
-   the next tick repeating it. `BuildBatch` returns the build, which is passed to `Step` at
-   once.
+   the next tick repeating it. `BuildBatch` returns the build, and `BuildCandidate` the
+   rebuild, which is passed to `Step` at once.
 6. Report.
 
-The effects are `BuildBatch`, `StartReplay` and `FastForward`. The push of the batch branch
+The effects are `BuildBatch`, `StartReplay`, `FastForward` and `BuildCandidate`. The push of the batch branch
 starts the required runs; nothing dispatches them, so each runs once per batch. `TestEffects` asserts
 this list; adding to it changes this section and that test together.
 
@@ -162,6 +168,44 @@ No feature beyond GET, PUT and LIST is needed. The record is not in the store.
 | `reports/<run>/<attempt>/<job>/` | `mq report` |
 | `replays/<head>/plan.json`, `slot-<k>.json` | `mq plan`, `mq slot` |
 
+## Ignored paths
+
+`[ignore] paths` lists globs over file paths. A commit on main that changes only matching files
+does not restart the batch under test.
+
+```
+ Testing or Replaying, main moved off the base
+     │
+     ▼
+ main descends from the base, and its tree differs from the base's
+ only at listed files? ── no ──► Idle, batch rebuilt and tested again
+     │ yes
+     ▼
+ keep testing the tested head ──► passed, or the replay blames no change
+     │
+     ▼
+ Publishing: rebuild the batch on current main without CI (mq/tmp-*)
+     │
+     ▼
+ rebuilt tree differs from the tested tree only at listed files?
+     │ yes                                            │ no, or a conflict
+     ▼                                                ▼
+ fast-forward main to the rebuild                Idle, batch rebuilt and tested again
+```
+
+- A glob matches a file's whole path. `*` stays within a path segment and `**` crosses them. A
+  glob matching a directory does not match the files under it.
+- A difference counts as ignorable only when it is new content, an added file or a removed file
+  at a listed path. A mode change, a submodule, or a file replaced by a directory is never
+  ignorable, and a tree listing GitHub cuts short is a difference.
+- The tested base, head and commits stay in the record. The rebuild is stored beside them, and
+  replays, runs and the verdict read only the tested values.
+- Main moving again during Publishing rebuilds again, within `publish_limit`.
+- A main read that is behind the base being published from takes no action that tick.
+- Only `merge_method = "squash"` accepts `[ignore] paths`.
+- With no `[ignore] paths`, a tick makes the same calls and writes the same record as without
+  the feature (`TestEmptyIgnoreMakesSameCalls`).
+
 ## Record
 
 JSON with explicit field names and `"version": 1`, in the file `record.json` on `mq/state`. Each
@@ -195,6 +239,9 @@ publish_limit = "5m"             # Publishing
 url = "s3://bucket/prefix"
 region = "us-east-1"
 # endpoint = "https://s3.example.com"
+
+[ignore]                         # optional; needs merge_method = "squash"
+paths = ["deploy/**/images/kustomization.yaml"]
 ```
 
 Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (both required) and
@@ -208,8 +255,9 @@ App token here as well.
 
 ## Repository requirements
 
-- main has one writer, the queue. A ruleset restricts updates to main to the queue's App. Bots
-  that commit to the repository write to their own branch.
+- A ruleset restricts updates to main to the queue's App. A bot that commits to main, such as an
+  image updater writing pins, is on the ruleset's bypass list too. With `[ignore] paths` listing
+  the files it writes, its commits do not restart the batch under test.
 - The App may push `mq/*` branches; nothing else does. Every tick commits to `mq/state`, and
   each build moves a scratch `mq/tmp-*` branch, so no workflow may run on pushes to those
   branches: filter every `on: push` by branch.

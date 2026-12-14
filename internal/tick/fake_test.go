@@ -15,45 +15,64 @@ import (
 // fakeHub is GitHub as the queue sees it: refs move only by fast-forward, as the live API
 // does for refs/heads/* (422 "Update is not a fast forward").
 type fakeHub struct {
-	mu         sync.Mutex
-	main       string
-	mainLog    []string // every value main took
-	parents    map[string]string
-	records    map[string][]byte // commit -> record data
-	state      string            // mq/state head commit
-	changes    []machine.Change
-	conflict   int // member id whose build conflicts
-	builds     int
-	failReport bool
-	reports    int
-	runs       map[string]machine.RunState // head -> state
-	failed     map[string]bool             // head -> required runs fail
-	replays    map[string]bool
-	verdict    func(head string) ([]string, []map[string]machine.TestResult)
-	n          int
-	issue      string // the queue issue's last body
+	mu          sync.Mutex
+	main        string
+	mainLog     []string // every value main took
+	parents     map[string]string
+	records     map[string][]byte // commit -> record data
+	state       string            // mq/state head commit
+	changes     []machine.Change
+	conflict    int // member id whose build conflicts
+	builds      int
+	failReport  bool
+	reports     int
+	runs        map[string]machine.RunState // head -> state
+	failed      map[string]bool             // head -> required runs fail
+	replays     map[string]bool
+	verdict     func(head string) ([]string, []map[string]machine.TestResult)
+	n           int
+	issue       string                       // the queue issue's last body
+	calls       []string                     // every forge and CI call, and every record written, in order
+	files       map[string]map[string]string // commit -> the files it changes ("" deletes)
+	memberFiles map[int]map[string]string    // files each change's commit writes
+	candidates  int
+	// candidateFiles replaces memberFiles when a change is rebuilt on a moved main: git carries
+	// main's edit of a file into the file a change renamed it to.
+	candidateFiles map[int]map[string]string
+	pushOnFF       []string        // a bot pushes each of these to pins/a.txt as a fast-forward is attempted
+	comments       map[int]string  // the last comment on each change
+	pushed         map[string]bool // commits put on main by someone other than the queue
+}
+
+func (h *fakeHub) call(format string, args ...any) {
+	h.calls = append(h.calls, fmt.Sprintf(format, args...))
 }
 
 func newHub(changes ...machine.Change) *fakeHub {
 	return &fakeHub{main: "m0", mainLog: []string{"m0"}, parents: map[string]string{}, records: map[string][]byte{},
-		changes: changes, runs: map[string]machine.RunState{}, failed: map[string]bool{}, replays: map[string]bool{}}
+		changes: changes, runs: map[string]machine.RunState{}, failed: map[string]bool{}, replays: map[string]bool{},
+		files: map[string]map[string]string{"m0": {"src/base.go": "0", "pins/a.txt": "0"}}, memberFiles: map[int]map[string]string{},
+		candidateFiles: map[int]map[string]string{}, comments: map[int]string{}, pushed: map[string]bool{}}
 }
 
 func (h *fakeHub) Main(context.Context) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("Main")
 	return h.main, nil
 }
 
 func (h *fakeHub) Changes(context.Context) ([]machine.Change, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("Changes")
 	return slices.Clone(h.changes), nil
 }
 
 func (h *fakeHub) ReadRecord(context.Context) ([]byte, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("ReadRecord")
 	if h.state == "" {
 		return nil, "", nil
 	}
@@ -63,6 +82,7 @@ func (h *fakeHub) ReadRecord(context.Context) ([]byte, string, error) {
 func (h *fakeHub) WriteRecord(_ context.Context, data []byte, prev, _ string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("WriteRecord %s\n%s", prev, data)
 	if prev != h.state {
 		return "", forge.ErrNotFastForward
 	}
@@ -75,21 +95,76 @@ func (h *fakeHub) WriteRecord(_ context.Context, data []byte, prev, _ string) (s
 func (h *fakeHub) BuildBatch(_ context.Context, key, base string, members []machine.Member, _ forge.MergeMethod) (machine.Build, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("BuildBatch %s %v", base, members)
 	h.builds++
+	build := h.buildOn(base, members)
+	if build.Head != "" && h.runs[build.Head] == machine.RunUnknown { // the push of the batch branch starts the required runs
+		h.runs[build.Head] = machine.RunRunning
+	}
+	return build, nil
+}
+
+func (h *fakeHub) BuildCandidate(_ context.Context, key, base string, members []machine.Member, _ forge.MergeMethod) (machine.Build, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.call("BuildCandidate %s %v", base, members)
+	h.candidates++
+	saved := h.memberFiles
+	h.memberFiles = map[int]map[string]string{}
+	for id, files := range saved {
+		h.memberFiles[id] = files
+	}
+	for id, files := range h.candidateFiles {
+		h.memberFiles[id] = files
+	}
+	defer func() { h.memberFiles = saved }()
+	return h.buildOn(base, members), nil
+}
+
+// buildOn chains one commit per member on base, each writing the member's files (by default
+// src/<id>.go holding its head).
+func (h *fakeHub) buildOn(base string, members []machine.Member) machine.Build {
 	var commits []string
 	tip := base
 	for _, m := range members {
 		if m.ID == h.conflict {
-			return machine.Build{Conflict: m.ID}, nil
+			return machine.Build{Conflict: m.ID}
 		}
 		next := fmt.Sprintf("%s+%d", tip, m.ID)
 		h.parents[next], tip = tip, next
+		files := h.memberFiles[m.ID]
+		if files == nil {
+			files = map[string]string{fmt.Sprintf("src/%d.go", m.ID): m.Head}
+		}
+		h.files[next] = files
 		commits = append(commits, next)
 	}
-	if h.runs[tip] == machine.RunUnknown { // the push of the batch branch starts the required runs
-		h.runs[tip] = machine.RunRunning
+	return machine.Build{Head: tip, Commits: commits}
+}
+
+func (h *fakeHub) Tree(_ context.Context, commit string) ([]forge.Entry, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.call("Tree %s", commit)
+	var chain []string
+	for c := commit; c != ""; c = h.parents[c] {
+		chain = append(chain, c)
 	}
-	return machine.Build{Head: tip, Commits: commits}, nil
+	tree := map[string]string{}
+	for _, c := range slices.Backward(chain) {
+		for path, content := range h.files[c] {
+			if content == "" {
+				delete(tree, path)
+			} else {
+				tree[path] = content
+			}
+		}
+	}
+	var out []forge.Entry
+	for path, content := range tree {
+		out = append(out, forge.Entry{Path: path, Mode: "100644", Type: "blob", SHA: content})
+	}
+	return out, nil
 }
 
 // descends reports whether c has a as an ancestor (or is a).
@@ -105,20 +180,36 @@ func (h *fakeHub) descends(c, a string) bool {
 func (h *fakeHub) Contains(_ context.Context, ancestor, descendant string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("Contains %s %s", ancestor, descendant)
 	return h.descends(descendant, ancestor), nil
 }
 
 // push moves main to a new commit on top of it, as a bot or a person pushing to main does.
-func (h *fakeHub) push(name string) {
+// files are what the commit changes.
+func (h *fakeHub) push(name string, files ...string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.parents[name], h.main = h.main, name
 	h.mainLog = append(h.mainLog, name)
+	h.pushed[name] = true
+	h.files[name] = map[string]string{}
+	for _, f := range files {
+		h.files[name][f] = name
+	}
 }
 
 func (h *fakeHub) FastForward(_ context.Context, base, head string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("FastForward %s %s", base, head)
+	if len(h.pushOnFF) > 0 {
+		name := h.pushOnFF[0]
+		h.pushOnFF = h.pushOnFF[1:]
+		h.parents[name], h.main = h.main, name
+		h.mainLog = append(h.mainLog, name)
+		h.files[name] = map[string]string{"pins/a.txt": name}
+		h.pushed[name] = true
+	}
 	if h.main == head {
 		return nil
 	}
@@ -133,6 +224,7 @@ func (h *fakeHub) FastForward(_ context.Context, base, head string) error {
 func (h *fakeHub) reporting() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("report")
 	h.reports++
 	if h.failReport {
 		return errors.New("422 Invalid request")
@@ -141,8 +233,16 @@ func (h *fakeHub) reporting() error {
 }
 
 func (h *fakeHub) SetStatus(context.Context, string, forge.Status) error { return h.reporting() }
-func (h *fakeHub) Comment(context.Context, int, string, string) error    { return h.reporting() }
-func (h *fakeHub) Close(context.Context, int) error                      { return h.reporting() }
+func (h *fakeHub) Comment(_ context.Context, id int, _, body string) error {
+	if err := h.reporting(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.comments[id] = body
+	return nil
+}
+func (h *fakeHub) Close(context.Context, int) error { return h.reporting() }
 func (h *fakeHub) UpsertIssue(_ context.Context, _ string, body string, _ bool) error {
 	if err := h.reporting(); err != nil {
 		return err
@@ -168,6 +268,7 @@ func (h *fakeHub) RemoveLabel(_ context.Context, id int) error {
 func (h *fakeHub) Runs(_ context.Context, head string) (ci.Runs, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("Runs %s", head)
 	state := h.runs[head]
 	if state == machine.RunUnknown {
 		state = machine.RunNone
@@ -186,9 +287,10 @@ func (h *fakeHub) Runs(_ context.Context, head string) (ci.Runs, error) {
 	return r, nil
 }
 
-func (h *fakeHub) StartReplay(_ context.Context, _, head string, _ []string, failed []ci.Job) error {
+func (h *fakeHub) StartReplay(_ context.Context, _, head string, commits []string, failed []ci.Job) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("StartReplay %s %v", head, commits)
 	if len(failed) == 0 {
 		return errors.New("replay started without failed jobs")
 	}
@@ -199,6 +301,7 @@ func (h *fakeHub) StartReplay(_ context.Context, _, head string, _ []string, fai
 func (h *fakeHub) Replay(_ context.Context, _, head string) (ci.Replay, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.call("Replay %s", head)
 	if h.replays[head] {
 		return ci.Replay{State: machine.RunPassed}, nil
 	}

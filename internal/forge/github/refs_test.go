@@ -2,6 +2,7 @@ package github
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -247,6 +248,61 @@ func TestSquashOfMergedChangeIsRefused(t *testing.T) {
 	}
 	if !maps.Equal(b.fake.refs, refs) {
 		t.Fatalf("refs after the refusal %v, before %v", b.fake.refs, refs)
+	}
+}
+
+func TestTreeListsLeaves(t *testing.T) {
+	fake := newFake(t)
+	fake.listings["t1"] = []map[string]any{
+		{"path": "pins", "mode": "040000", "type": "tree", "sha": "d1"},
+		{"path": "pins/a.txt", "mode": "100644", "type": "blob", "sha": "b1"},
+		{"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": "c1"},
+	}
+	head := fake.commit("main", "t1")
+	entries, err := fake.forge(t).Tree(t.Context(), head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []forge.Entry{{Path: "pins/a.txt", Mode: "100644", Type: "blob", SHA: "b1"}, {Path: "vendor/lib", Mode: "160000", Type: "commit", SHA: "c1"}}
+	if !slices.Equal(entries, want) {
+		t.Fatalf("entries %+v, want %+v", entries, want)
+	}
+}
+
+func TestTreeTruncatedIsIncomplete(t *testing.T) {
+	fake := newFake(t)
+	fake.listings["t1"] = []map[string]any{{"path": "a", "mode": "100644", "type": "blob", "sha": "b1"}}
+	fake.truncated["t1"] = true
+	head := fake.commit("main", "t1")
+	if _, err := fake.forge(t).Tree(t.Context(), head); !errors.Is(err, forge.ErrIncomplete) {
+		t.Fatalf("error %v, want ErrIncomplete", err)
+	}
+}
+
+func TestCandidatePushesNoBatchBranch(t *testing.T) {
+	b := newBatchRepo(t)
+	build, err := b.f.BuildCandidate(t.Context(), b.key, b.base, b.members, forge.Squash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if build.Head == "" || len(build.Commits) != len(b.members) || build.Commits[len(build.Commits)-1] != build.Head {
+		t.Fatalf("build %+v", build)
+	}
+	for _, r := range b.fake.requests {
+		if r.Method != http.MethodGet && strings.Contains(r.Path, "mq/batch-") {
+			t.Fatalf("%s %s wrote a batch branch", r.Method, r.Path)
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/git/refs") && strings.Contains(fmt.Sprint(r.Body["ref"]), "mq/batch-") {
+			t.Fatalf("created a batch branch: %v", r.Body)
+		}
+	}
+	if got := b.fake.ref("heads/mq/tmp-" + b.key[:16]); got != build.Head {
+		t.Fatalf("mq/tmp at %s, want %s", got, build.Head)
+	}
+	// The same commits BuildBatch makes.
+	other := newBatchRepo(t)
+	if batch := other.build(t, forge.Squash); !slices.Equal(batch.Commits, build.Commits) {
+		t.Fatalf("candidate %v, batch %v", build.Commits, batch.Commits)
 	}
 }
 

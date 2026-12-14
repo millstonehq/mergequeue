@@ -20,6 +20,10 @@ type tick struct {
 	push     int           // this PR pushed a new head before this tick
 	mainMove bool          // a person pushed to main before this tick
 	botAfter bool          // a bot committed on top of the landed fast-forward before this tick
+	pin      bool          // a commit touching only ignored paths landed on main before this tick
+	cand     *CandidateResult
+	behind   bool // main reads as the tested base, an ancestor of the candidate's base
+	noEffect bool // this tick must return no effect
 }
 
 type scenario struct {
@@ -33,6 +37,10 @@ type scenario struct {
 var passed, failed = RunPassed, RunFailed
 
 func built() *Build { return &Build{Head: "batch", Commits: []string{"batch.1", "batch"}} }
+
+func rebuilt() *CandidateResult {
+	return &CandidateResult{Head: "cand", Commits: []string{"cand.1", "cand"}}
+}
 
 var scenarios = []scenario{
 	{name: "batch passes", phases: "building testing testing publishing idle", merged: true,
@@ -81,6 +89,29 @@ var scenarios = []scenario{
 	{name: "author pushes as the fast-forward lands", phases: "building testing publishing idle building",
 		merged: true, out: map[int]string{2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, push: 1}, {}}},
+
+	// [ignore] paths
+	{name: "ignored-path commit on main during testing keeps the batch", phases: "building testing testing testing",
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: RunRunning}, {runs: RunRunning}}},
+	{name: "a person pushes after an ignored-path commit", phases: "building testing testing idle",
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: RunRunning}, {mainMove: true}}},
+	{name: "pass after an ignored-path commit publishes the rebuild", phases: "building testing publishing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: passed}, {cand: rebuilt()}, {lands: true}}},
+	{name: "rejected rebuild drops the batch", phases: "building testing publishing idle building",
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: passed}, {cand: &CandidateResult{Rejected: "src/x.go differs from the tested tree"}}, {}}},
+	{name: "main read behind takes no effect", phases: "building testing publishing publishing publishing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: passed}, {cand: rebuilt()}, {behind: true, noEffect: true}, {}, {lands: true}}},
+	{name: "ignored-path commit during replay keeps replaying the tested head", phases: "building testing replaying replaying publishing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {pin: true, replay: RunRunning}, {verdict: &Verdict{Kind: VerdictMerge}}, {cand: rebuilt()}, {lands: true}}},
+	{name: "ignored-path commit during publishing rebuilds", phases: "building testing publishing publishing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {runs: passed}, {pin: true}, {cand: rebuilt()}, {lands: true}}},
+	{name: "a bot commits on top of the landed rebuild", phases: "building testing publishing publishing idle",
+		merged: true, out: map[int]string{1: "merged", 2: "merged"},
+		ticks: []tick{{}, {build: built()}, {pin: true, runs: passed}, {cand: rebuilt()}, {lands: true, botAfter: true}}},
 }
 
 func TestScenarios(t *testing.T) {
@@ -103,6 +134,9 @@ func TestScenarios(t *testing.T) {
 				if tk.botAfter {
 					main += "+bot"
 				}
+				if tk.pin {
+					main += "+pin"
+				}
 				if tk.push != 0 {
 					changes[tk.push-1].Head += "'"
 				}
@@ -110,9 +144,30 @@ func TestScenarios(t *testing.T) {
 				if tk.verdict != nil {
 					obs.Replay = RunPassed
 				}
-				obs.Landed = rec.Phase == Publishing && strings.HasPrefix(main, rec.Head+"+")
+				_, head := target(rec)
+				obs.Landed = rec.Phase == Publishing && strings.HasPrefix(main, head+"+")
+				// main's change since the tested base is ignorable when it is only pin commits.
+				rest, ok := strings.CutPrefix(main, rec.Base)
+				obs.MainIgnorable = rec.Base != "" && ok && rest != "" && strings.ReplaceAll(rest, "+pin", "") == ""
+				if tk.behind {
+					obs.Main, obs.MainBehind, obs.MainIgnorable = rec.Base, true, false
+				}
+				if c := tk.cand; c != nil {
+					c.Base = main
+					obs.Candidate = c
+				}
 				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
 				phases = append(phases, string(rec.Phase))
+				if tk.noEffect && last.Kind != None {
+					t.Fatalf("effect %s, want none", last.Kind)
+				}
+				// The tested values are never rewritten; a rebuild is stored beside them.
+				if rec.Head != "" && rec.Head != "batch" || len(rec.Commits) > 0 && rec.Commits[0] != "batch.1" {
+					t.Fatalf("tested head rewritten: %+v", rec)
+				}
+				if last.Kind == StartReplay && last.Head != "batch" {
+					t.Fatalf("replay started on %s, not the tested head", last.Head)
+				}
 			}
 			if got := strings.Join(phases, " "); got != sc.phases {
 				t.Errorf("phases %q, want %q", got, sc.phases)

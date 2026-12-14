@@ -13,6 +13,7 @@ import (
 
 	"github.com/millstonehq/mergequeue/internal/ci"
 	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/ignore"
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
@@ -25,7 +26,8 @@ type Queue struct {
 	ReadSlots SlotReader
 	Config    machine.Config
 	Method    forge.MergeMethod
-	Version   string // the binary's version, written with every record
+	Ignore    ignore.Set // [ignore] paths
+	Version   string     // the binary's version, written with every record
 	Log       io.Writer
 }
 
@@ -39,16 +41,23 @@ type Result struct {
 
 // record is the stored form of machine.Record.
 type record struct {
-	Version  int                       `json:"version"`
-	Writer   string                    `json:"writer"`
-	Phase    machine.Phase             `json:"phase"`
-	Base     string                    `json:"base,omitempty"`
-	Members  []member                  `json:"members,omitempty"`
-	Key      string                    `json:"key,omitempty"`
-	Head     string                    `json:"head,omitempty"`
-	Commits  []string                  `json:"commits,omitempty"`
-	Deadline time.Time                 `json:"deadline,omitzero"`
-	Excluded map[int]machine.Exclusion `json:"excluded,omitempty"`
+	Version   int                       `json:"version"`
+	Writer    string                    `json:"writer"`
+	Phase     machine.Phase             `json:"phase"`
+	Base      string                    `json:"base,omitempty"`
+	Members   []member                  `json:"members,omitempty"`
+	Key       string                    `json:"key,omitempty"`
+	Head      string                    `json:"head,omitempty"`
+	Commits   []string                  `json:"commits,omitempty"`
+	Deadline  time.Time                 `json:"deadline,omitzero"`
+	Excluded  map[int]machine.Exclusion `json:"excluded,omitempty"`
+	Candidate *candidate                `json:"candidate,omitempty"`
+}
+
+type candidate struct {
+	Base    string   `json:"base"`
+	Head    string   `json:"head"`
+	Commits []string `json:"commits"`
 }
 
 type member struct {
@@ -59,6 +68,9 @@ type member struct {
 func encode(r machine.Record, writer string) ([]byte, error) {
 	out := record{Version: machine.Version, Writer: writer, Phase: r.Phase, Base: r.Base, Key: r.Key,
 		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded}
+	if c := r.Candidate; c != nil {
+		out.Candidate = &candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
+	}
 	for _, m := range r.Members {
 		out.Members = append(out.Members, member{m.ID, m.Head})
 	}
@@ -85,6 +97,9 @@ func decode(data []byte) (machine.Record, string, error) {
 	}
 	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
 		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded}
+	if c := in.Candidate; c != nil {
+		out.Candidate = &machine.Candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
+	}
 	for _, m := range in.Members {
 		out.Members = append(out.Members, machine.Member{ID: m.ID, Head: m.Head})
 	}
@@ -100,6 +115,7 @@ type logLine struct {
 	Key      string             `json:"key,omitempty"`
 	Members  []int              `json:"members,omitempty"`
 	Excluded map[int]string     `json:"excluded,omitempty"` // newly excluded, with the reason
+	Ignored  []string           `json:"ignored,omitempty"`  // ignored paths main changed since the batch's base
 	Errors   []string           `json:"errors,omitempty"`
 	Version  string             `json:"version"`
 }
@@ -140,11 +156,19 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	}
 	// A main that moved on top of the head being published means the fast-forward landed.
 	// Not knowing must not read as "main moved": that would batch the published PRs again.
-	if rec.Phase == machine.Publishing && obs.Main != rec.Head {
-		if obs.Landed, err = q.Forge.Contains(ctx, rec.Head, obs.Main); err != nil {
+	pubBase, pubHead := rec.Base, rec.Head
+	if rec.Candidate != nil {
+		pubBase, pubHead = rec.Candidate.Base, rec.Candidate.Head
+	}
+	if rec.Phase == machine.Publishing && obs.Main != pubHead {
+		if obs.Landed, err = q.Forge.Contains(ctx, pubHead, obs.Main); err != nil {
 			note("compare main with the published head", err)
 			return Result{Phase: rec.Phase}, err
 		}
+	}
+	if !q.Ignore.Empty() && !obs.Landed && obs.Main != pubBase && obs.Main != pubHead &&
+		(rec.Phase == machine.Testing || rec.Phase == machine.Replaying || rec.Phase == machine.Publishing) {
+		line.Ignored = q.readMainMove(ctx, rec, pubBase, &obs, note)
 	}
 	// Phase-specific reads that fail leave their field empty; the phase deadline still runs.
 	var runs ci.Runs
@@ -181,6 +205,27 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 			return Result{Phase: rec.Phase, Reason: line.Reason}, nil
 		}
 		return Result{Phase: rec.Phase}, err
+	}
+
+	// BuildCandidate's result goes to Step at once, as a build does.
+	if effect.Kind == machine.DoCandidate {
+		result, err := q.candidate(ctx, next, effect)
+		note("rebuild on main", err)
+		if err == nil {
+			obs.Candidate = &result
+			rebuilt, after, why := machine.Step(next, obs, q.Config)
+			if commit, err = q.write(ctx, next, rebuilt, commit, why, false); err != nil {
+				note("write record", err)
+				if !errors.Is(err, forge.ErrNotFastForward) {
+					return Result{Phase: next.Phase}, err
+				}
+			} else {
+				next, effect, reason = rebuilt, after, reason+"; "+why
+			}
+		}
+		if effect.Kind == machine.DoCandidate {
+			effect = machine.Effect{}
+		}
 	}
 
 	// BuildBatch returns the build, which goes to Step at once.
@@ -233,6 +278,77 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		}
 	}
 	return Result{Phase: next.Phase, Reason: reason, Idle: next.Phase == machine.Idle && reason == "idle"}, nil
+}
+
+// readMainMove fills MainBehind and MainIgnorable for a main that is not the base being
+// published from. It returns the ignored paths main changed since the batch's base. A failed
+// read leaves both false, so the batch is dropped as for any move of main.
+func (q Queue) readMainMove(ctx context.Context, rec machine.Record, pubBase string, obs *machine.Observation, note func(string, error)) []string {
+	if rec.Phase == machine.Publishing {
+		behind, err := q.Forge.Contains(ctx, obs.Main, pubBase)
+		note("compare main with the base being published from", err)
+		if obs.MainBehind = err == nil && behind; obs.MainBehind {
+			return nil
+		}
+	}
+	descends, err := q.Forge.Contains(ctx, rec.Base, obs.Main)
+	note("compare main with the batch's base", err)
+	if err != nil || !descends {
+		return nil
+	}
+	diffs, err := q.diff(ctx, rec.Base, obs.Main)
+	note("compare main's tree with the batch base's", err)
+	if err != nil || !forge.OnlyIgnored(diffs, q.Ignore) {
+		return nil
+	}
+	obs.MainIgnorable = true
+	var paths []string
+	for _, d := range diffs {
+		paths = append(paths, d.Path)
+	}
+	return paths
+}
+
+// candidate rebuilds the batch on effect.Base and checks that its tree differs from the
+// tested head's only at ignored paths. An error means no result: the next tick asks again.
+func (q Queue) candidate(ctx context.Context, rec machine.Record, effect machine.Effect) (machine.CandidateResult, error) {
+	build, err := q.Forge.BuildCandidate(ctx, effect.Key, effect.Base, effect.Members, q.Method)
+	if err != nil {
+		return machine.CandidateResult{}, err
+	}
+	result := machine.CandidateResult{Base: effect.Base, Head: build.Head, Commits: build.Commits}
+	switch {
+	case build.Conflict != 0:
+		result.Rejected = fmt.Sprintf("#%d conflicts with main after a change at ignored paths", build.Conflict)
+		return result, nil
+	case build.AlreadyMerged != 0:
+		result.Rejected = fmt.Sprintf("#%d is already on main", build.AlreadyMerged)
+		return result, nil
+	}
+	diffs, err := q.diff(ctx, rec.Head, build.Head)
+	if errors.Is(err, forge.ErrIncomplete) {
+		result.Rejected = "the tree is too large to compare with the tested one"
+		return result, nil
+	}
+	if err != nil {
+		return machine.CandidateResult{}, err
+	}
+	if d, found := forge.FirstNotIgnored(diffs, q.Ignore); found {
+		result.Rejected = fmt.Sprintf("%s differs from the tested tree after rebuilding on main", d.Path)
+	}
+	return result, nil
+}
+
+func (q Queue) diff(ctx context.Context, a, b string) ([]forge.Difference, error) {
+	left, err := q.Forge.Tree(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	right, err := q.Forge.Tree(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	return forge.Diff(left, right), nil
 }
 
 // write commits next as the record unless nothing in it changed.

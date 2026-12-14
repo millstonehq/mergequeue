@@ -12,12 +12,18 @@ import (
 // at most two, and an adversary that picks every observation each tick: builds that never
 // land or conflict, runs that never start or never finish, replays that crash or return
 // any verdict (including a culprit outside the batch), fast-forwards that are refused,
-// and authors and humans who push, unlabel, relabel or move main mid-batch. Time advances
-// one minute per tick or jumps past every deadline.
+// authors and humans who push, unlabel, relabel or move main mid-batch, and bots that commit
+// to main at ignored paths, after which the batch is rebuilt on main and that rebuild is
+// accepted, rejected, malformed, stale or never returned. Time advances one minute per tick
+// or jumps past every deadline.
 //
 // It checks, on every transition:
 //   - main only moves to a batch head, by fast-forward from the batch's base, after the
-//     required runs passed or the replay found no culprit;
+//     required runs passed or the replay found no culprit, or to the recorded rebuild of
+//     that batch, from the main it was rebuilt on;
+//   - a rebuild is recorded only in Publishing, and the tested base, head, commits and key
+//     are never rewritten while the batch lives;
+//   - a rebuild is requested only when main moved off the base being published from;
 //   - no PR is published twice at the same head, even when main moves on top of a
 //     fast-forward before the queue sees it land;
 //   - every non-idle record has members, a key and a deadline in the future;
@@ -48,6 +54,7 @@ type world struct {
 	unlabels   int
 	relabels   int
 	mainMoves  int
+	pins       int // commits to main at ignored paths left
 }
 
 func (w world) changes() []Change {
@@ -70,19 +77,27 @@ func (w world) key() string {
 		remaining = fmt.Sprint(max(-1, int(r.Deadline.Sub(w.now)/time.Minute)))
 	}
 	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labelled, w.merged, w.published)
+	if c := r.Candidate; c != nil {
+		fmt.Fprintf(&b, "c%s>%s|", c.Base, c.Head)
+	}
 	for i := range prs {
 		if ex, ok := r.Excluded[i+1]; ok {
 			fmt.Fprintf(&b, "x%d:%s:%s:%v,", i+1, ex.Head, ex.Reason, w.labelledAt[i].After(ex.At))
 		}
 	}
-	fmt.Fprintf(&b, "|%d%d%d%d", w.pushes, w.unlabels, w.relabels, w.mainMoves)
+	fmt.Fprintf(&b, "|%d%d%d%d%d", w.pushes, w.unlabels, w.relabels, w.mainMoves, w.pins)
 	return b.String()
 }
 
 // observations lists every observation the adversary may present in w's phase.
 func observations(w world) []Observation {
+	_, head := target(w.rec)
 	base := Observation{Now: w.now, Main: w.main, Changes: w.changes(),
-		Landed: w.rec.Phase == Publishing && strings.HasPrefix(w.main, w.rec.Head+"+")}
+		Landed: w.rec.Phase == Publishing && strings.HasPrefix(w.main, head+"+")}
+	// main's change since the tested base is ignorable when it is only commits at ignored paths.
+	if rest, ok := strings.CutPrefix(w.main, w.rec.Base); w.rec.Base != "" && ok && rest != "" {
+		base.MainIgnorable = strings.ReplaceAll(rest, "+pin", "") == ""
+	}
 	var out []Observation
 	switch w.rec.Phase {
 	case Building:
@@ -130,6 +145,29 @@ func observations(w world) []Observation {
 			o.Replay, o.Verdict = RunPassed, &v
 			out = append(out, o)
 		}
+	case Publishing:
+		out = append(out, base)
+		rebuilt := "c" + BatchKey(w.main, w.rec.Members, time.Time{})[:6]
+		var commits []string
+		for i := range w.rec.Members {
+			commits = append(commits, fmt.Sprintf("%s.%d", rebuilt, i))
+		}
+		commits[len(commits)-1] = rebuilt
+		for _, c := range []CandidateResult{
+			{Base: w.main, Head: rebuilt, Commits: commits},
+			{Base: w.main, Rejected: "differs from the tested tree"},
+			{Base: w.main, Head: rebuilt},                         // no member commits
+			{Base: w.main + "~", Head: rebuilt, Commits: commits}, // built on an older main
+		} {
+			o := base
+			o.Candidate = &c
+			out = append(out, o)
+		}
+		if b, _ := target(w.rec); w.rec.Candidate != nil && w.main == b {
+			o := base // a stale read of main: the tested base, behind the rebuild's base
+			o.Main, o.MainBehind, o.MainIgnorable, o.Landed = w.rec.Base, true, false, false
+			out = append(out, o)
+		}
 	default:
 		out = append(out, base)
 	}
@@ -163,6 +201,12 @@ func externals(w world) []world {
 		n := w
 		n.mainMoves--
 		n.main += "+human"
+		out = append(out, n)
+	}
+	if w.pins > 0 {
+		n := w
+		n.pins--
+		n.main += "+pin"
 		out = append(out, n)
 	}
 	return out
@@ -263,8 +307,30 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 		fail("replay without main and one commit per member")
 	}
 	if eff.Kind == FastForward {
-		if next.Phase != Publishing || eff.Head != next.Head || eff.Base != next.Base || eff.Base != w.rec.Base {
-			fail("fast-forward outside a publishing batch")
+		if b, h := target(next); next.Phase != Publishing || eff.Base != b || eff.Head != h {
+			fail("fast-forward to something other than the batch or its recorded rebuild")
+		}
+		if next.Candidate == nil && (eff.Base != w.rec.Base || eff.Head != w.rec.Head) {
+			fail("fast-forward that is not the tested batch")
+		}
+		if next.Candidate != nil && eff.Base != obs.Main {
+			fail("fast-forward of a rebuild from a main other than the one it was built on")
+		}
+	}
+	if next.Candidate != nil && next.Phase != Publishing {
+		fail("rebuild recorded outside Publishing")
+	}
+	if next.Candidate != nil && w.rec.Phase != Publishing {
+		fail("rebuild recorded on entering Publishing, before main was compared")
+	}
+	if w.rec.Phase != Idle && w.rec.Phase != Building && next.Phase != Idle {
+		if next.Base != w.rec.Base || next.Head != w.rec.Head || next.Key != w.rec.Key || !slices.Equal(next.Commits, w.rec.Commits) {
+			fail("tested base, head, commits or key rewritten")
+		}
+	}
+	if eff.Kind == DoCandidate {
+		if b, _ := target(next); next.Phase != Publishing || obs.Main == b || !obs.MainIgnorable || eff.Base != obs.Main || eff.Key != next.Key {
+			fail("rebuild requested while main is the base being published from, or moved outside ignored paths")
 		}
 	}
 	for id, ex := range next.Excluded {
@@ -311,16 +377,39 @@ func longest(t *testing.T, g *graph) int {
 }
 
 func TestEveryPathEndsIdle(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		budget world // external events left of each kind
+		want   int   // states; 0 skips the count
+	}{
+		// Without commits at ignored paths the graph is the one explored before [ignore]
+		// paths existed.
+		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 1536219},
+		// Unlabelling and relabelling only lift exclusions, and a rejected rebuild excludes
+		// nothing. Without them this walk takes seconds; with relabel it takes minutes.
+		{"one commit at ignored paths", world{pushes: 1, mainMoves: 1, pins: 1}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			everyPathEndsIdle(t, c.budget, c.want)
+		})
+	}
+}
+
+func everyPathEndsIdle(t *testing.T, budget world, want int) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labelled: [prs]bool{true, true, true},
 		labelledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushes:     1, unlabels: 1, relabels: 1, mainMoves: 1}
+		pushes:     budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
 	g := explore(t, start)
+	if want != 0 && len(g.states) != want {
+		t.Errorf("%d states, want %d", len(g.states), want)
+	}
 	most := longest(t, g)
 
 	quiet := 0
 	for k, w := range g.states {
-		if w.pushes+w.unlabels+w.relabels+w.mainMoves > 0 {
+		if w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins > 0 {
 			continue
 		}
 		if len(g.edges[k]) == 0 {

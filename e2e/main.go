@@ -155,6 +155,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, log io.
 			if ctx.Err() != nil {
 				break
 			}
+			if sc.squashOnly && method != "squash" {
+				continue
+			}
 			start := time.Now()
 			if !fresh {
 				r.logf("=== %s: resetting the sandbox", method)
@@ -192,7 +195,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, log io.
 		}
 		fmt.Fprintf(log, "  %-7s %-11s %6s  %s\n", res.method, res.scenario, res.took.Round(time.Second), verdict)
 	}
-	if want := len(o.methods) * len(o.scenarios); len(results) != want {
+	want := 0
+	for _, method := range o.methods {
+		for _, sc := range o.scenarios {
+			if !sc.squashOnly || method == "squash" {
+				want++
+			}
+		}
+	}
+	if len(results) != want {
 		return fmt.Errorf("%d of %d scenarios ran", len(results), want)
 	}
 	if failed > 0 {

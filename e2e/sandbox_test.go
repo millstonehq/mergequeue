@@ -293,6 +293,10 @@ func TestConfigLoads(t *testing.T) {
 			if _, ok := tree[c.CI.Replay]; !ok {
 				t.Errorf("config names %s, which the tree lacks", c.CI.Replay)
 			}
+			// The ignored-move scenario writes pins/ under squash; merge mode lists nothing.
+			if got := c.IgnoreSet.Matches("pins/ignored-move.txt"); got != (method == "squash") {
+				t.Errorf("%s: pins/ignored-move.txt ignored = %v", method, got)
+			}
 			if _, ok := tree[c.CI.Tick]; !ok {
 				t.Errorf("config names %s, which the tree lacks", c.CI.Tick)
 			}

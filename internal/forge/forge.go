@@ -45,6 +45,13 @@ type Forge interface {
 	// whose commit would leave the tree unchanged is returned as Build.AlreadyMerged and
 	// nothing is pushed.
 	BuildBatch(ctx context.Context, key, base string, members []machine.Member, method MergeMethod) (machine.Build, error)
+	// BuildCandidate makes the commits BuildBatch would make on base and leaves them on the
+	// scratch branch mq/tmp-<first 16 hex of key>. It pushes no batch branch, so no CI
+	// starts.
+	BuildCandidate(ctx context.Context, key, base string, members []machine.Member, method MergeMethod) (machine.Build, error)
+	// Tree lists every leaf of commit's tree. It returns ErrIncomplete when the listing is
+	// cut short.
+	Tree(ctx context.Context, commit string) ([]Entry, error)
 	// Contains reports whether descendant is ancestor or has ancestor in its history.
 	Contains(ctx context.Context, ancestor, descendant string) (bool, error)
 	// FastForward moves the base branch from base to head without force. It returns

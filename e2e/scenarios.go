@@ -11,16 +11,18 @@ import (
 // scenario drives the sandbox through one case and returns nil only when its pass condition
 // held before the context's deadline.
 type scenario struct {
-	name string
-	run  func(ctx context.Context, s *scenarioRun) error
+	name       string
+	run        func(ctx context.Context, s *scenarioRun) error
+	squashOnly bool
 }
 
 var scenarios = []scenario{
-	{"merged", scenarioMerged},
-	{"culprit", scenarioCulprit},
-	{"undecided", scenarioUndecided},
-	{"red-main", scenarioRedMain},
-	{"main-moves", scenarioMainMoves},
+	{"merged", scenarioMerged, false},
+	{"culprit", scenarioCulprit, false},
+	{"undecided", scenarioUndecided, false},
+	{"red-main", scenarioRedMain, false},
+	{"main-moves", scenarioMainMoves, false},
+	{"ignored-move", scenarioIgnoredMove, true},
 }
 
 // Text the queue writes that the scenarios look for.
@@ -30,6 +32,9 @@ const (
 	removedComment = "Removed from the merge queue"
 	noCulprit      = "the replay did not identify a culprit"
 	mainMovedLog   = "idle: main moved"
+	rebuiltLog     = "rebuilt on main"
+	// ignoredDir holds the sandbox's [ignore] paths under squash.
+	ignoredDir = "pins/"
 )
 
 type scenarioRun struct {
@@ -398,6 +403,73 @@ func scenarioMainMoves(ctx context.Context, s *scenarioRun) error {
 	}
 	if !slices.ContainsFunc(log, func(c stateCommit) bool { return strings.HasPrefix(c.Message, mainMovedLog) }) {
 		return fmt.Errorf("mq/state has no %q record: the push to main did not interrupt the batch", mainMovedLog)
+	}
+	return nil
+}
+
+// scenarioIgnoredMove: a bot commits to an ignored path while the batch is tested. The batch
+// is tested once, rebuilt on the new main without CI, and published.
+func scenarioIgnoredMove(ctx context.Context, s *scenarioRun) error {
+	g, err := s.open(ctx, "g", s.harmless("g"))
+	if err != nil {
+		return err
+	}
+	if err := s.enqueue(ctx, g); err != nil {
+		return err
+	}
+	var tested string
+	err = s.until(ctx, fmt.Sprintf("the batch holding #%d is testing", g.Number), func(ctx context.Context) (bool, string, error) {
+		rec, ok, err := s.r.record(ctx, stateBranch)
+		if err != nil || !ok {
+			return false, "no record yet", err
+		}
+		member := slices.ContainsFunc(rec.Members, func(m recordMember) bool { return m.ID == g.Number })
+		tested = rec.Head
+		return rec.Phase == "testing" && member, "phase " + rec.Phase, nil
+	})
+	if err != nil {
+		return err
+	}
+	pin := ignoredDir + s.name + ".txt"
+	content := "a bot wrote a pin\n"
+	if _, err := s.r.pushMain(ctx, "e2e: a bot writes a pin mid-batch", change{pin: &content}); err != nil {
+		return err
+	}
+	err = s.until(ctx, "#g and the pin both on main", all(
+		s.onMainCheck(s.path("g"), true), s.onMainCheck(pin, true), s.landedCheck(g)))
+	if err != nil {
+		return err
+	}
+	main, err := s.r.head(ctx, sandboxBase)
+	if err != nil {
+		return err
+	}
+	if main == tested {
+		return fmt.Errorf("main is the tested head %s; the rebuild on the pin was not published", tested)
+	}
+	runs, err := s.r.ciRuns(ctx, tested)
+	if err != nil {
+		return err
+	}
+	if len(runs) != 1 {
+		return fmt.Errorf("%d CI runs on the tested head %s, want 1", len(runs), tested)
+	}
+	log, err := s.r.stateLog(ctx, 100)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(log, func(c stateCommit) bool { return strings.Contains(c.Message, rebuiltLog) }) {
+		return fmt.Errorf("mq/state has no %q record", rebuiltLog)
+	}
+	comments, err := s.r.comments(ctx, g.Number)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(comments, func(c string) bool { return strings.Contains(c, removedComment) }) {
+		return fmt.Errorf("#%d was removed from the queue", g.Number)
+	}
+	if !slices.ContainsFunc(comments, func(c string) bool { return strings.Contains(c, mergedComment+" in "+main) }) {
+		return fmt.Errorf("#%d has no merge comment naming main %s", g.Number, main)
 	}
 	return nil
 }

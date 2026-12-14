@@ -111,7 +111,7 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 		return tick.Queue{}, nil, err
 	}
 	q := tick.Queue{
-		Forge: f, CI: a, Config: cfg.Machine, Method: cfg.MergeMethod, Version: version, Log: log,
+		Forge: f, CI: a, Config: cfg.Machine, Method: cfg.MergeMethod, Ignore: cfg.IgnoreSet, Version: version, Log: log,
 		ReadSlots: func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error) {
 			return replay.ReadSlots(ctx, s, head)
 		},
