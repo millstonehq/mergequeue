@@ -67,7 +67,7 @@ type workflow struct {
 type job struct {
 	id                                        string
 	timeout                                   jobTimeout
-	excludesPush                              bool
+	excludesBatch                             bool
 	replaySlot, finalReport                   bool
 	startReport, junit, rerunUsesIDs          bool
 	firstReportArgsUnknown, reportArgsUnknown bool
@@ -112,7 +112,8 @@ func check(workflows []workflow, required []string, levels Levels) []Finding {
 			add(noStateCI, w.file, "push can trigger on mq/tmp-*")
 		}
 		for _, j := range w.jobs {
-			if j.replaySlot {
+			// A separate replay workflow runs on dispatch, outside the batch context.
+			if j.replaySlot && !(j.excludesBatch && slices.Contains(required, w.name)) {
 				slots = append(slots, struct {
 					location string
 					timeout  jobTimeout
@@ -136,7 +137,7 @@ func check(workflows []workflow, required []string, levels Levels) []Finding {
 				add(reportAlways, w.file, "required workflow has no jobs that can report")
 			}
 			for _, j := range w.jobs {
-				if j.excludesPush {
+				if j.excludesBatch {
 					continue
 				}
 				location := w.file + ":" + j.id

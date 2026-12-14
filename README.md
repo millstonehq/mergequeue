@@ -392,8 +392,11 @@ Use `off` to suppress a rule, `observe` to print findings without failing, or
 | `enforce` | `batch-trigger`, `no-state-ci`, `report-always`, `replay-fits` |
 | `observe` | `report-start`, `junit`, `rerun-reads-ids` |
 
-Lint checks commands in workflow steps and local composite actions. Runtime
-expressions can leave report flags or job timeouts unknown.
+Lint checks commands in workflow steps and local composite actions. It skips a
+required job only if its `if` condition is false on every batch push. For
+`needs.<job>.result`, lint uses `skipped` for excluded dependencies and treats
+other results as unknown. Runtime expressions can leave report flags or job
+timeouts unknown.
 
 ### Files that bots commit to main
 

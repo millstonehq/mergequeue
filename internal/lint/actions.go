@@ -15,15 +15,51 @@ import (
 )
 
 const actionsDir = ".github/workflows"
+const batchPrefix = "mq/batch-"
 
 type actionsWorkflow struct {
 	Name string
 	On   yaml.Node
 	Jobs map[string]struct {
 		If      string
+		Needs   jobNeeds
 		Timeout string `yaml:"timeout-minutes"`
 		Steps   []actionsStep
 	}
+}
+
+type jobNeeds []string
+
+func (n *jobNeeds) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		*n = jobNeeds{node.Value}
+		return nil
+	}
+	return node.Decode((*[]string)(n))
+}
+
+// Evaluate dependencies first, but expose only a job's direct needs to its if.
+// A missing dependency or a cycle gives no evidence that a job was skipped.
+func (w actionsWorkflow) excludedJobs() map[string]bool {
+	excluded := make(map[string]bool)
+	var visit func(string) bool
+	visit = func(id string) bool {
+		if skip, seen := excluded[id]; seen {
+			return skip
+		}
+		excluded[id] = false
+		job := w.Jobs[id]
+		skipped := make(map[string]bool)
+		for _, need := range job.Needs {
+			skipped[strings.ToLower(need)] = visit(need)
+		}
+		excluded[id] = batchCondition(job.If, skipped) == isFalse
+		return excluded[id]
+	}
+	for id := range w.Jobs {
+		visit(id)
+	}
+	return excluded
 }
 
 type pushFilter struct {
@@ -90,12 +126,13 @@ func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error
 		}
 		w.statePush, _ = matches.coverage("mq/state", false)
 		w.temporaryPush, _ = matches.coverage("mq/tmp-", true)
-		_, allBatches := matches.coverage("mq/batch-", true)
+		_, allBatches := matches.coverage(batchPrefix, true)
 		w.batchPush = allBatches && push.Paths == nil && push.PathsIgnore == nil
 	}
+	excluded := raw.excludedJobs()
 	for _, id := range slices.Sorted(maps.Keys(raw.Jobs)) {
 		rawJob := raw.Jobs[id]
-		j := job{id: id, excludesPush: excludesPush(rawJob.If)}
+		j := job{id: id, excludesBatch: excluded[id]}
 		j.timeout.minutes, _ = strconv.Atoi(rawJob.Timeout)
 		j.timeout.dynamic = strings.Contains(rawJob.Timeout, "${{")
 		hasRerun, allRerunsUseIDs := false, true
