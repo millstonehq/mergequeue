@@ -11,6 +11,7 @@ import (
 
 	"github.com/millstonehq/mergequeue/internal/forge"
 	"github.com/millstonehq/mergequeue/internal/ignore"
+	"github.com/millstonehq/mergequeue/internal/lint"
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
@@ -41,6 +42,7 @@ type Config struct {
 	Ignore struct {
 		Paths []string
 	}
+	Lint      lint.Levels
 	Machine   machine.Config `toml:"-"`
 	IgnoreSet ignore.Set     `toml:"-"`
 }
@@ -58,6 +60,9 @@ func Load(filename string) (Config, error) {
 }
 
 func (c *Config) validate() error {
+	if err := c.Lint.Validate(); err != nil {
+		return err
+	}
 	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 {
 		return fmt.Errorf("repository, base_branch, label and a positive max_batch are required")
 	}

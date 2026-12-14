@@ -72,3 +72,25 @@ func TestIgnoreNeedsSquash(t *testing.T) {
 		t.Fatalf("error %v", err)
 	}
 }
+
+func TestLintConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings, wantErr string
+	}{
+		{"overrides", "report-start = \"enforce\"\njunit = \"off\"\nreplay-fits = \"observe\"", ""},
+		{"unknown rule", "report-strat = \"enforce\"", "unknown [lint] rule \"report-strat\""},
+		{"unknown level", "report-start = \"warn\"", "[lint] report-start must be off, observe or enforce"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := load(t, "merge", "\n[lint]\n"+tc.settings+"\n")
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("error %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || c.Lint["report-start"] != "enforce" ||
+				c.Lint["junit"] != "off" || c.Lint["replay-fits"] != "observe" {
+				t.Fatalf("lint = %v, error %v", c.Lint, err)
+			}
+		})
+	}
+}

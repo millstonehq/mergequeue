@@ -374,6 +374,27 @@ Tokens come from the environment (`MQ_FORGE_TOKEN`, `MQ_PUSH_TOKEN` and the stan
 variables), never from the file. [DESIGN.md](DESIGN.md) has every setting and the test report
 format.
 
+### Check the CI configuration
+
+Run `mq lint` from the repository root. It reads `mergequeue.toml` and the GitHub
+Actions workflow files locally. Configure a rule with the optional `[lint]` table:
+
+```toml
+[lint]
+report-start = "enforce"
+```
+
+Use `off` to suppress a rule, `observe` to print findings without failing, or
+`enforce` to make findings fail the command. Unlisted rules use these defaults.
+
+| Default | Rules |
+|---|---|
+| `enforce` | `batch-trigger`, `no-state-ci`, `report-always`, `replay-fits` |
+| `observe` | `report-start`, `junit`, `rerun-reads-ids` |
+
+Lint checks commands in workflow steps and local composite actions. Runtime
+expressions can leave report flags or job timeouts unknown.
+
 ### Files that bots commit to main
 
 A bot that commits to main, such as an image updater, would restart the batch on every commit.
@@ -418,6 +439,7 @@ gitGraph
 | `mq tick` | anywhere | reads the host and the queue's record, takes the next step |
 | `mq tick --loop` | the tick job | ticks until the queue is empty, and starts a new tick job before this one times out |
 | `mq report` | the end of every required job | uploads the test reports and the job's rerun command |
+| `mq lint` | repository root | checks the local CI configuration mq needs |
 | `mq plan` | the replay job | lists the failed tests and the batch commits |
 | `mq slot <k>` | the replay job, once per commit | reruns the failed tests at commit k |
 
