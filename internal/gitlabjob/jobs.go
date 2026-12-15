@@ -1,4 +1,4 @@
-package gitlabapi
+package gitlabjob
 
 import (
 	"fmt"

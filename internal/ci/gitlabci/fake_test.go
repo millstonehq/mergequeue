@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/millstonehq/mergequeue/internal/gitlabclient/testutil"
 )
 
 const projectPath = "/api/v4/projects/group%2Fsubgroup%2Fapp"
@@ -91,6 +93,10 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing credentials", http.StatusUnauthorized)
 		return
 	}
+	if err := testutil.Validate(r); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	path, ok := strings.CutPrefix(r.URL.EscapedPath(), projectPath)
 	if !ok {
 		http.NotFound(w, r)
@@ -158,6 +164,7 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(p)
 	case r.Method == http.MethodPost && len(parts) == 3 && parts[0] == "pipelines" && parts[2] == "cancel":
 		w.WriteHeader(http.StatusOK)
+		json.NewEncoder(w).Encode(object{"status": "canceled"})
 	default:
 		http.NotFound(w, r)
 	}

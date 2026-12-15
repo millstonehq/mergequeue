@@ -1,7 +1,6 @@
 package gitlab
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/millstonehq/mergequeue/internal/gitlabclient/testutil"
 )
 
 const (
@@ -30,11 +30,11 @@ type fakeGitLab struct {
 	mu      sync.Mutex
 	replies map[string][]reply // the last one repeats
 	calls   []string
-	bodies  map[string]map[string]string
+	bodies  map[string]map[string]any
 }
 
 func newFake(t *testing.T) *fakeGitLab {
-	h := &fakeGitLab{replies: map[string][]reply{}, bodies: map[string]map[string]string{}}
+	h := &fakeGitLab{replies: map[string][]reply{}, bodies: map[string]map[string]any{}}
 	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -42,13 +42,17 @@ func newFake(t *testing.T) *fakeGitLab {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if err := testutil.Validate(r); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		key := r.Method + " " + strings.TrimPrefix(r.URL.EscapedPath(), apiPrefix)
 		if page := r.URL.Query().Get("page"); page != "" && page != "1" {
 			key += "?page=" + page
 		}
 		h.calls = append(h.calls, key)
-		var body map[string]string
-		if json.NewDecoder(r.Body).Decode(&body) == nil {
+		var body map[string]any
+		if decodeBody(r, &body) == nil {
 			h.bodies[key] = body
 		}
 		queue := h.replies[key]
@@ -111,13 +115,48 @@ func restForge(t *testing.T, h *fakeGitLab, edit ...func(*Config)) *Forge {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.api.Sleep = func(context.Context, time.Duration) error { return nil }
 	return f
 }
 
-func recordSleep(into *[]time.Duration) func(context.Context, time.Duration) error {
-	return func(_ context.Context, d time.Duration) error {
-		*into = append(*into, d)
-		return nil
+func decodeBody(r *http.Request, body *map[string]any) error {
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	return decoder.Decode(body)
+}
+
+func removedQueueLabel(body map[string]any) bool {
+	labels, ok := body["remove_labels"].([]any)
+	return ok && len(labels) == 1 && labels[0] == "queue"
+}
+
+func TestFakeRejectsInvalidStatusParameters(t *testing.T) {
+	h := newFake(t)
+	path := "/statuses/" + head
+	h.set("POST "+path, object{})
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"state":"failed","pipeline_id":9}`, http.StatusOK},
+		{`{"state":"failed","pipeline_id":"9"}`, http.StatusBadRequest},
+		{`{"state":"failed","pipelineID":9}`, http.StatusBadRequest},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, h.URL+apiPrefix+path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("PRIVATE-TOKEN", testToken)
+		res, err := h.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.want {
+			t.Errorf("%s: HTTP %d, want %d", tc.body, res.StatusCode, tc.want)
+		}
+	}
+	if got := h.count("POST " + path); got != 1 {
+		t.Errorf("%d requests reached the fixture, want 1", got)
 	}
 }

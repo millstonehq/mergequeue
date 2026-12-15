@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabjob"
 	gitlab "gitlab.com/gitlab-org/api/client-go"
 	"go.yaml.in/yaml/v4"
 	"mvdan.cc/sh/v3/syntax"
@@ -77,7 +77,7 @@ func CheckGitLab(ctx context.Context, baseURL, project, baseBranch, token string
 		j := gitLabJobFacts(resolved)
 		// GitLab's static job summary reports a boolean. Exit-code allowances
 		// are stored separately in GitLab and remain visible in the merged YAML.
-		if node, exists := merged[gitlabapi.JobBase(j.id)]; exists {
+		if node, exists := merged[gitlabjob.JobBase(j.id)]; exists {
 			var config struct {
 				AllowFailure yaml.Node `yaml:"allow_failure"`
 			}
@@ -93,7 +93,7 @@ func CheckGitLab(ctx context.Context, baseURL, project, baseBranch, token string
 		facts.replaySlot = facts.replaySlot || j.replaySlot
 	}
 	for _, name := range required {
-		names, complete, err := gitlabapi.RequiredJobs(name, facts.jobs)
+		names, complete, err := gitlabjob.RequiredJobs(name, facts.jobs)
 		if err != nil {
 			return nil, err
 		}

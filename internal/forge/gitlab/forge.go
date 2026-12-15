@@ -17,7 +17,8 @@ import (
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 type Config struct {
@@ -48,7 +49,7 @@ type Config struct {
 
 type Forge struct {
 	cfg Config
-	api *gitlabapi.Client
+	api *sdk.Client
 
 	mu  sync.Mutex // one git command sequence at a time in the clone
 	git *git
@@ -56,7 +57,7 @@ type Forge struct {
 	headsMu sync.Mutex
 	heads   map[int]string // each labeled merge request's head, as last listed
 	// pipelines is each labeled merge request's head pipeline, by the commit it ran on.
-	pipelines map[string]pipeline
+	pipelines map[string]sdk.Pipeline
 }
 
 var _ forge.Forge = (*Forge)(nil)
@@ -78,7 +79,8 @@ func New(cfg Config) (*Forge, error) {
 	if cfg.Token == "" || cfg.PushToken == "" {
 		return nil, errors.New("forge token and push token are required")
 	}
-	if err := gitlabapi.ValidateBaseURL(cfg.BaseURL); err != nil {
+	api, err := gitlabclient.New(cfg.BaseURL, cfg.Token, cfg.HTTPClient)
+	if err != nil {
 		return nil, err
 	}
 	if cfg.GitURL == "" {
@@ -99,8 +101,7 @@ func New(cfg Config) (*Forge, error) {
 	if cfg.GitTimeout == 0 {
 		cfg.GitTimeout = 5 * time.Minute
 	}
-	var err error
-	f := &Forge{cfg: cfg, heads: map[int]string{}}
+	f := &Forge{cfg: cfg, api: api, heads: map[int]string{}}
 	if cfg.Dir == "" {
 		if cfg.Dir, err = os.MkdirTemp("", "mq-gitlab-"); err != nil {
 			return nil, err
@@ -111,7 +112,6 @@ func New(cfg Config) (*Forge, error) {
 	if f.git, err = newGit(cfg.Dir, cfg.GitURL, cfg.PushToken, cfg.AuthorName, cfg.AuthorEmail, cfg.GitTimeout); err != nil {
 		return nil, err
 	}
-	f.api = gitlabapi.New(cfg.BaseURL, cfg.Project, cfg.Token, cfg.HTTPClient)
 	return f, nil
 }
 

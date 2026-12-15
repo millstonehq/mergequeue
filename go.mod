@@ -16,7 +16,10 @@ require (
 	mvdan.cc/sh/v3 v3.15.0
 )
 
-require gitlab.com/gitlab-org/api/client-go v1.46.0
+require (
+	github.com/hashicorp/go-retryablehttp v0.7.8
+	gitlab.com/gitlab-org/api/client-go v1.46.0
+)
 
 require (
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect
@@ -39,7 +42,6 @@ require (
 	github.com/go-openapi/swag/jsonname v0.25.5 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
-	github.com/hashicorp/go-retryablehttp v0.7.8 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.21 // indirect

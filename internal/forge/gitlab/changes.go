@@ -5,36 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
+	"github.com/millstonehq/mergequeue/internal/gitlabjob"
 	"github.com/millstonehq/mergequeue/internal/machine"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
-
-type mergeRequest struct {
-	IID                 int       `json:"iid"`
-	SHA                 string    `json:"sha"`
-	State               string    `json:"state"`
-	TargetBranch        string    `json:"target_branch"`
-	Draft               bool      `json:"draft"`
-	HasConflicts        bool      `json:"has_conflicts"`
-	DetailedMergeStatus string    `json:"detailed_merge_status"`
-	HeadPipeline        *pipeline `json:"head_pipeline"`
-	Author              struct {
-		ID int `json:"id"`
-	} `json:"author"`
-}
-
-type pipeline struct {
-	ID  int    `json:"id"`
-	SHA string `json:"sha"`
-	Ref string `json:"ref"`
-}
 
 // admittedStatus is each detailed_merge_status that lets a merge request in; any other,
 // known or not, keeps it out. The CI values and need_rebase say nothing the queue does not
@@ -59,12 +40,12 @@ type admission struct {
 	Unread bool
 }
 
-func (f *Forge) inspect(ctx context.Context, mr mergeRequest, pipelines map[string]pipeline) admission {
-	a := admission{Change: machine.Change{ID: mr.IID, Head: mr.SHA}}
-	at, err := f.labeledAt(ctx, mr.IID)
+func (f *Forge) inspect(ctx context.Context, mr *sdk.BasicMergeRequest, pipelines map[string]sdk.Pipeline) admission {
+	a := admission{Change: machine.Change{ID: int(mr.IID), Head: mr.SHA}}
+	at, err := f.labeledAt(ctx, int(mr.IID))
 	if err == nil {
 		a.LabeledAt = at
-		err = f.admit(ctx, mr.IID, mr.SHA, pipelines)
+		err = f.admit(ctx, int(mr.IID), mr.SHA, pipelines)
 	}
 	a.Ready = err == nil
 	if err != nil {
@@ -80,21 +61,22 @@ func (f *Forge) inspect(ctx context.Context, mr mergeRequest, pipelines map[stri
 }
 
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
-	listed, err := gitlabapi.All[mergeRequest](ctx, f.api, "/merge_requests", url.Values{
-		"state": {"opened"}, "target_branch": {f.cfg.BaseBranch}, "labels": {f.cfg.Label},
-		// Asks GitLab to recompute stale conflict flags.
-		"with_merge_status_recheck": {"true"},
+	listed, err := gitlabclient.Pages("/merge_requests", func(page sdk.PaginationOptionFunc) ([]*sdk.BasicMergeRequest, *sdk.Response, error) {
+		return f.api.MergeRequests.ListProjectMergeRequests(f.cfg.Project, &sdk.ListProjectMergeRequestsOptions{
+			ListOptions: gitlabclient.FirstPage(), State: sdk.Ptr("opened"), TargetBranch: &f.cfg.BaseBranch,
+			Labels: &sdk.LabelOptions{f.cfg.Label}, WithMergeStatusRecheck: sdk.Ptr(true),
+		}, sdk.WithContext(ctx), page)
 	})
 	if err != nil {
 		return nil, err
 	}
 	var changes []forge.Change
 	heads := map[int]string{}
-	pipelines := map[string]pipeline{}
+	pipelines := map[string]sdk.Pipeline{}
 	for _, mr := range listed {
 		a := f.inspect(ctx, mr, pipelines)
 		changes = append(changes, forge.Change{Change: a.Change})
-		heads[mr.IID] = mr.SHA
+		heads[int(mr.IID)] = mr.SHA
 	}
 	f.headsMu.Lock()
 	f.heads, f.pipelines = heads, pipelines
@@ -104,21 +86,16 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 
 // labeledAt is the time the queue label was last added.
 func (f *Forge) labeledAt(ctx context.Context, iid int) (time.Time, error) {
-	type event struct {
-		Action    string    `json:"action"`
-		CreatedAt time.Time `json:"created_at"`
-		Label     struct {
-			Name string `json:"name"`
-		} `json:"label"`
-	}
-	events, err := gitlabapi.All[event](ctx, f.api, mrPath(iid)+"/resource_label_events", nil)
+	events, err := gitlabclient.Pages(mrPath(iid)+"/resource_label_events", func(page sdk.PaginationOptionFunc) ([]*sdk.LabelEvent, *sdk.Response, error) {
+		return f.api.ResourceLabelEvents.ListMergeRequestsLabelEvents(f.cfg.Project, int64(iid), &sdk.ListLabelEventsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
+	})
 	if err != nil {
 		return time.Time{}, err
 	}
 	var latest time.Time
 	for _, e := range events {
-		if e.Action == "add" && e.Label.Name == f.cfg.Label && e.CreatedAt.After(latest) {
-			latest = e.CreatedAt
+		if e != nil && e.Action == "add" && e.CreatedAt != nil && e.Label.Name == f.cfg.Label && e.CreatedAt.After(latest) {
+			latest = *e.CreatedAt
 		}
 	}
 	if latest.IsZero() {
@@ -129,16 +106,15 @@ func (f *Forge) labeledAt(ctx context.Context, iid int) (time.Time, error) {
 
 func mrPath(iid int) string { return "/merge_requests/" + strconv.Itoa(iid) }
 
-func (f *Forge) mergeRequest(ctx context.Context, iid int) (mergeRequest, error) {
-	var mr mergeRequest
-	err := f.api.Get(ctx, mrPath(iid), nil, &mr)
+func (f *Forge) mergeRequest(ctx context.Context, iid int) (*sdk.MergeRequest, error) {
+	mr, _, err := f.api.MergeRequests.GetMergeRequest(f.cfg.Project, int64(iid), nil, sdk.WithContext(ctx))
 	return mr, err
 }
 
 // admit returns why the merge request may not join a batch at head, or nil. The queue's push
 // bypasses GitLab's merge checks, so they are all made here. It notes the head pipeline in
 // pipelines, under the commit it ran on.
-func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[string]pipeline) error {
+func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[string]sdk.Pipeline) error {
 	mr, err := f.mergeRequest(ctx, iid)
 	if err != nil {
 		return err
@@ -183,23 +159,15 @@ func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[s
 }
 
 // Require GitLab approval and count only approvers other than the author.
-func (f *Forge) approved(ctx context.Context, mr mergeRequest) error {
-	var a struct {
-		Approved      bool `json:"approved"`
-		ApprovalsLeft int  `json:"approvals_left"` // null on CE
-		ApprovedBy    []struct {
-			User struct {
-				ID int `json:"id"`
-			} `json:"user"`
-		} `json:"approved_by"`
-	}
-	if err := f.api.Get(ctx, mrPath(mr.IID)+"/approvals", nil, &a); err != nil {
+func (f *Forge) approved(ctx context.Context, mr *sdk.MergeRequest) error {
+	a, _, err := f.api.MergeRequestApprovals.GetConfiguration(f.cfg.Project, mr.IID, sdk.WithContext(ctx))
+	if err != nil {
 		return err
 	}
 	others := 0
 	for _, by := range a.ApprovedBy {
 		// Without both ids the approver cannot be told apart from the author.
-		if by.User.ID != 0 && mr.Author.ID != 0 && by.User.ID != mr.Author.ID {
+		if by != nil && by.User != nil && mr.Author != nil && by.User.ID != 0 && mr.Author.ID != 0 && by.User.ID != mr.Author.ID {
 			others++
 		}
 	}
@@ -211,14 +179,13 @@ func (f *Forge) approved(ctx context.Context, mr mergeRequest) error {
 }
 
 func (f *Forge) noRequestedChanges(ctx context.Context, iid int) error {
-	type reviewer struct {
-		State string `json:"state"`
-	}
-	reviewers, err := gitlabapi.All[reviewer](ctx, f.api, mrPath(iid)+"/reviewers", nil)
+	reviewers, err := gitlabclient.Pages(mrPath(iid)+"/reviewers", func(page sdk.PaginationOptionFunc) ([]*sdk.MergeRequestReviewer, *sdk.Response, error) {
+		return f.api.MergeRequests.GetMergeRequestReviewers(f.cfg.Project, int64(iid), sdk.WithContext(ctx), gitlabclient.PageSize, page)
+	})
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(reviewers, func(r reviewer) bool { return r.State == "requested_changes" }) {
+	if slices.ContainsFunc(reviewers, func(r *sdk.MergeRequestReviewer) bool { return r == nil || r.State == "requested_changes" }) {
 		return refusal("a reviewer requested changes")
 	}
 	return nil
@@ -227,13 +194,9 @@ func (f *Forge) noRequestedChanges(ctx context.Context, iid int) error {
 // resolved reads the threads themselves: blocking_discussions_resolved is true whenever the
 // project does not require resolution.
 func (f *Forge) resolved(ctx context.Context, iid int) error {
-	type discussion struct {
-		Notes []struct {
-			Resolvable bool `json:"resolvable"`
-			Resolved   bool `json:"resolved"`
-		} `json:"notes"`
-	}
-	threads, err := gitlabapi.All[discussion](ctx, f.api, mrPath(iid)+"/discussions", nil)
+	threads, err := gitlabclient.Pages(mrPath(iid)+"/discussions", func(page sdk.PaginationOptionFunc) ([]*sdk.Discussion, *sdk.Response, error) {
+		return f.api.Discussions.ListMergeRequestDiscussions(f.cfg.Project, int64(iid), &sdk.ListMergeRequestDiscussionsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
+	})
 	if err != nil {
 		return err
 	}
@@ -250,22 +213,19 @@ func (f *Forge) resolved(ctx context.Context, iid int) error {
 // unblocked requires every blocking merge request to be merged. A closed one still blocks,
 // as in GitLab.
 func (f *Forge) unblocked(ctx context.Context, iid int) error {
-	type block struct {
-		Blocking struct {
-			State string `json:"state"`
-		} `json:"blocking_merge_request"`
-	}
-	blocks, err := gitlabapi.All[block](ctx, f.api, mrPath(iid)+"/blocks", nil)
+	blocks, err := gitlabclient.Pages(mrPath(iid)+"/blocks", func(page sdk.PaginationOptionFunc) ([]sdk.MergeRequestDependency, *sdk.Response, error) {
+		return f.api.MergeRequests.GetMergeRequestDependencies(f.cfg.Project, int64(iid), sdk.WithContext(ctx), gitlabclient.PageSize, page)
+	})
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(blocks, func(b block) bool { return b.Blocking.State != "merged" }) {
+	if slices.ContainsFunc(blocks, func(b sdk.MergeRequestDependency) bool { return b.BlockingMergeRequest.State != "merged" }) {
 		return refusal("another merge request blocks it")
 	}
 	return nil
 }
 
-func (f *Forge) requiredJobs(ctx context.Context, mr mergeRequest) error {
+func (f *Forge) requiredJobs(ctx context.Context, mr *sdk.MergeRequest) error {
 	p := mr.HeadPipeline
 	if p == nil || p.ID == 0 {
 		return refusal("it has no head pipeline")
@@ -275,25 +235,35 @@ func (f *Forge) requiredJobs(ctx context.Context, mr mergeRequest) error {
 			return err
 		}
 	}
-	type job struct {
-		Name   string `json:"name"`
-		Status string `json:"status"`
-	}
 	passed := map[string]bool{}
-	// Trigger jobs are listed apart from the others.
-	for _, kind := range []string{"/jobs", "/bridges"} {
-		jobs, err := gitlabapi.All[job](ctx, f.api, "/pipelines/"+strconv.Itoa(p.ID)+kind, nil)
-		if err != nil {
-			return err
-		}
-		for _, j := range jobs {
-			prior, seen := passed[j.Name]
-			passed[j.Name] = j.Status == "success" && (!seen || prior)
-		}
+	record := func(name, status string) {
+		prior, seen := passed[name]
+		passed[name] = status == "success" && (!seen || prior)
 	}
+	path := fmt.Sprintf("/pipelines/%d", p.ID)
+	jobs, err := gitlabclient.Pages(path+"/jobs", func(page sdk.PaginationOptionFunc) ([]*sdk.Job, *sdk.Response, error) {
+		return f.api.Jobs.ListPipelineJobs(f.cfg.Project, p.ID, &sdk.ListJobsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
+	})
+	if err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		record(j.Name, j.Status)
+	}
+	// Trigger jobs are listed apart from the others.
+	bridges, err := gitlabclient.Pages(path+"/bridges", func(page sdk.PaginationOptionFunc) ([]*sdk.Bridge, *sdk.Response, error) {
+		return f.api.Jobs.ListPipelineBridges(f.cfg.Project, p.ID, &sdk.ListJobsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
+	})
+	if err != nil {
+		return err
+	}
+	for _, j := range bridges {
+		record(j.Name, j.Status)
+	}
+
 	var missing []string
 	for _, name := range f.cfg.RequiredJobs {
-		jobs, complete, err := gitlabapi.RequiredJobs(name, passed)
+		jobs, complete, err := gitlabjob.RequiredJobs(name, passed)
 		if err != nil {
 			return err
 		}
@@ -309,16 +279,14 @@ func (f *Forge) requiredJobs(ctx context.Context, mr mergeRequest) error {
 
 // mergedResultOf accepts a merged-results pipeline, which runs on a merge of the head and the
 // target rather than on the head.
-func (f *Forge) mergedResultOf(ctx context.Context, mr mergeRequest, sha, ref string) error {
+func (f *Forge) mergedResultOf(ctx context.Context, mr *sdk.MergeRequest, sha, ref string) error {
 	stale := refusal("its head pipeline is for another commit")
-	prefix := "refs/merge-requests/" + strconv.Itoa(mr.IID) + "/"
+	prefix := "refs/merge-requests/" + strconv.FormatInt(mr.IID, 10) + "/"
 	if !isSHA(sha) || (ref != prefix+"merge" && ref != prefix+"train") {
 		return stale
 	}
-	var commit struct {
-		ParentIDs []string `json:"parent_ids"`
-	}
-	if err := f.api.Get(ctx, "/repository/commits/"+sha, nil, &commit); err != nil {
+	commit, _, err := f.api.Commits.GetCommit(f.cfg.Project, sha, nil, sdk.WithContext(ctx))
+	if err != nil {
 		return err
 	}
 	if !slices.Contains(commit.ParentIDs, mr.SHA) {

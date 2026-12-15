@@ -6,11 +6,11 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 // statusName is the commit status the queue sets on every labeled merge request's head.
@@ -25,12 +25,13 @@ func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error
 	if !ok || !isSHA(sha) {
 		return errors.New("a status needs a commit id and a known state")
 	}
-	body := map[string]string{"state": state, "name": statusName}
+	body := &sdk.SetCommitStatusOptions{State: sdk.BuildStateValue(state), Name: sdk.Ptr(statusName)}
 	if s.Description != "" {
-		body["description"] = gitlabapi.Truncate(s.Description, 140)
+		description := []rune(s.Description)
+		body.Description = sdk.Ptr(string(description[:min(140, len(description))]))
 	}
 	if s.URL != "" {
-		body["target_url"] = s.URL
+		body.TargetURL = &s.URL
 	}
 	// Without a pipeline to join, GitLab makes one for the status. It becomes the MR's head
 	// pipeline and hides the required jobs, so no status is posted then.
@@ -40,11 +41,11 @@ func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error
 	if !ok {
 		return nil
 	}
-	body["pipeline_id"], body["ref"] = strconv.Itoa(p.ID), p.Ref
-	_, err := f.api.Do(ctx, http.MethodPost, "/statuses/"+sha, nil, body, nil)
+	body.PipelineID, body.Ref = &p.ID, &p.Ref
+	_, _, err := f.api.Commits.SetCommitStatus(f.cfg.Project, sha, body, sdk.WithContext(ctx))
 	// GitLab refuses to repeat a state: the status already is what was asked.
-	var e *gitlabapi.Error
-	if errors.As(err, &e) && e.Status == http.StatusBadRequest && strings.Contains(e.Body, "Cannot transition status") {
+	var e *sdk.ErrorResponse
+	if errors.As(err, &e) && e.HasStatusCode(http.StatusBadRequest) && strings.Contains(string(e.Body), "Cannot transition status") {
 		return nil
 	}
 	return err
@@ -61,10 +62,9 @@ func inert(body string) string {
 
 func (f *Forge) Comment(ctx context.Context, id int, marker, body string) error {
 	if marker != "" {
-		type note struct {
-			Body string `json:"body"`
-		}
-		notes, err := gitlabapi.All[note](ctx, f.api, mrPath(id)+"/notes", nil)
+		notes, err := gitlabclient.Pages(mrPath(id)+"/notes", func(page sdk.PaginationOptionFunc) ([]*sdk.Note, *sdk.Response, error) {
+			return f.api.Notes.ListMergeRequestNotes(f.cfg.Project, int64(id), &sdk.ListMergeRequestNotesOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
+		})
 		if err != nil {
 			return err
 		}
@@ -74,7 +74,7 @@ func (f *Forge) Comment(ctx context.Context, id int, marker, body string) error 
 			}
 		}
 	}
-	_, err := f.api.Do(ctx, http.MethodPost, mrPath(id)+"/notes", nil, map[string]string{"body": inert(body)}, nil)
+	_, _, err := f.api.Notes.CreateMergeRequestNote(f.cfg.Project, int64(id), &sdk.CreateMergeRequestNoteOptions{Body: sdk.Ptr(inert(body))}, sdk.WithContext(ctx))
 	return err
 }
 
@@ -92,22 +92,31 @@ func (f *Forge) RemoveLabel(ctx context.Context, id int) error {
 	if err != nil || mr.SHA != head {
 		return err
 	}
-	_, err = f.api.Do(ctx, http.MethodPut, mrPath(id), nil, map[string]string{"remove_labels": f.cfg.Label}, nil)
+	// The SDK encodes LabelOptions as a string, while this operation accepts an array.
+	request, err := f.api.NewRequest(http.MethodPut,
+		"projects/"+url.PathEscape(f.cfg.Project)+mrPath(id),
+		struct {
+			RemoveLabels []string `json:"remove_labels"`
+		}{[]string{f.cfg.Label}},
+		[]sdk.RequestOptionFunc{sdk.WithContext(ctx)})
+	if err != nil {
+		return err
+	}
+	_, err = f.api.Do(request, nil)
 	return err
 }
 
 func (f *Forge) Close(ctx context.Context, id int) error {
-	_, err := f.api.Do(ctx, http.MethodPut, mrPath(id), nil, map[string]string{"state_event": "close"}, nil)
+	_, _, err := f.api.MergeRequests.UpdateMergeRequest(f.cfg.Project, int64(id), &sdk.UpdateMergeRequestOptions{StateEvent: sdk.Ptr("close")}, sdk.WithContext(ctx))
 	return err
 }
 
 func (f *Forge) UpsertIssue(ctx context.Context, title, body string, open bool) error {
-	type issue struct {
-		IID         int    `json:"iid"`
-		Title       string `json:"title"`
-		Description string `json:"description"`
-	}
-	issues, err := gitlabapi.All[issue](ctx, f.api, "/issues", url.Values{"state": {"opened"}, "search": {title}, "in": {"title"}})
+	issues, err := gitlabclient.Pages("/issues", func(page sdk.PaginationOptionFunc) ([]*sdk.Issue, *sdk.Response, error) {
+		return f.api.Issues.ListProjectIssues(f.cfg.Project, &sdk.ListProjectIssuesOptions{
+			ListOptions: gitlabclient.FirstPage(), State: sdk.Ptr("opened"), Search: &title, In: sdk.Ptr("title"),
+		}, sdk.WithContext(ctx), page)
+	})
 	if err != nil {
 		return err
 	}
@@ -116,21 +125,21 @@ func (f *Forge) UpsertIssue(ctx context.Context, title, body string, open bool) 
 		if i.Title != title {
 			continue
 		}
-		update := map[string]string{}
+		update := &sdk.UpdateIssueOptions{}
 		switch {
 		case !open:
-			update["state_event"] = "close"
+			update.StateEvent = sdk.Ptr("close")
 		case i.Description != body:
-			update["description"] = body
+			update.Description = &body
 		default:
 			return nil
 		}
-		_, err := f.api.Do(ctx, http.MethodPut, "/issues/"+strconv.Itoa(i.IID), nil, update, nil)
+		_, _, err := f.api.Issues.UpdateIssue(f.cfg.Project, i.IID, update, sdk.WithContext(ctx))
 		return err
 	}
 	if !open {
 		return nil
 	}
-	_, err = f.api.Do(ctx, http.MethodPost, "/issues", nil, map[string]string{"title": title, "description": body}, nil)
+	_, _, err = f.api.Issues.CreateIssue(f.cfg.Project, &sdk.CreateIssueOptions{Title: &title, Description: &body}, sdk.WithContext(ctx))
 	return err
 }

@@ -5,34 +5,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/millstonehq/mergequeue/internal/ci"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
 	"github.com/millstonehq/mergequeue/internal/machine"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 // The pipeline runs on the base branch. Its name carries the complete
 // machine.Record.ReplayID, including any round and attempt suffixes.
 func (g *GitLabCI) replayName(head string) string { return g.marker + " " + head }
 
-func (g *GitLabCI) findReplay(ctx context.Context, head string) (*pipeline, error) {
+func (g *GitLabCI) findReplay(ctx context.Context, head string) (*sdk.PipelineInfo, error) {
 	if head == "" {
 		return nil, errors.New("a replay needs a head")
 	}
 	name := g.replayName(head)
-	runs, err := gitlabapi.All[pipeline](ctx, g.api, "/pipelines", url.Values{
-		"ref": {g.base}, "source": {"api"}, "name": {name},
+	runs, err := gitlabclient.Pages("/pipelines", func(page sdk.PaginationOptionFunc) ([]*sdk.PipelineInfo, *sdk.Response, error) {
+		return g.api.Pipelines.ListProjectPipelines(g.project, &sdk.ListProjectPipelinesOptions{ListOptions: gitlabclient.FirstPage(), Ref: &g.base, Source: sdk.Ptr("api"), Name: &name}, sdk.WithContext(ctx), page)
 	})
 	if err != nil {
 		return nil, err
 	}
-	var newest *pipeline
+	var newest *sdk.PipelineInfo
 	for _, p := range runs {
 		if p.Ref == g.base && p.Source == "api" && p.Name == name && (newest == nil || p.ID > newest.ID) {
-			newest = &p
+			newest = p
 		}
 	}
 	return newest, nil
@@ -46,27 +45,21 @@ func (g *GitLabCI) Replay(ctx context.Context, key, head string) (ci.Replay, err
 	if p == nil {
 		return ci.Replay{State: machine.RunNone}, nil
 	}
-	return ci.Replay{State: state(p.Status), URL: p.URL}, nil
+	return ci.Replay{State: state(p.Status), URL: p.WebURL}, nil
 }
 
-type variable struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+func variable(key, value string) *sdk.PipelineVariableOptions {
+	return &sdk.PipelineVariableOptions{Key: &key, Value: &value}
 }
 
-func (g *GitLabCI) dispatch(ctx context.Context, vars ...variable) (pipeline, error) {
-	body := struct {
-		Ref       string     `json:"ref"`
-		Variables []variable `json:"variables"`
-	}{g.base, vars}
-	var created pipeline
-	_, err := g.api.Do(ctx, http.MethodPost, "/pipeline", nil, body, &created)
+func (g *GitLabCI) dispatch(ctx context.Context, vars ...*sdk.PipelineVariableOptions) (*sdk.Pipeline, error) {
+	created, _, err := g.api.Pipelines.CreatePipeline(g.project, &sdk.CreatePipelineOptions{Ref: &g.base, Variables: &vars}, sdk.WithContext(ctx))
 	return created, err
 }
 
 // Redispatch starts another serialized tick job before this one times out.
 func (g *GitLabCI) Redispatch(ctx context.Context) error {
-	_, err := g.dispatch(ctx, variable{"MQ_TICK", g.tick})
+	_, err := g.dispatch(ctx, variable("MQ_TICK", g.tick))
 	return err
 }
 
@@ -89,8 +82,8 @@ func (g *GitLabCI) StartReplay(ctx context.Context, key, head string, commits []
 		return err
 	}
 	name := g.replayName(head)
-	created, err := g.dispatch(ctx, variable{"MQ_REPLAY_NAME", name}, variable{"MQ_KEY", key},
-		variable{"MQ_HEAD", head}, variable{"MQ_COMMITS", strings.Join(commits, ",")}, variable{"MQ_JOBS", string(jobs)})
+	created, err := g.dispatch(ctx, variable("MQ_REPLAY_NAME", name), variable("MQ_KEY", key),
+		variable("MQ_HEAD", head), variable("MQ_COMMITS", strings.Join(commits, ",")), variable("MQ_JOBS", string(jobs)))
 	if err != nil {
 		return err
 	}
@@ -113,7 +106,7 @@ func (g *GitLabCI) StartReplay(ctx context.Context, key, head string, commits []
 // Cancel takes either a batch SHA or a single replay ID. The tick cancels
 // an expired attempt separately so a later attempt can keep running.
 func (g *GitLabCI) Cancel(ctx context.Context, head string) error {
-	var batches []pipeline
+	var batches []*sdk.PipelineInfo
 	var err error
 	if !strings.Contains(head, "-r") {
 		batches, err = g.batches(ctx, head)
@@ -121,14 +114,13 @@ func (g *GitLabCI) Cancel(ctx context.Context, head string) error {
 	replay, replayErr := g.findReplay(ctx, head)
 	errs := []error{err, replayErr}
 	if replay != nil {
-		batches = append(batches, *replay)
+		batches = append(batches, replay)
 	}
 	for _, p := range batches {
 		if state(p.Status) != machine.RunRunning || p.Status == "canceling" {
 			continue
 		}
-		path := fmt.Sprintf("/pipelines/%d/cancel", p.ID)
-		if _, err := g.api.Do(ctx, http.MethodPost, path, nil, nil, nil); err != nil {
+		if _, _, err := g.api.Pipelines.CancelPipelineBuild(g.project, p.ID, sdk.WithContext(ctx)); err != nil {
 			errs = append(errs, err)
 		}
 	}

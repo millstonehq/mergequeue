@@ -6,8 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -15,8 +13,8 @@ import (
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
 	"github.com/millstonehq/mergequeue/internal/machine"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 const (
@@ -54,8 +52,12 @@ func (f *Forge) update(ctx context.Context, skipCI bool, u refUpdate) error {
 			return pushErr
 		}
 		// The writer holding the ref's lock has not moved it yet.
-		if err := gitlabapi.Sleep(ctx, 200*time.Millisecond); err != nil {
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
 			return pushErr
+		case <-timer.C:
 		}
 	}
 }
@@ -448,10 +450,9 @@ func (f *Forge) DeleteBranches(ctx context.Context, keep string) error {
 			continue
 		}
 		// GitLab deletes a protected branch through the API only, never by a push.
-		branch := url.PathEscape(strings.TrimPrefix(u.ref, "refs/heads/"))
-		_, err := f.api.Do(cleanup, http.MethodDelete, "/repository/branches/"+branch, nil, nil, nil)
-		var answered *gitlabapi.Error
-		if errors.As(err, &answered) && answered.Status == http.StatusNotFound {
+		branch := strings.TrimPrefix(u.ref, "refs/heads/")
+		_, err := f.api.Branches.DeleteBranch(f.cfg.Project, branch, sdk.WithContext(cleanup))
+		if errors.Is(err, sdk.ErrNotFound) {
 			continue // already gone
 		}
 		if err != nil {

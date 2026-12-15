@@ -47,14 +47,14 @@ func tickProject(t *testing.T) *server {
 		mrs := list{}
 		for _, id := range []int{1, 2} {
 			update := h.bodies["PUT "+mrPath(id)]
-			if update["remove_labels"] != "queue" && update["state_event"] != "close" {
+			if !removedQueueLabel(update) && update["state_event"] != "close" {
 				mrs = append(mrs, object{"iid": id, "sha": heads[id]})
 			}
 		}
 		return mrs
 	})
 	h.set("GET /issues", list{})
-	h.set("POST /issues", object{})
+	h.set("POST /issues", object{"id": 4})
 	return s
 }
 
@@ -235,7 +235,7 @@ func TestCrashAtEveryPoint(t *testing.T) {
 			}
 			if (at > 0) != crashed || c.passed == "" || s.git("rev-parse", "main") != c.passed ||
 				s.git("diff", "--name-only", baseSHA, "main") != "one.txt" || s.fake.count("POST /pipeline") != 1 ||
-				s.fake.bodies["PUT /merge_requests/2"]["remove_labels"] != "queue" {
+				!removedQueueLabel(s.fake.bodies["PUT /merge_requests/2"]) {
 				t.Fatalf("crashed %t, passed %s, pushes %v\n%s", crashed, c.passed, s.pushlog(), &log)
 			}
 			return c.calls

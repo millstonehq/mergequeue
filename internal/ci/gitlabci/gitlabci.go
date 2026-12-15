@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -16,8 +15,10 @@ import (
 	"sync"
 
 	"github.com/millstonehq/mergequeue/internal/ci"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
+	"github.com/millstonehq/mergequeue/internal/gitlabjob"
 	"github.com/millstonehq/mergequeue/internal/machine"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 type Config struct {
@@ -32,7 +33,8 @@ type Config struct {
 }
 
 type GitLabCI struct {
-	api      *gitlabapi.Client
+	api      *sdk.Client
+	project  string
 	base     string
 	required []string
 	marker   string
@@ -55,7 +57,7 @@ func New(cfg Config) (*GitLabCI, error) {
 		if strings.TrimSpace(name) == "" || slices.Contains(cfg.Required[:i], name) {
 			return nil, errors.New("required job names must be non-empty and distinct")
 		}
-		if base := gitlabapi.JobBase(name); base != name && slices.Contains(cfg.Required, base) {
+		if base := gitlabjob.JobBase(name); base != name && slices.Contains(cfg.Required, base) {
 			return nil, errors.New("a required job already covers all of its shards")
 		}
 	}
@@ -71,21 +73,11 @@ func New(cfg Config) (*GitLabCI, error) {
 	if cfg.Token == "" {
 		return nil, errors.New("GitLab API token is required")
 	}
-	if err := gitlabapi.ValidateBaseURL(cfg.BaseURL); err != nil {
+	api, err := gitlabclient.New(cfg.BaseURL, cfg.Token, cfg.HTTPClient)
+	if err != nil {
 		return nil, err
 	}
-	api := gitlabapi.New(cfg.BaseURL, cfg.Project, cfg.Token, cfg.HTTPClient)
-	return &GitLabCI{api: api, base: cfg.BaseBranch, required: slices.Clone(cfg.Required), marker: cfg.ReplayMarker, tick: cfg.TickMarker}, nil
-}
-
-type pipeline struct {
-	ID     int64  `json:"id"`
-	Ref    string `json:"ref"`
-	SHA    string `json:"sha"`
-	Name   string `json:"name"`
-	Source string `json:"source"`
-	Status string `json:"status"`
-	URL    string `json:"web_url"`
+	return &GitLabCI{api: api, project: cfg.Project, base: cfg.BaseBranch, required: slices.Clone(cfg.Required), marker: cfg.ReplayMarker, tick: cfg.TickMarker}, nil
 }
 
 func state(status string) machine.RunState {
@@ -102,35 +94,30 @@ func state(status string) machine.RunState {
 // Match the branches owned by machine.BatchBranch, including its 16-digit key.
 var batchRef = regexp.MustCompile(`^mq/batch-[0-9a-f]{16}$`)
 
-func (g *GitLabCI) batches(ctx context.Context, head string) ([]pipeline, error) {
+func (g *GitLabCI) batches(ctx context.Context, head string) ([]*sdk.PipelineInfo, error) {
 	if head == "" {
 		return nil, errors.New("head is required")
 	}
-	pipelines, err := gitlabapi.All[pipeline](ctx, g.api, "/pipelines", url.Values{"sha": {head}})
+	pipelines, err := gitlabclient.Pages("/pipelines", func(page sdk.PaginationOptionFunc) ([]*sdk.PipelineInfo, *sdk.Response, error) {
+		return g.api.Pipelines.ListProjectPipelines(g.project, &sdk.ListProjectPipelinesOptions{ListOptions: gitlabclient.FirstPage(), SHA: &head}, sdk.WithContext(ctx), page)
+	})
 	if err != nil {
 		return nil, err
 	}
 	// A fast-forward puts the same SHA on main. Its pipeline cannot qualify a batch.
-	return slices.DeleteFunc(pipelines, func(p pipeline) bool {
+	return slices.DeleteFunc(pipelines, func(p *sdk.PipelineInfo) bool {
 		return p.SHA != head || !batchRef.MatchString(p.Ref)
 	}), nil
 }
 
-type job struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Status       string `json:"status"`
-	AllowFailure bool   `json:"allow_failure"`
-}
-
 type execution struct {
-	job
+	*sdk.Job
 	required string
 	attempt  int // within this pipeline, for the report key
 }
 
 type batch struct {
-	pipeline
+	sdk.PipelineInfo
 	jobs    []execution
 	missing bool // a required job or one of its shards has yet to appear
 }
@@ -147,11 +134,13 @@ func (g *GitLabCI) readBatch(ctx context.Context, head string) (batch, error) {
 			return batch{}, errors.New("batch pipeline has no ID")
 		}
 		if p.ID > b.ID {
-			b.pipeline = p
+			b.PipelineInfo = *p
 		}
 	}
 	path := fmt.Sprintf("/pipelines/%d/jobs", b.ID)
-	jobs, err := gitlabapi.All[job](ctx, g.api, path, url.Values{"include_retried": {"true"}})
+	jobs, err := gitlabclient.Pages(path, func(page sdk.PaginationOptionFunc) ([]*sdk.Job, *sdk.Response, error) {
+		return g.api.Jobs.ListPipelineJobs(g.project, b.ID, &sdk.ListJobsOptions{ListOptions: gitlabclient.FirstPage(), IncludeRetried: sdk.Ptr(true)}, sdk.WithContext(ctx), page)
+	})
 	if err != nil {
 		return batch{}, err
 	}
@@ -164,13 +153,13 @@ func (g *GitLabCI) readBatch(ctx context.Context, head string) (batch, error) {
 		seen[j.ID] = true
 		e := latest[j.Name]
 		e.attempt++
-		if j.ID > e.ID {
-			e.job = j
+		if e.Job == nil || j.ID > e.ID {
+			e.Job = j
 		}
 		latest[j.Name] = e
 	}
 	for _, required := range g.required {
-		names, complete, err := gitlabapi.RequiredJobs(required, latest)
+		names, complete, err := gitlabjob.RequiredJobs(required, latest)
 		if err != nil {
 			return batch{}, err
 		}
@@ -197,7 +186,7 @@ func (g *GitLabCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
 	if b.ID == 0 {
 		return ci.Runs{State: machine.RunNone}, nil
 	}
-	r := ci.Runs{State: machine.RunPassed, URL: b.URL}
+	r := ci.Runs{State: machine.RunPassed, URL: b.WebURL}
 	pending := b.missing
 	for _, e := range b.jobs {
 		switch state(e.Status) {

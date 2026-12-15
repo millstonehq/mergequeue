@@ -10,7 +10,6 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
 	"github.com/millstonehq/mergequeue/internal/ignore"
 	"github.com/millstonehq/mergequeue/internal/lint"
 	"github.com/millstonehq/mergequeue/internal/machine"
@@ -73,7 +72,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("base_url requires forge gitlab")
 		}
 	case "gitlab":
-		if err := gitlabapi.ValidateBaseURL(c.BaseURL); err != nil {
+		if err := ValidateBaseURL(c.BaseURL); err != nil {
 			return fmt.Errorf("base_url: %w", err)
 		}
 	default:

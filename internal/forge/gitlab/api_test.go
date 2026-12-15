@@ -1,16 +1,20 @@
 package gitlab
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/gitlabapi"
+	"github.com/millstonehq/mergequeue/internal/gitlabclient"
+	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
 var (
@@ -173,7 +177,7 @@ func TestChangesPagesAndFailures(t *testing.T) {
 	if err != nil || len(changes) != 2 || !changes[0].Ready || changes[1].Ready || changes[1].ID != 2 {
 		t.Fatalf("%+v, %v", changes, err)
 	}
-	if n := h.count("GET /merge_requests/2/resource_label_events"); n != gitlabapi.MaxRetries+1 {
+	if n := h.count("GET /merge_requests/2/resource_label_events"); n != gitlabclient.MaxRetries+1 {
 		t.Errorf("a failing GET was sent %d times", n)
 	}
 	h.on("GET /merge_requests", reply{status: 403})
@@ -185,20 +189,36 @@ func TestChangesPagesAndFailures(t *testing.T) {
 func TestRetries(t *testing.T) {
 	h := newFake(t)
 	f := restForge(t, h)
-	var waits []time.Duration
-	f.api.Sleep = recordSleep(&waits)
 
-	h.on("POST /merge_requests/1/notes", reply{status: 429, header: map[string]string{"Retry-After": "7"}}, reply{status: 201})
-	if err := f.Comment(ctx, 1, "", "hello"); err != nil || !slices.Equal(waits, []time.Duration{7 * time.Second}) {
-		t.Errorf("429: %v, waited %v", err, waits)
+	h.on("POST /merge_requests/1/notes", reply{status: 429}, reply{status: 201})
+	if err := f.Comment(ctx, 1, "", "hello"); err != nil || h.count("POST /merge_requests/1/notes") != 2 {
+		t.Errorf("429 retry: %v", err)
 	}
-	h.on("POST /merge_requests/2/notes", reply{status: 502}, reply{status: 201})
-	if err := f.Comment(ctx, 2, "", "hello"); err == nil || h.count("POST /merge_requests/2/notes") != 1 {
-		t.Errorf("a POST that may have happened was sent again: %v", err)
+
+	const marker = "<!-- mq-retry -->"
+	notes := list{}
+	h.set("GET /merge_requests/2/notes", func() any { return notes })
+	h.on("POST /merge_requests/2/notes", reply{status: 502}, reply{status: 201, body: func() any {
+		note := object{"body": h.bodies["POST /merge_requests/2/notes"]["body"]}
+		notes = append(notes, note)
+		return note
+	}})
+	for range 2 {
+		if err := f.Comment(ctx, 2, marker, marker+" hello"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	h.on("PUT /merge_requests/3", reply{status: 429, header: map[string]string{"Retry-After": "3600"}})
-	if err := f.Close(ctx, 3); err == nil || h.count("PUT /merge_requests/3") != 1 {
-		t.Errorf("a long Retry-After must fail the call: %v", err)
+	if got := h.count("POST /merge_requests/2/notes"); got != 2 || len(notes) != 1 {
+		t.Errorf("comment took %d attempts and persisted %d notes", got, len(notes))
+	}
+
+	deadline, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	h.on("PUT /merge_requests/3", reply{status: 429, header: map[string]string{
+		"RateLimit-Reset": strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+	}})
+	if err := f.Close(deadline, 3); !errors.Is(err, context.DeadlineExceeded) || h.count("PUT /merge_requests/3") != 1 {
+		t.Errorf("context deadline during rate limit backoff: %v", err)
 	}
 }
 
@@ -238,7 +258,7 @@ func TestReporting(t *testing.T) {
 		}
 	}
 	body := h.bodies["POST /statuses/"+head]
-	if body["pipeline_id"] != "9" || body["ref"] != "refs/merge-requests/1/head" || body["state"] != "failed" || body["name"] != "merge queue" || len(body["description"]) != 140 || body["target_url"] != "https://ci.example.com" {
+	if body["pipeline_id"] != json.Number("9") || body["ref"] != "refs/merge-requests/1/head" || body["state"] != "failed" || body["name"] != "merge queue" || len(fmt.Sprint(body["description"])) != 140 || body["target_url"] != "https://ci.example.com" {
 		t.Errorf("status %v", body)
 	}
 
@@ -255,7 +275,7 @@ func TestReporting(t *testing.T) {
 	}
 
 	h.set("PUT /merge_requests/1", object{})
-	if err := f.RemoveLabel(ctx, 1); err != nil || h.bodies["PUT /merge_requests/1"]["remove_labels"] != "queue" {
+	if err := f.RemoveLabel(ctx, 1); err != nil || !removedQueueLabel(h.bodies["PUT /merge_requests/1"]) {
 		t.Errorf("remove label: %v %v", err, h.bodies)
 	}
 	h.set("GET /merge_requests/1", readyMR(field("sha", merged)))
@@ -270,16 +290,16 @@ func TestReporting(t *testing.T) {
 func TestUpsertIssue(t *testing.T) {
 	h := newFake(t)
 	f := restForge(t, h)
-	h.set("GET /issues", list{object{"iid": 3, "title": "Merge queue notes"}})
-	h.set("POST /issues", object{})
+	h.set("GET /issues", list{object{"id": 3, "iid": 3, "title": "Merge queue notes"}})
+	h.set("POST /issues", object{"id": 4})
 	if err := f.UpsertIssue(ctx, "Merge queue", "body", false); err != nil || h.count("POST /issues") != 0 {
 		t.Fatalf("closing nothing: %v", err)
 	}
 	if err := f.UpsertIssue(ctx, "Merge queue", "body", true); err != nil || h.bodies["POST /issues"]["title"] != "Merge queue" {
 		t.Fatalf("create: %v", err)
 	}
-	h.set("GET /issues", list{object{"iid": 4, "title": "Merge queue", "description": "body"}})
-	h.set("PUT /issues/4", object{})
+	h.set("GET /issues", list{object{"id": 4, "iid": 4, "title": "Merge queue", "description": "body"}})
+	h.set("PUT /issues/4", object{"id": 4})
 	if err := f.UpsertIssue(ctx, "Merge queue", "body", true); err != nil || h.count("PUT /issues/4") != 0 {
 		t.Fatalf("unchanged: %v", err)
 	}
@@ -355,7 +375,7 @@ func TestUnread(t *testing.T) {
 		}
 		f := restForge(t, h)
 		changes, err := f.Changes(ctx)
-		a := f.inspect(ctx, mergeRequest{IID: 1, SHA: head}, map[string]pipeline{})
+		a := f.inspect(ctx, &sdk.BasicMergeRequest{IID: 1, SHA: head}, map[string]sdk.Pipeline{})
 		if err != nil || len(changes) != 1 || changes[0].ID != 1 || changes[0].Head != head ||
 			changes[0].Ready != c.ready || changes[0].Change != a.Change || a.Unread != c.unread ||
 			(changes[0].LabeledAt.IsZero() != strings.HasSuffix(c.key, "/resource_label_events")) {

@@ -1,0 +1,2320 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "GitLab API",
+    "version": "v4"
+  },
+  "paths": {
+    "/api/v4/projects/{id}/merge_requests": {
+      "get": {
+        "summary": "List all project merge requests",
+        "description": "Lists all project merge requests.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project.",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "author_id",
+            "description": "Returns merge requests created by the given user `id`. Mutually exclusive with `author_username`. Combine with `scope=all` or `scope=assigned_to_me`.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "author_username",
+            "description": "Returns merge requests created by the given `username`. Mutually exclusive with `author_id`.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "assignee_id",
+            "description": "Returns merge requests assigned to the given user `id`. `None` returns unassigned merge requests. `Any` returns merge requests with an assignee.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "assignee_username",
+            "description": "Returns merge requests created by the given `username`. Mutually exclusive with `author_id`.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "reviewer_username",
+            "description": "Returns merge requests which have the user as a reviewer with the given `username`. `None` returns merge requests with no reviewers. `Any` returns merge requests with any reviewer. Mutually exclusive with `reviewer_id`. Introduced in GitLab 13.8.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "labels",
+            "description": "Returns merge requests matching a comma-separated list of labels. `None` lists all merge requests with no labels. `Any` lists all merge requests with at least one label. Predefined names are case-insensitive.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "milestone",
+            "description": "Returns merge requests for a specific milestone. `None` returns merge requests with no milestone. `Any` returns merge requests that have an assigned milestone.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "my_reaction_emoji",
+            "description": "Returns merge requests reacted by the authenticated user by the given `emoji`. `None` returns issues not given a reaction. `Any` returns issues given at least one reaction.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "reviewer_id",
+            "description": "Returns merge requests which have the user as a reviewer with the given user `id`. `None` returns merge requests with no reviewers. `Any` returns merge requests with any reviewer. Mutually exclusive with `reviewer_username`.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "description": "Returns `all` merge requests or just those that are `opened`, `closed`, `locked`, or `merged`.",
+            "type": "string",
+            "default": "all",
+            "enum": [
+              "opened",
+              "closed",
+              "locked",
+              "merged",
+              "all"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "order_by",
+            "description": "Returns merge requests ordered by `created_at`, `label_priority`, `milestone_due`, `popularity`, `priority`, `title`, `updated_at` or `merged_at` fields. Introduced in GitLab 14.8.",
+            "type": "string",
+            "default": "created_at",
+            "enum": [
+              "created_at",
+              "label_priority",
+              "milestone_due",
+              "popularity",
+              "priority",
+              "title",
+              "updated_at",
+              "merged_at"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "description": "Returns merge requests sorted in `asc` or `desc` order.",
+            "type": "string",
+            "default": "desc",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "with_labels_details",
+            "description": "If `true`, response returns more details for each label in labels field: `:name`,`:color`, `:description`, `:description_html`, `:text_color`",
+            "type": "boolean",
+            "default": false,
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "with_merge_status_recheck",
+            "description": "If `true`, this projection requests (but does not guarantee) that the `merge_status` field be recalculated asynchronously. Introduced in GitLab 13.0.",
+            "type": "boolean",
+            "default": false,
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "created_after",
+            "description": "Returns merge requests created on or after the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "created_before",
+            "description": "Returns merge requests created on or before the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "description": "Returns merge requests updated on or after the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "updated_before",
+            "description": "Returns merge requests updated on or before the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "merged_after",
+            "description": "Returns merge requests merged on or after the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "merged_before",
+            "description": "Returns merge requests merged on or before the given time. Expected in ISO 8601 format.",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "description": "If simple, returns the `iid`, URL, title, description, and basic state of merge request",
+            "type": "string",
+            "enum": [
+              "simple"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "Returns merge requests for the given scope: `created_by_me`, `assigned_to_me`, `reviews_for_me` or `all`",
+            "type": "string",
+            "enum": [
+              "created-by-me",
+              "assigned-to-me",
+              "created_by_me",
+              "assigned_to_me",
+              "reviews_for_me",
+              "all"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "source_branch",
+            "description": "Returns merge requests with the given source branch",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "source_project_id",
+            "description": "Returns merge requests with the given source project id",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "target_branch",
+            "description": "Returns merge requests with the given target branch",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "description": "Search merge requests against their `title` and `description`.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "in",
+            "description": "Modify the scope of the search attribute. `title`, `description`, or a string joining them with comma.",
+            "type": "string",
+            "required": false,
+            "example": "title,description"
+          },
+          {
+            "in": "query",
+            "name": "wip",
+            "description": "Deprecated. Use `draft` instead. Filter merge requests against their `wip` status. `yes` to return only draft merge requests, `no` to return non-draft merge requests.",
+            "type": "string",
+            "enum": [
+              "yes",
+              "no"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "draft",
+            "description": "Filter merge requests against their `draft` status. `true` to return only draft merge requests, `false` to return non-draft merge requests.",
+            "type": "boolean",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[author_id]",
+            "description": "`<Negated>` Returns merge requests created by the given user `id`. Mutually exclusive with `author_username`. Combine with `scope=all` or `scope=assigned_to_me`.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[author_username]",
+            "description": "`<Negated>` Returns merge requests created by the given `username`. Mutually exclusive with `author_id`.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[assignee_id]",
+            "description": "`<Negated>` Returns merge requests assigned to the given user `id`. `None` returns unassigned merge requests. `Any` returns merge requests with an assignee.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[assignee_username]",
+            "description": "`<Negated>` Returns merge requests created by the given `username`. Mutually exclusive with `author_id`.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[reviewer_username]",
+            "description": "`<Negated>` Returns merge requests which have the user as a reviewer with the given `username`. `None` returns merge requests with no reviewers. `Any` returns merge requests with any reviewer. Mutually exclusive with `reviewer_id`. Introduced in GitLab 13.8.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[labels]",
+            "description": "`<Negated>` Returns merge requests matching a comma-separated list of labels. `None` lists all merge requests with no labels. `Any` lists all merge requests with at least one label. Predefined names are case-insensitive.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[milestone]",
+            "description": "`<Negated>` Returns merge requests for a specific milestone. `None` returns merge requests with no milestone. `Any` returns merge requests that have an assigned milestone.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[my_reaction_emoji]",
+            "description": "`<Negated>` Returns merge requests reacted by the authenticated user by the given `emoji`. `None` returns issues not given a reaction. `Any` returns issues given at least one reaction.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[reviewer_id]",
+            "description": "`<Negated>` Returns merge requests which have the user as a reviewer with the given user `id`. `None` returns merge requests with no reviewers. `Any` returns merge requests with any reviewer. Mutually exclusive with `reviewer_username`.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "deployed_before",
+            "description": "Returns merge requests deployed before the given date/time. Expected in ISO 8601 format.",
+            "type": "string",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "deployed_after",
+            "description": "Returns merge requests deployed after the given date/time. Expected in ISO 8601 format",
+            "type": "string",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "environment",
+            "description": "Returns merge requests deployed to the given environment",
+            "type": "string",
+            "required": false,
+            "example": "2019-03-15T08:00:00Z"
+          },
+          {
+            "in": "query",
+            "name": "merge_user_id",
+            "description": "Returns merge requests which have been merged by the user with the given user `id`. Mutually exclusive with `merge_user_username`.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "merge_user_username",
+            "description": "Returns merge requests which have been merged by the user with the given `username`. Mutually exclusive with `merge_user_id`.",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "approver_ids",
+            "description": "Return merge requests which have specified the users with the given IDs as an individual approver",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "approved_by_ids",
+            "description": "Return merge requests which have been approved by the specified users with the given IDs",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "approved_by_usernames",
+            "description": "Return merge requests which have been approved by the specified users with the given\n            usernames",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "description": "Current page number",
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "required": false,
+            "example": 1
+          },
+          {
+            "in": "query",
+            "name": "per_page",
+            "description": "Number of items per page",
+            "type": "integer",
+            "format": "int32",
+            "default": 20,
+            "required": false,
+            "example": 20
+          },
+          {
+            "in": "query",
+            "name": "iids",
+            "description": "Returns the request having the given `iid`.",
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List all project merge requests"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "description": "Unprocessable entity"
+          }
+        },
+        "tags": [
+          "merge_requests"
+        ],
+        "operationId": "getApiV4ProjectsIdMergeRequests"
+      }
+    },
+    "/api/v4/projects/{id}/merge_requests/{merge_request_iid}": {
+      "get": {
+        "summary": "Retrieve a merge request",
+        "description": "Retrieves a merge request for a specified project.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project.",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "merge_request_iid",
+            "description": "The internal ID of the merge request.",
+            "type": "integer",
+            "format": "int32",
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "render_html",
+            "description": "If `true`, response includes rendered HTML for title and description.",
+            "type": "boolean",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "include_diverged_commits_count",
+            "description": "If `true`, response includes the commits behind the target branch.",
+            "type": "boolean",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "include_rebase_in_progress",
+            "description": "If `true`, response includes whether a rebase operation is in progress.",
+            "type": "boolean",
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieve a merge request"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "merge_requests"
+        ],
+        "operationId": "getApiV4ProjectsIdMergeRequestsMergeRequestIid"
+      },
+      "put": {
+        "summary": "Update a merge request",
+        "description": "Updates a merge request for a specified project.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project.",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "merge_request_iid",
+            "type": "integer",
+            "format": "int32",
+            "required": true
+          },
+          {
+            "name": "putApiV4ProjectsIdMergeRequestsMergeRequestIid",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/putApiV4ProjectsIdMergeRequestsMergeRequestIid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Update a merge request"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "description": "Unprocessable entity"
+          }
+        },
+        "tags": [
+          "merge_requests"
+        ],
+        "operationId": "putApiV4ProjectsIdMergeRequestsMergeRequestIid"
+      }
+    },
+    "/api/v4/projects/{id}/merge_requests/{merge_request_iid}/reviewers": {
+      "get": {
+        "summary": "Retrieve merge request reviewers",
+        "description": "Retrieves reviewers for a specified merge request.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project.",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "merge_request_iid",
+            "type": "integer",
+            "format": "int32",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieve merge request reviewers"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "merge_requests"
+        ],
+        "operationId": "getApiV4ProjectsIdMergeRequestsMergeRequestIidReviewers"
+      }
+    },
+    "/api/v4/projects/{id}/merge_requests/{merge_request_iid}/approvals": {
+      "get": {
+        "summary": "Retrieve approval state for a merge request",
+        "description": "Retrieves the approval state for a specified merge request. In the response, `approved_by` contains information about all approvers of the merge request, regardless of whether those approvals satisfy any approval rule.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "merge_request_iid",
+            "description": "The IID of a merge request",
+            "type": "integer",
+            "format": "int32",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieve approval state for a merge request"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "merge_request_approvals"
+        ],
+        "operationId": "getApiV4ProjectsIdMergeRequestsMergeRequestIidApprovals"
+      }
+    },
+    "/api/v4/projects/{id}/repository/commits/{sha}": {
+      "get": {
+        "summary": "Retrieve a commit",
+        "description": "Retrieves a specified commit identified by the commit hash or name of a branch or tag.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "sha",
+            "description": "A commit sha, or the name of a branch or tag",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "stats",
+            "description": "Include commit stats",
+            "type": "boolean",
+            "default": true,
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retrieve a commit"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "commits"
+        ],
+        "operationId": "getApiV4ProjectsIdRepositoryCommitsSha"
+      }
+    },
+    "/api/v4/projects/{id}/repository/branches/{branch}": {
+      "delete": {
+        "summary": "Delete a repository branch",
+        "description": "Deletes a specified branch from the repository.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "branch",
+            "description": "The name of the branch",
+            "type": "string",
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Delete a repository branch"
+          },
+          "404": {
+            "description": "Branch Not Found"
+          }
+        },
+        "tags": [
+          "branches"
+        ],
+        "operationId": "deleteApiV4ProjectsIdRepositoryBranchesBranch"
+      }
+    },
+    "/api/v4/projects/{id}/statuses/{sha}": {
+      "post": {
+        "summary": "Create or update a commit pipeline status",
+        "description": "Creates or updates the status of a commit represented by a job in an `external` stage. If the commit is associated with a merge request, target the commit in the merge request source branch.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "ID or URL-encoded path of the project.",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "sha",
+            "description": "The commit hash",
+            "type": "string",
+            "required": true,
+            "example": "18f3e63d05582537db6d183d9d557be09e1f90c8"
+          },
+          {
+            "name": "postApiV4ProjectsIdStatusesSha",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/postApiV4ProjectsIdStatusesSha"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Create or update a commit pipeline status"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Another update to this commit status is in progress"
+          }
+        },
+        "tags": [
+          "commit_statuses"
+        ],
+        "operationId": "postApiV4ProjectsIdStatusesSha"
+      }
+    },
+    "/api/v4/projects/{id}/issues": {
+      "get": {
+        "summary": "List all project issues",
+        "description": "Lists all issues for a specified project. If the project is private, you need to provide credentials to authorize. In most cases, you should authenticate with a personal access token.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "with_labels_details",
+            "description": "Return titles of labels and other details",
+            "type": "boolean",
+            "default": false,
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "description": "Return opened, closed, or all issues",
+            "type": "string",
+            "default": "all",
+            "enum": [
+              "opened",
+              "closed",
+              "all"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "closed_by_id",
+            "description": "Return issues which were closed by the user with the given ID.",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "order_by",
+            "description": "Return issues ordered by `created_at`, `due_date`, `label_priority`, `milestone_due`, `popularity`, `priority`, `relative_position`, `title`, or `updated_at` fields.",
+            "type": "string",
+            "default": "created_at",
+            "enum": [
+              "created_at",
+              "due_date",
+              "label_priority",
+              "milestone_due",
+              "popularity",
+              "priority",
+              "relative_position",
+              "title",
+              "updated_at",
+              "weight"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "description": "Return issues sorted in `asc` or `desc` order.",
+            "type": "string",
+            "default": "desc",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "due_date",
+            "description": "Return issues that have no due date (`0`), or whose due date is this week, this month, between two weeks ago and next month, or which are overdue. Accepts: `overdue`, `week`, `month`, `next_month_and_previous_two_weeks`, `0`",
+            "type": "string",
+            "enum": [
+              "0",
+              "any",
+              "today",
+              "tomorrow",
+              "overdue",
+              "week",
+              "month",
+              "next_month_and_previous_two_weeks",
+              ""
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "issue_type",
+            "description": "The type of the issue. Accepts: issue, incident, test_case, requirement, task, ticket",
+            "type": "string",
+            "enum": [
+              "issue",
+              "incident",
+              "test_case",
+              "requirement",
+              "task",
+              "ticket"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "labels",
+            "description": "Comma-separated list of label names",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "milestone",
+            "description": "Milestone title",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "milestone_id",
+            "description": "Return issues assigned to milestones with the specified timebox value (\"Any\", \"None\", \"Upcoming\" or \"Started\")",
+            "type": "string",
+            "enum": [
+              "Any",
+              "None",
+              "Upcoming",
+              "Started"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "iids",
+            "description": "The IID array of issues",
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "description": "Search issues for text present in the title, description, or any combination of these",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "in",
+            "description": "`title`, `description`, or a string joining them with comma",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "author_id",
+            "description": "Return issues which are authored by the user with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "author_username",
+            "description": "Return issues which are authored by the user with the given username",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "assignee_id",
+            "description": "Return issues which are assigned to the user with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "assignee_username",
+            "description": "Return issues which are assigned to the user with the given username",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "created_after",
+            "description": "Return issues created after the specified time",
+            "type": "string",
+            "format": "date-time",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "created_before",
+            "description": "Return issues created before the specified time",
+            "type": "string",
+            "format": "date-time",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "description": "Return issues updated after the specified time",
+            "type": "string",
+            "format": "date-time",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "updated_before",
+            "description": "Return issues updated before the specified time",
+            "type": "string",
+            "format": "date-time",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[labels]",
+            "description": "Comma-separated list of label names",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[milestone]",
+            "description": "Milestone title",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[milestone_id]",
+            "description": "Return issues assigned to milestones without the specified timebox value (\"Any\", \"None\", \"Upcoming\" or \"Started\")",
+            "type": "string",
+            "enum": [
+              "Any",
+              "None",
+              "Upcoming",
+              "Started"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[iids]",
+            "description": "The IID array of issues",
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[author_id]",
+            "description": "Return issues which are not authored by the user with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[author_username]",
+            "description": "Return issues which are not authored by the user with the given username",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[assignee_id]",
+            "description": "Return issues which are not assigned to the user with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[assignee_username]",
+            "description": "Return issues which are not assigned to the user with the given username",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[weight]",
+            "description": "Return issues without the specified weight",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[iteration_id]",
+            "description": "Return issues which are not assigned to the iteration with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "not[iteration_title]",
+            "description": "Return issues which are not assigned to the iteration with the given title",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "Return issues for the given scope: `created_by_me`, `assigned_to_me` or `all`",
+            "type": "string",
+            "enum": [
+              "created-by-me",
+              "assigned-to-me",
+              "created_by_me",
+              "assigned_to_me",
+              "all"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "my_reaction_emoji",
+            "description": "Return issues reacted by the authenticated user by the given emoji",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "confidential",
+            "description": "Filter confidential or public issues",
+            "type": "boolean",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "weight",
+            "description": "The weight of the issue",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "epic_id",
+            "description": "The ID of an epic associated with the issues",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "health_status",
+            "description": "The health status of the issue. Must be one of: on_track, needs_attention, at_risk, none, any",
+            "type": "string",
+            "enum": [
+              "on_track",
+              "needs_attention",
+              "at_risk",
+              "none",
+              "any"
+            ],
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "iteration_id",
+            "description": "Return issues which are assigned to the iteration with the given ID",
+            "type": "integer",
+            "format": "int32",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "iteration_title",
+            "description": "Return issues which are assigned to the iteration with the given title",
+            "type": "string",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "description": "Current page number",
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "required": false,
+            "example": 1
+          },
+          {
+            "in": "query",
+            "name": "per_page",
+            "description": "Number of items per page",
+            "type": "integer",
+            "format": "int32",
+            "default": 20,
+            "required": false,
+            "example": 20
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "description": "Cursor for obtaining the next set of records",
+            "type": "string",
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List all project issues"
+          }
+        },
+        "tags": [
+          "projects"
+        ],
+        "operationId": "getApiV4ProjectsIdIssues"
+      },
+      "post": {
+        "summary": "Create an issue",
+        "description": "Creates an issue for a specified project.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "postApiV4ProjectsIdIssues",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/postApiV4ProjectsIdIssues"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Create an issue"
+          }
+        },
+        "tags": [
+          "projects"
+        ],
+        "operationId": "postApiV4ProjectsIdIssues"
+      }
+    },
+    "/api/v4/projects/{id}/issues/{issue_iid}": {
+      "put": {
+        "summary": "Update an issue",
+        "description": "Updates a specified issue for a project. This request is also used to close or reopen an issue using the `state_event` parameter. At least one of the following parameters is required for the request to be successful: `assignee_id`, `assignee_ids`, `confidential`, `created_at`, `description`, `discussion_locked`, `due_date`, `issue_type`, `labels`, `milestone_id`, `state_event`, `title`.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The ID or URL-encoded path of the project",
+            "type": "string",
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "issue_iid",
+            "description": "The internal ID of a project issue",
+            "type": "integer",
+            "format": "int32",
+            "required": true
+          },
+          {
+            "name": "putApiV4ProjectsIdIssuesIssueIid",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/putApiV4ProjectsIdIssuesIssueIid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Update an issue"
+          }
+        },
+        "tags": [
+          "projects"
+        ],
+        "operationId": "putApiV4ProjectsIdIssuesIssueIid"
+      }
+    },
+    "/api/v4/projects/{id}/pipelines": {
+      "get": {
+        "summary": "List all project pipelines",
+        "description": "Lists all pipelines in a project. By default, child pipelines are not included in the results. To return child pipelines, set `source` to `parent_pipeline`.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The project ID or URL-encoded path",
+            "type": "string",
+            "required": true,
+            "example": "11"
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "description": "Current page number",
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "required": false,
+            "example": 1
+          },
+          {
+            "in": "query",
+            "name": "per_page",
+            "description": "Number of items per page",
+            "type": "integer",
+            "format": "int32",
+            "default": 20,
+            "required": false,
+            "example": 20
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "The scope of pipelines",
+            "type": "string",
+            "enum": [
+              "running",
+              "pending",
+              "finished",
+              "branches",
+              "tags"
+            ],
+            "required": false,
+            "example": "pending"
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "description": "The status of pipelines",
+            "type": "string",
+            "enum": [
+              "created",
+              "waiting_for_resource",
+              "preparing",
+              "waiting_for_callback",
+              "pending",
+              "running",
+              "success",
+              "failed",
+              "canceling",
+              "canceled",
+              "skipped",
+              "manual",
+              "scheduled"
+            ],
+            "required": false,
+            "example": "pending"
+          },
+          {
+            "in": "query",
+            "name": "ref",
+            "description": "The ref of pipelines",
+            "type": "string",
+            "required": false,
+            "example": "develop"
+          },
+          {
+            "in": "query",
+            "name": "sha",
+            "description": "The sha of pipelines",
+            "type": "string",
+            "required": false,
+            "example": "a91957a858320c0e17f3a0eca7cfacbff50ea29a"
+          },
+          {
+            "in": "query",
+            "name": "yaml_errors",
+            "description": "Returns pipelines with invalid configurations",
+            "type": "boolean",
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "username",
+            "description": "The username of the user who triggered pipelines",
+            "type": "string",
+            "required": false,
+            "example": "root"
+          },
+          {
+            "in": "query",
+            "name": "updated_before",
+            "description": "Return pipelines updated before the specified datetime. Format: ISO 8601 YYYY-MM-DDTHH:MM:SSZ",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2015-12-24T15:51:21.880Z"
+          },
+          {
+            "in": "query",
+            "name": "updated_after",
+            "description": "Return pipelines updated after the specified datetime. Format: ISO 8601 YYYY-MM-DDTHH:MM:SSZ",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2015-12-24T15:51:21.880Z"
+          },
+          {
+            "in": "query",
+            "name": "created_before",
+            "description": "Return pipelines created before the specified datetime. Format: ISO 8601 YYYY-MM-DDTHH:MM:SSZ",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2015-12-24T15:51:21.880Z"
+          },
+          {
+            "in": "query",
+            "name": "created_after",
+            "description": "Return pipelines created after the specified datetime. Format: ISO 8601 YYYY-MM-DDTHH:MM:SSZ",
+            "type": "string",
+            "format": "date-time",
+            "required": false,
+            "example": "2015-12-24T15:51:21.880Z"
+          },
+          {
+            "in": "query",
+            "name": "order_by",
+            "description": "Order pipelines",
+            "type": "string",
+            "default": "id",
+            "enum": [
+              "id",
+              "status",
+              "ref",
+              "updated_at",
+              "user_id"
+            ],
+            "required": false,
+            "example": "status"
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "description": "Sort pipelines",
+            "type": "string",
+            "default": "desc",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "required": false,
+            "example": "asc"
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "description": "The source of pipelines",
+            "type": "string",
+            "enum": [
+              "unknown",
+              "push",
+              "web",
+              "trigger",
+              "schedule",
+              "api",
+              "external",
+              "pipeline",
+              "chat",
+              "webide",
+              "merge_request_event",
+              "external_pull_request_event",
+              "parent_pipeline",
+              "ondemand_dast_scan",
+              "ondemand_dast_validation",
+              "security_orchestration_policy",
+              "container_registry_push",
+              "duo_workflow",
+              "pipeline_execution_policy_schedule",
+              "dependency_management_security_update"
+            ],
+            "required": false,
+            "example": "push"
+          },
+          {
+            "in": "query",
+            "name": "name",
+            "description": "Filter pipelines by name",
+            "type": "string",
+            "required": false,
+            "example": "Build pipeline"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List all project pipelines"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          }
+        },
+        "tags": [
+          "pipelines"
+        ],
+        "operationId": "getApiV4ProjectsIdPipelines"
+      }
+    },
+    "/api/v4/projects/{id}/pipelines/{pipeline_id}/jobs": {
+      "get": {
+        "summary": "List all jobs by pipeline",
+        "description": "Lists all jobs for a specified pipeline.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The project ID or URL-encoded path",
+            "type": "string",
+            "required": true,
+            "example": "11"
+          },
+          {
+            "in": "path",
+            "name": "pipeline_id",
+            "description": "The pipeline ID",
+            "type": "integer",
+            "format": "int32",
+            "required": true,
+            "example": 18
+          },
+          {
+            "in": "query",
+            "name": "include_retried",
+            "description": "Includes retried jobs",
+            "type": "boolean",
+            "default": false,
+            "required": false
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "The scope of builds to show",
+            "type": "string",
+            "enum": [
+              "created",
+              "waiting_for_resource",
+              "preparing",
+              "waiting_for_callback",
+              "pending",
+              "running",
+              "success",
+              "failed",
+              "canceling",
+              "canceled",
+              "skipped",
+              "manual",
+              "scheduled"
+            ],
+            "required": false,
+            "example": [
+              "pending",
+              "running"
+            ]
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "description": "Current page number",
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "required": false,
+            "example": 1
+          },
+          {
+            "in": "query",
+            "name": "per_page",
+            "description": "Number of items per page",
+            "type": "integer",
+            "format": "int32",
+            "default": 20,
+            "required": false,
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List all jobs by pipeline"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "pipelines"
+        ],
+        "operationId": "getApiV4ProjectsIdPipelinesPipelineIdJobs"
+      }
+    },
+    "/api/v4/projects/{id}/pipelines/{pipeline_id}/bridges": {
+      "get": {
+        "summary": "List all bridge jobs by pipeline",
+        "description": "Deprecated in GitLab 19.2. Use trigger_jobs endpoint instead.",
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The project ID or URL-encoded path",
+            "type": "string",
+            "required": true,
+            "example": "11"
+          },
+          {
+            "in": "path",
+            "name": "pipeline_id",
+            "description": "The pipeline ID",
+            "type": "integer",
+            "format": "int32",
+            "required": true,
+            "example": 18
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "description": "The scope of builds to show",
+            "type": "string",
+            "enum": [
+              "created",
+              "waiting_for_resource",
+              "preparing",
+              "waiting_for_callback",
+              "pending",
+              "running",
+              "success",
+              "failed",
+              "canceling",
+              "canceled",
+              "skipped",
+              "manual",
+              "scheduled"
+            ],
+            "required": false,
+            "example": [
+              "pending",
+              "running"
+            ]
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "description": "Current page number",
+            "type": "integer",
+            "format": "int32",
+            "default": 1,
+            "required": false,
+            "example": 1
+          },
+          {
+            "in": "query",
+            "name": "per_page",
+            "description": "Number of items per page",
+            "type": "integer",
+            "format": "int32",
+            "default": 20,
+            "required": false,
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List all bridge jobs by pipeline"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "pipelines"
+        ],
+        "operationId": "getApiV4ProjectsIdPipelinesPipelineIdBridges",
+        "deprecated": true
+      }
+    },
+    "/api/v4/projects/{id}/pipeline": {
+      "post": {
+        "summary": "Create a pipeline",
+        "description": "Creates a pipeline in the specified project.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The project ID or URL-encoded path",
+            "type": "string",
+            "required": true,
+            "example": "11"
+          },
+          {
+            "name": "postApiV4ProjectsIdPipeline",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/postApiV4ProjectsIdPipeline"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Create a pipeline"
+          },
+          "400": {
+            "description": "Bad request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "pipelines"
+        ],
+        "operationId": "postApiV4ProjectsIdPipeline"
+      }
+    },
+    "/api/v4/projects/{id}/pipelines/{pipeline_id}/cancel": {
+      "post": {
+        "summary": "Cancel all jobs for a pipeline",
+        "description": "Cancels all jobs in a specified pipeline.",
+        "produces": [
+          "application/json"
+        ],
+        "consumes": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "description": "The project ID or URL-encoded path",
+            "type": "string",
+            "required": true,
+            "example": "11"
+          },
+          {
+            "in": "path",
+            "name": "pipeline_id",
+            "description": "The pipeline ID",
+            "type": "integer",
+            "format": "int32",
+            "required": true,
+            "example": 18
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Cancel all jobs for a pipeline"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "pipelines"
+        ],
+        "operationId": "postApiV4ProjectsIdPipelinesPipelineIdCancel"
+      }
+    }
+  },
+  "definitions": {
+    "putApiV4ProjectsIdMergeRequestsMergeRequestIid": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "The title of the merge request."
+        },
+        "target_branch": {
+          "type": "string",
+          "description": "The target branch."
+        },
+        "state_event": {
+          "type": "string",
+          "description": "New state (close/reopen).",
+          "enum": [
+            "close",
+            "reopen"
+          ]
+        },
+        "discussion_locked": {
+          "type": "boolean",
+          "description": "Flag indicating if the merge request\u2019s discussion is locked. If the discussion is locked only project members can add, edit or resolve comments."
+        },
+        "assignee_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Assignee user ID."
+        },
+        "assignee_ids": {
+          "type": "array",
+          "description": "The IDs of the users to assign the merge request to, as a comma-separated list. Set to 0 or provide an empty value to unassign all assignees.",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "reviewer_ids": {
+          "type": "array",
+          "description": "The IDs of the users to review the merge request, as a comma-separated list. Set to 0 or provide an empty value to unassign all reviewers.",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "description": {
+          "type": "string",
+          "description": "Description of the merge request. Limited to 1,048,576 characters."
+        },
+        "labels": {
+          "type": "array",
+          "description": "Comma-separated label names for a merge request. Set to an empty string to unassign all labels.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "add_labels": {
+          "type": "array",
+          "description": "Comma-separated label names to add to a merge request.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_labels": {
+          "type": "array",
+          "description": "Comma-separated label names to remove from a merge request.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "milestone_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The global ID of a milestone to assign the merge request to."
+        },
+        "milestone": {
+          "type": "string",
+          "description": "The title of a project or ancestor-group milestone to assign the merge request to. Mutually exclusive with `milestone_id`."
+        },
+        "remove_source_branch": {
+          "type": "boolean",
+          "description": "Flag indicating if a merge request should remove the source branch when merging."
+        },
+        "allow_collaboration": {
+          "type": "boolean",
+          "description": "Allow commits from members who can merge to the target branch."
+        },
+        "allow_maintainer_to_push": {
+          "type": "boolean",
+          "description": "[deprecated] See allow_collaboration"
+        },
+        "squash": {
+          "type": "boolean",
+          "description": "Squash commits into a single commit when merging."
+        },
+        "merge_after": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Date after which the merge request can be merged."
+        },
+        "approvals_before_merge": {
+          "type": "integer",
+          "format": "int32",
+          "description": "Number of approvals required before this can be merged"
+        }
+      },
+      "description": "Update a merge request"
+    },
+    "postApiV4ProjectsIdStatusesSha": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "description": "The state of the status",
+          "enum": [
+            "pending",
+            "running",
+            "success",
+            "failed",
+            "canceled",
+            "skipped"
+          ],
+          "example": "pending"
+        },
+        "ref": {
+          "type": "string",
+          "description": "The ref",
+          "example": "develop"
+        },
+        "target_url": {
+          "type": "string",
+          "description": "The target URL to associate with this status",
+          "example": "https://gitlab.example.com/janedoe/gitlab-foss/builds/91"
+        },
+        "description": {
+          "type": "string",
+          "description": "A short description of the status"
+        },
+        "name": {
+          "type": "string",
+          "description": "A string label to differentiate this status from the status of other systems",
+          "default": "default",
+          "example": "coverage"
+        },
+        "context": {
+          "type": "string",
+          "description": "A string label to differentiate this status from the status of other systems",
+          "default": "default",
+          "example": "coverage"
+        },
+        "coverage": {
+          "type": "number",
+          "format": "float",
+          "description": "The total code coverage",
+          "example": 100.0
+        },
+        "pipeline_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "An existing pipeline ID, when multiple pipelines on the same commit SHA have been triggered"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "description": "Create or update a commit pipeline status"
+    },
+    "postApiV4ProjectsIdIssues": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "The title of an issue"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Date time when the issue was created. Available only for admins and project owners."
+        },
+        "merge_request_to_resolve_discussions_of": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The IID of a merge request for which to resolve discussions"
+        },
+        "discussion_to_resolve": {
+          "type": "string",
+          "description": "The ID of a discussion to resolve, also pass `merge_request_to_resolve_discussions_of`"
+        },
+        "iid": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The internal ID of a project issue. Available only for admins and project owners."
+        },
+        "description": {
+          "type": "string",
+          "description": "The description of an issue"
+        },
+        "assignee_ids": {
+          "type": "array",
+          "description": "The array of user IDs to assign issue",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "assignee_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "[Deprecated] The ID of a user to assign issue"
+        },
+        "milestone_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The ID of a milestone to assign issue"
+        },
+        "milestone": {
+          "type": "string",
+          "description": "The title of a project or ancestor-group milestone to assign the issue to. Mutually exclusive with `milestone_id`."
+        },
+        "labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "add_labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "due_date": {
+          "type": "string",
+          "description": "Date string in the format YEAR-MONTH-DAY"
+        },
+        "start_date": {
+          "type": "string",
+          "description": "Date string in the format YEAR-MONTH-DAY"
+        },
+        "confidential": {
+          "type": "boolean",
+          "description": "Boolean parameter if the issue should be confidential"
+        },
+        "discussion_locked": {
+          "type": "boolean",
+          "description": " Boolean parameter indicating if the issue's discussion is locked"
+        },
+        "issue_type": {
+          "type": "string",
+          "description": "The type of the issue. Accepts: issue, incident, test_case, requirement, task, ticket",
+          "enum": [
+            "issue",
+            "incident",
+            "test_case",
+            "requirement",
+            "task",
+            "ticket"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "description": "The severity of the issue. Only applies to incidents. Accepts: unknown, low, medium, high, critical",
+          "enum": [
+            "unknown",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "weight": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The weight of the issue"
+        },
+        "epic_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The ID of an epic to associate the issue with"
+        },
+        "epic_iid": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The IID of an epic to associate the issue with (deprecated)"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "description": "Create an issue"
+    },
+    "putApiV4ProjectsIdIssuesIssueIid": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "The title of an issue"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Date time when the issue was updated. Available only for admins and project owners."
+        },
+        "state_event": {
+          "type": "string",
+          "description": "State of the issue",
+          "enum": [
+            "reopen",
+            "close"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "description": "The description of an issue"
+        },
+        "assignee_ids": {
+          "type": "array",
+          "description": "The array of user IDs to assign issue",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "assignee_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "[Deprecated] The ID of a user to assign issue"
+        },
+        "milestone_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The ID of a milestone to assign issue"
+        },
+        "milestone": {
+          "type": "string",
+          "description": "The title of a project or ancestor-group milestone to assign the issue to. Mutually exclusive with `milestone_id`."
+        },
+        "labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "add_labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "remove_labels": {
+          "type": "array",
+          "description": "Comma-separated list of label names",
+          "items": {
+            "type": "string"
+          }
+        },
+        "due_date": {
+          "type": "string",
+          "description": "Date string in the format YEAR-MONTH-DAY"
+        },
+        "start_date": {
+          "type": "string",
+          "description": "Date string in the format YEAR-MONTH-DAY"
+        },
+        "confidential": {
+          "type": "boolean",
+          "description": "Boolean parameter if the issue should be confidential"
+        },
+        "discussion_locked": {
+          "type": "boolean",
+          "description": " Boolean parameter indicating if the issue's discussion is locked"
+        },
+        "issue_type": {
+          "type": "string",
+          "description": "The type of the issue. Accepts: issue, incident, test_case, requirement, task, ticket",
+          "enum": [
+            "issue",
+            "incident",
+            "test_case",
+            "requirement",
+            "task",
+            "ticket"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "description": "The severity of the issue. Only applies to incidents. Accepts: unknown, low, medium, high, critical",
+          "enum": [
+            "unknown",
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "weight": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The weight of the issue"
+        },
+        "epic_id": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The ID of an epic to associate the issue with"
+        },
+        "epic_iid": {
+          "type": "integer",
+          "format": "int32",
+          "description": "The IID of an epic to associate the issue with (deprecated)"
+        },
+        "created_at": {
+          "type": "string"
+        }
+      },
+      "description": "Update an issue"
+    },
+    "postApiV4ProjectsIdPipeline": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "description": "Reference",
+          "example": "develop"
+        },
+        "variables": {
+          "type": "array",
+          "description": "Array of variables available in the pipeline",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "The key of the variable",
+                "example": "UPLOAD_TO_S3"
+              },
+              "value": {
+                "type": "string",
+                "description": "The value of the variable",
+                "example": "true"
+              },
+              "variable_type": {
+                "type": "string",
+                "description": "The type of variable, must be one of env_var or file. Defaults to env_var",
+                "enum": [
+                  "env_var",
+                  "file"
+                ],
+                "default": "env_var"
+              }
+            }
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "description": "The list of inputs to be used to create the pipeline."
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "description": "Create a pipeline"
+    }
+  }
+}
