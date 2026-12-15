@@ -336,6 +336,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    label = "merge-when-green"
    max_batch = 8
    merge_method = "squash"          # or "merge"
+   keep_tested = false              # allow a batch to finish after a member is pushed
 
    [admission]
    required_checks = ["PR checks"]  # quick checks that must pass before a pull request is batched
@@ -369,6 +370,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 `merge_method = "squash"` puts one commit per pull request on main, and `mq` closes each pull
 request with a link to its commit. `merge_method = "merge"` puts one merge commit per pull
 request on main, and GitHub marks each one merged.
+
+Set `keep_tested = true` for queues where automation frequently pushes to labeled pull
+requests. A batch keeps the member heads it started with. If it lands, the newer head stays
+labeled and is eligible for the next batch once its own required checks pass. Only the tested
+head can be excluded for a culprit verdict. Unlabeling a member still drops the batch, and
+the existing rules for changes to main still apply. The default is `false`, which rebuilds
+the batch on a member push so a superseded head does not land.
 
 Tokens come from the environment (`MQ_FORGE_TOKEN`, `MQ_PUSH_TOKEN` and the standard AWS
 variables), never from the file. [DESIGN.md](DESIGN.md) has every setting and the test report

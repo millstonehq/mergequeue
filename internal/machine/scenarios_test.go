@@ -2,6 +2,7 @@ package machine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ type tick struct {
 	verdict  *Verdict
 	wait     time.Duration // added before this tick; default one minute
 	lands    bool          // the previous fast-forward moved main
+	unlabel  int           // this PR loses the queue label before this tick
 	push     int           // this PR pushed a new head before this tick
 	mainMove bool          // a person pushed to main before this tick
 	botAfter bool          // a bot committed on top of the landed fast-forward before this tick
@@ -32,6 +34,10 @@ type scenario struct {
 	phases string // phases after each tick
 	merged bool
 	out    map[int]string // excluded PRs and the start of the reason
+
+	keepTested bool
+	members    []Member       // expected members at the final tick, when specified
+	outHeads   map[int]string // expected heads of specific exclusions
 }
 
 var passed, failed = RunPassed, RunFailed
@@ -90,6 +96,28 @@ var scenarios = []scenario{
 		merged: true, out: map[int]string{2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, push: 1}, {}}},
 
+	{name: "keep tested heads through every phase", keepTested: true,
+		phases: "building testing replaying replaying publishing publishing",
+		ticks: []tick{{}, {push: 1, build: built()}, {push: 1, runs: failed},
+			{push: 2, replay: RunRunning}, {verdict: &Verdict{Kind: VerdictMerge}}, {push: 2}},
+		members: []Member{{1, "a"}, {2, "b"}}},
+	{name: "keep tested still drops an unlabeled member", keepTested: true, phases: "building testing idle",
+		ticks: []tick{{}, {build: built()}, {push: 1, unlabel: 2}}},
+	{name: "keep tested still drops when main moves", keepTested: true, phases: "building testing idle",
+		ticks: []tick{{}, {build: built()}, {push: 1, mainMove: true}}},
+	{name: "keep tested lands the batch and starts a batch for the newer head", keepTested: true,
+		phases: "building testing publishing idle building", merged: true,
+		out: map[int]string{2: "merged"}, members: []Member{{1, "a'"}, {3, "c"}},
+		ticks: []tick{{}, {build: built()}, {push: 1, runs: passed}, {lands: true}, {}}},
+	{name: "keep tested records a culprit at the tested head", keepTested: true,
+		phases: "building testing replaying idle", out: map[int]string{2: "broke"},
+		outHeads: map[int]string{2: "b"},
+		ticks:    []tick{{}, {build: built()}, {runs: failed}, {push: 2, verdict: &Verdict{Kind: VerdictCulprit, Culprit: 2}}}},
+	{name: "keep tested excludes only current tested heads on an undecided verdict", keepTested: true,
+		phases: "building testing replaying idle building", out: map[int]string{2: "the replay"},
+		outHeads: map[int]string{2: "b"}, members: []Member{{1, "a'"}, {3, "c"}},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {push: 1, verdict: &Verdict{Kind: VerdictUndecided}}, {}}},
+
 	// [ignore] paths
 	{name: "ignored-path commit on main during testing keeps the batch", phases: "building testing testing testing",
 		ticks: []tick{{}, {build: built()}, {pin: true, runs: RunRunning}, {runs: RunRunning}}},
@@ -140,6 +168,9 @@ func TestScenarios(t *testing.T) {
 				if tk.push != 0 {
 					changes[tk.push-1].Head += "'"
 				}
+				if tk.unlabel != 0 {
+					changes = slices.DeleteFunc(changes, func(c Change) bool { return c.ID == tk.unlabel })
+				}
 				obs := Observation{Now: now, Main: main, Changes: changes, Build: tk.build, Runs: tk.runs, Replay: tk.replay, Verdict: tk.verdict}
 				if tk.verdict != nil {
 					obs.Replay = RunPassed
@@ -156,7 +187,7 @@ func TestScenarios(t *testing.T) {
 					c.Base = main
 					obs.Candidate = c
 				}
-				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
+				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, KeepTested: sc.keepTested, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
 				phases = append(phases, string(rec.Phase))
 				if tk.noEffect && last.Kind != None {
 					t.Fatalf("effect %s, want none", last.Kind)
@@ -167,6 +198,14 @@ func TestScenarios(t *testing.T) {
 				}
 				if last.Kind == StartReplay && last.Head != "batch" {
 					t.Fatalf("replay started on %s, not the tested head", last.Head)
+				}
+			}
+			if sc.members != nil && !slices.Equal(rec.Members, sc.members) {
+				t.Errorf("members %v, want %v", rec.Members, sc.members)
+			}
+			for id, head := range sc.outHeads {
+				if got := rec.Excluded[id].Head; got != head {
+					t.Errorf("PR %d excluded at %q, want %q", id, got, head)
 				}
 			}
 			if got := strings.Join(phases, " "); got != sc.phases {

@@ -27,7 +27,7 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 
 	for _, c := range changes {
 		ex, now := next.Excluded[c.ID]
-		if _, before := prev.Excluded[c.ID]; !now || before {
+		if _, before := prev.Excluded[c.ID]; !now || before || ex.Head != c.Head {
 			continue
 		}
 		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
@@ -52,11 +52,11 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 	for _, c := range changes {
 		status := forge.Status{State: forge.StatusPending}
 		switch ex, out := next.Excluded[c.ID]; {
-		case out && ex.Reason == "merged":
+		case out && ex.Head == c.Head && ex.Reason == "merged":
 			continue
-		case out:
+		case out && ex.Head == c.Head:
 			status = forge.Status{State: forge.StatusFailure, Description: "Removed: " + ex.Reason}
-		case slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID }):
+		case slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && (!q.Config.KeepTested || m.Head == c.Head) }):
 			status.Description = fmt.Sprintf("In the batch (%s)", next.Phase)
 			if runs != nil {
 				status.URL = runs.URL
@@ -93,9 +93,9 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 		fmt.Fprintf(&b, "\nBatch: %s on %s.\n", strings.Join(ids, ", "), next.Base)
 	}
 	var out []string
-	for id, ex := range next.Excluded {
-		if ex.Reason != "merged" {
-			out = append(out, fmt.Sprintf("- #%d: %s", id, ex.Reason))
+	for _, c := range changes {
+		if ex, ok := next.Excluded[c.ID]; ok && ex.Head == c.Head && ex.Reason != "merged" {
+			out = append(out, fmt.Sprintf("- #%d: %s", c.ID, ex.Reason))
 		}
 	}
 	slices.Sort(out)

@@ -94,3 +94,28 @@ func TestLintConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepTested(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		want          bool
+	}{
+		{"absent", "", false},
+		{"disabled", "keep_tested = false\n", false},
+		{"enabled", "keep_tested = true\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := filepath.Join(t.TempDir(), "mergequeue.toml")
+			if err := os.WriteFile(name, []byte(tc.setting+strings.Replace(base, "%s", "squash", 1)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Machine.KeepTested != tc.want {
+				t.Fatalf("machine KeepTested = %v, want %v", c.Machine.KeepTested, tc.want)
+			}
+		})
+	}
+}

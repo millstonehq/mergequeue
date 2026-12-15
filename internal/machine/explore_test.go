@@ -50,6 +50,7 @@ type world struct {
 	labeledAt [prs]time.Time
 	merged    [prs]bool   // squash mode keeps merged PRs open and labeled: the worst case
 	published [prs]string // the head each PR was last published at
+	pushLimit int         // per PR limit for keep-tested walks; zero uses only the shared budget
 	pushes    int         // external events left of each kind
 	unlabels  int
 	relabels  int
@@ -175,14 +176,19 @@ func observations(w world) []Observation {
 }
 
 // externals lists every event outside the queue that may happen before the next tick.
-func externals(w world) []world {
+func externals(w world, keepTested bool) []world {
 	out := []world{w}
 	for i := range prs {
 		if w.pushes > 0 && w.labeled[i] {
 			n := w
 			n.pushes--
-			n.heads[i] += "'"
-			out = append(out, n)
+			if keepTested {
+				out = append(out, n) // the push leaves the head unchanged
+			}
+			if w.pushLimit == 0 || strings.Count(n.heads[i], "'") < w.pushLimit {
+				n.heads[i] += "'"
+				out = append(out, n)
+			}
 		}
 		if w.unlabels > 0 && w.labeled[i] {
 			n := w
@@ -230,7 +236,7 @@ func (g *graph) id(w world) (int32, bool) {
 	return id, true
 }
 
-func explore(t *testing.T, start world) *graph {
+func explore(t *testing.T, start world, config Config) *graph {
 	g := &graph{ids: map[string]int32{}}
 	first, _ := g.id(start)
 	queue := []int32{first}
@@ -240,8 +246,8 @@ func explore(t *testing.T, start world) *graph {
 		w := g.states[from]
 		seen := map[int32]bool{}
 		for _, obs := range observations(w) {
-			next, eff, reason := Step(w.rec, obs, cfg)
-			checkRecord(t, w, obs, next, eff, reason)
+			next, eff, reason := Step(w.rec, obs, config)
+			checkRecord(t, w, obs, next, eff, reason, config.KeepTested)
 			for _, jump := range []time.Duration{time.Minute, time.Hour} {
 				landings := []bool{false}
 				if eff.Kind == FastForward && w.main == eff.Base {
@@ -259,7 +265,7 @@ func explore(t *testing.T, start world) *graph {
 							n.merged[m.ID-1], n.published[m.ID-1] = true, m.Head
 						}
 					}
-					for _, e := range externals(n) {
+					for _, e := range externals(n, config.KeepTested) {
 						to, isNew := g.id(e)
 						if to == from && w.rec.Phase == Idle && reason == "idle" {
 							continue // the quiescent idle state
@@ -279,7 +285,7 @@ func explore(t *testing.T, start world) *graph {
 	return g
 }
 
-func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect, reason string) {
+func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect, reason string, keepTested bool) {
 	t.Helper()
 	fail := func(msg string) {
 		t.Fatalf("%s\nfrom %s\nobs runs=%q replay=%q verdict=%+v build=%+v\nnext %+v\neffect %+v (%s)",
@@ -323,6 +329,9 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 	if next.Candidate != nil && w.rec.Phase != Publishing {
 		fail("rebuild recorded on entering Publishing, before main was compared")
 	}
+	if w.rec.Phase != Idle && next.Phase != Idle && !slices.Equal(next.Members, w.rec.Members) {
+		fail("batch member heads rewritten")
+	}
 	if w.rec.Phase != Idle && w.rec.Phase != Building && next.Phase != Idle {
 		if next.Base != w.rec.Base || next.Head != w.rec.Head || next.Key != w.rec.Key || !slices.Equal(next.Commits, w.rec.Commits) {
 			fail("tested base, head, commits or key rewritten")
@@ -335,7 +344,13 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 	}
 	for id, ex := range next.Excluded {
 		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == ex.Head }) {
-			fail(fmt.Sprintf("exclusion of %d for a head that is not labeled", id))
+			culprit := keepTested && w.rec.Phase == Replaying && obs.Verdict != nil &&
+				obs.Verdict.Kind == VerdictCulprit && obs.Verdict.Culprit == id &&
+				slices.Contains(w.rec.Members, Member{ID: id, Head: ex.Head}) &&
+				slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id })
+			if !culprit {
+				fail(fmt.Sprintf("exclusion of %d for a head that is not labeled", id))
+			}
 		}
 	}
 }
@@ -391,17 +406,35 @@ func TestEveryPathEndsIdle(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			everyPathEndsIdle(t, c.budget, c.want)
+			everyPathEndsIdle(t, c.budget, c.want, cfg)
 		})
 	}
 }
 
-func everyPathEndsIdle(t *testing.T, budget world, want int) {
+func TestEveryPathEndsIdleKeepTested(t *testing.T) {
+	config := cfg
+	config.KeepTested = true
+	for _, c := range []struct {
+		name   string
+		budget world
+	}{
+		{"one push per PR", world{pushes: prs, pushLimit: 1}},
+		{"two pushes including the same PR", world{pushes: 2}},
+		{"one push with label and main changes", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}},
+		{"one push with an ignored main change", world{pushes: 1, mainMoves: 1, pins: 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			everyPathEndsIdle(t, c.budget, 0, config)
+		})
+	}
+}
+
+func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
 		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushes:    budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
-	g := explore(t, start)
+		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
+	g := explore(t, start, config)
 	if want != 0 && len(g.states) != want {
 		t.Errorf("%d states, want %d", len(g.states), want)
 	}
@@ -409,12 +442,19 @@ func everyPathEndsIdle(t *testing.T, budget world, want int) {
 
 	quiet := 0
 	for k, w := range g.states {
-		if w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins > 0 {
+		if !config.KeepTested && w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins > 0 {
 			continue
 		}
 		if len(g.edges[k]) == 0 {
-			if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, cfg)) != 0 {
+			if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, config)) != 0 {
 				t.Fatalf("stuck in %s", g.keys[k])
+			}
+			if config.KeepTested {
+				for _, c := range w.changes() {
+					if w.published[c.ID-1] != c.Head && w.rec.Excluded[c.ID].Head != c.Head {
+						t.Fatalf("PR %d at %s neither landed nor was excluded at that head: %s", c.ID, c.Head, w.key())
+					}
+				}
 			}
 			quiet++
 		}

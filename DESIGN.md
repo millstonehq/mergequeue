@@ -21,6 +21,7 @@ tests in the same commit as the code it checks is refused in review.
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken" |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
+| 10 | with `keep_tested`, a push keeps the original member head in the batch. After bounded pushes stop, each still-labeled PR's newest head lands or is excluded at that head | `TestEveryPathEndsIdleKeepTested` checks immutable batch members and terminal heads. The tick tests check that landing an old head or judging it the culprit keeps a newer head queued |
 
 ## State machine
 
@@ -29,13 +30,15 @@ returns the next record and at most one effect.
 
 ```
                 every phase except Idle, on any tick:
-                  main moved, or a member was pushed or unlabeled ─► Idle (rebuilt next tick)
+                  main moved, or a member was unlabeled ─► Idle (rebuilt next tick)
+                  a member's head changed ─► Idle, unless keep_tested is enabled
+                  with keep_tested, a pushed member stays in the batch at its original head
 
   Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
    ▲  └─ none: stays Idle            │ conflict on k,        │ failed               │ main is, or contains,
    │                                 │ or k already on main  │                      │ the batch head
-   │                                 │ ─► exclude k          ▼                      │ ─► exclude members
-   │                                 │                    Replaying                 │    as merged
+   │                                 │ ─► exclude k          ▼                      │ ─► exclude members still
+   │                                 │                    Replaying                 │    at tested heads as merged
    │                                 │ deadline              │ all rounds clear ────┘
    │                                 │ ─► undecided          │ culprit k ─► exclude k
    │                                 │                       │ no verdict, or names a change
@@ -48,8 +51,14 @@ returns the next record and at most one effect.
 An exclusion keeps a PR out of batches until it is pushed, relabeled, or leaves the labeled
 set. Each attempt at a batch has its own key, which includes the time it started, and every
 batch commit carries `mq-batch: <key>`. So a batch tried again gets new commits and new runs,
-and is never judged by an earlier attempt's results. Every way a batch ends either moves main or excludes at least one member, so the queue
-cannot test the same batch forever. A result that names no member of the batch is undecided.
+and is never judged by an earlier attempt's results. A result that names no member of the
+batch is undecided.
+
+With `keep_tested = true`, a culprit verdict records the head from the batch. Reporting acts
+on that exclusion only while the PR is observed at that head. If the PR has already moved,
+the next tick prunes the exclusion and considers the newer head for admission. Merging uses
+the same path as a push racing the fast-forward: the newer head stays labeled and eligible
+for a subsequent batch. An undecided result excludes only members still at their tested heads.
 
 `internal/machine/scenarios_test.go` drives `Step` through each scenario below and asserts the
 phases and the outcome.
@@ -71,13 +80,27 @@ phases and the outcome.
 | GitHub refuses the batch push or the fast-forward until the deadline | members excluded |
 | a person pushes to main, or an author pushes, mid-batch | nothing excluded; rebuilt |
 | an author pushes as the fast-forward lands | the tested change merged; the new commits batched again |
+| a member pushes during any active phase with `keep_tested` | batch continues with its original members and heads |
+| an author pushes before a pass with `keep_tested` | main gets the tested batch; the newer head stays queued |
+| replay blames a pushed member with `keep_tested` | exclusion records the tested head; its newer head stays queued |
+| replay is undecided with a push pending and `keep_tested` | only members still at their tested heads are excluded |
 
-`internal/machine/explore_test.go` walks every state reachable with three PRs, batches of two,
-one author push, unlabel, relabel and push to main by a person, and every CI, replay and GitHub
-result, including results that never arrive: 1,536,219 states. A second walk adds one commit at
-ignored paths and every rebuild result (accepted, rejected, malformed, built on an older main,
-never returned) and drops unlabel and relabel: 211,865 states. Both run on main, not in the PR
-check.
+The explorer walks three PRs in batches of at most two, with every modeled build, CI,
+replay and publication result, including results that never arrive. Enabled walks allow a push
+in every phase, a push that leaves the head unchanged, culprit verdicts after a push and
+undecided results with a newer head pending.
+
+| `keep_tested` | External events | States | Quiescent end states | Longest path (ticks) |
+|---|---|---:|---:|---:|
+| off | one push, unlabel, relabel and main move | 1,536,219 | 47,278 | 71 |
+| off | one push, main move and ignored-path commit | 211,865 | 25,422 | 66 |
+| on | up to one head change per PR, three push events total | 434,340 | 45,039 | 69 |
+| on | two pushes, including two from the same PR | 191,813 | 38,175 | 56 |
+| on | one push, unlabel, relabel and main move | 1,742,205 | 52,379 | 71 |
+| on | one push, main move and ignored-path commit | 224,008 | 26,736 | 66 |
+
+The ignored-path walks include accepted, rejected, malformed, stale and missing rebuild
+results. Run all walks with `go test -v ./internal/machine/ -run TestEveryPathEndsIdle -timeout 3h`.
 
 ## Verdict
 
@@ -246,6 +269,7 @@ base_branch = "main"
 label = "merge-when-green"
 max_batch = 8
 merge_method = "squash"          # or "merge"
+keep_tested = false              # allow a batch to finish after a member is pushed
 
 [admission]
 required_checks = ["PR checks"]  # a PR is ready when these passed on its head

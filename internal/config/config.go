@@ -21,6 +21,7 @@ type Config struct {
 	Label       string
 	MaxBatch    int               `toml:"max_batch"`
 	MergeMethod forge.MergeMethod `toml:"merge_method"`
+	KeepTested  bool              `toml:"keep_tested"`
 	Admission   struct {
 		RequiredChecks []string `toml:"required_checks"`
 	}
@@ -84,6 +85,7 @@ func (c *Config) validate() error {
 	}
 	c.IgnoreSet = set
 	c.Machine.MaxBatch = c.MaxBatch
+	c.Machine.KeepTested = c.KeepTested
 	for _, limit := range []struct {
 		name  string
 		value string
