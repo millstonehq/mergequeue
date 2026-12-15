@@ -230,7 +230,7 @@ func TestScenarios(t *testing.T) {
 }
 
 func TestJudge(t *testing.T) {
-	members := []Member{{1, "a"}, {2, "b"}, {3, "c"}}
+	members := []Member{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}}
 	r := func(results ...string) []map[string]TestResult {
 		var slots []map[string]TestResult
 		for _, s := range results {
@@ -259,7 +259,12 @@ func TestJudge(t *testing.T) {
 		{"job A flaky, job B broken by change 3", false, []string{"t0", "t1"}, r("PP", "PP", "PP", "PF"), Verdict{Kind: VerdictCulprit, Culprit: 3}},
 		{"main red and change 1 breaks another test", true, []string{"t0", "t1"}, r("FP", "FF", "FF", "FF"), Verdict{Kind: VerdictCulprit, Culprit: 1}},
 		{"earliest suspect wins", false, []string{"t0", "t1"}, r("PP", "PP", "FP", "FF"), Verdict{Kind: VerdictCulprit, Culprit: 2}},
-		{"fails then passes", false, []string{"t0"}, r("P", "F", "P", "F"), Verdict{Kind: VerdictUndecided}},
+		{"fails then passes", false, []string{"t0"}, r("P", "F", "P", "F"), Verdict{Kind: VerdictCulprit, Culprit: 3}},
+		{"early flake with passing tip", false, []string{"t0"}, r("P", "F", "P", "P"), Verdict{Kind: VerdictMerge}},
+		{"change 4 fixes change 2", false, []string{"t0"}, r("P", "P", "F", "F", "P"), Verdict{Kind: VerdictMerge}},
+		{"early flake then sustained failure", false, []string{"t0"}, r("P", "F", "P", "F", "F"), Verdict{Kind: VerdictCulprit, Culprit: 3}},
+		{"missing answer with passing tip", false, []string{"t0"}, r("P", "-", "P", "P"), Verdict{Kind: VerdictUndecided, Missing: true}},
+		{"unreliable main replay with passing tip", false, []string{"t0"}, r("F", "P", "P", "P"), Verdict{Kind: VerdictUndecided}},
 		{"absent at the tip", false, []string{"t0"}, r("P", "P", "P", "-"), Verdict{Kind: VerdictUndecided, Missing: true}},
 		{"a slot never reported", false, []string{"t0"}, append(r("P", "P", "F"), nil), Verdict{Kind: VerdictUndecided, Missing: true}},
 		{"no failing tests reported", false, nil, r("", "", "", ""), Verdict{Kind: VerdictUndecided, Missing: true}},
@@ -267,7 +272,7 @@ func TestJudge(t *testing.T) {
 		{"rerun broken everywhere, main green", false, []string{"t0", "t1"}, r("FF", "FF", "FF", "FF"), Verdict{Kind: VerdictUndecided}},
 	}
 	for _, c := range cases {
-		got := Judge(c.tests, c.slots, members, c.mainFailed)
+		got := Judge(c.tests, c.slots, members[:len(c.slots)-1], c.mainFailed)
 		if got.Kind != c.want.Kind || got.Culprit != c.want.Culprit || got.Missing != c.want.Missing {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}

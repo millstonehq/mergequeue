@@ -537,16 +537,13 @@ const (
 	NotFound TestResult = "not_found"
 )
 
-// Judge returns the verdict from the replay. tests are the failing test ids for the round; a job that reported no test ids is one id, the whole job. slots[k] holds
-// the results at main plus the first k members; a nil slot never reported. mainFailed says
-// whether main's own required runs failed.
+// Judge evaluates one failed job's replay. A job without failing test ids counts
+// as one test. Slot k is main plus the first k members. A nil slot never reported.
 //
-// Per test: failing at main means main already had the failure, and passing everywhere
-// means it is flaky; neither blames a member. A test not found before its first failure
-// does not fail there. A test not found at the tip makes the round undecided. A test failing at main while main's own runs
-// did not fail says the rerun is unreliable, so it is undecided. Otherwise the test must fail from its first
-// failing slot onward, and that slot's member is a suspect. The culprit is the earliest
-// suspect. An incomplete test cannot clear the round or hide a complete suspect.
+// A complete test must be present at the tip. A failure at main is reliable only
+// if main's own required runs failed, in which case no member is blamed.
+// Otherwise a passing tip clears the test. The earliest suspect across tests
+// wins, even if another test is missing an answer.
 func Judge(tests []string, slots []map[string]TestResult, members []Member, mainFailed bool) Verdict {
 	verdict := Verdict{Kind: VerdictUndecided, Tests: tests}
 	if len(tests) == 0 || len(slots) != len(members)+1 {
@@ -573,13 +570,14 @@ func Judge(tests []string, slots []map[string]TestResult, members []Member, main
 			}
 			continue
 		}
-		first := slices.IndexFunc(slots, func(s map[string]TestResult) bool { return s[test] == Fail })
-		if first < 0 {
+		first := len(slots) - 1
+		if slots[first][test] == Pass {
 			continue
 		}
-		if slices.ContainsFunc(slots[first:], func(slot map[string]TestResult) bool { return slot[test] != Fail }) {
-			invalid = true
-			continue
+		// Trace the final run of failures back to the member after the
+		// last slot where the test passed or did not exist.
+		for first > 1 && slots[first-1][test] == Fail {
+			first--
 		}
 		if first < culprit {
 			culprit = first

@@ -12,7 +12,7 @@ tests in the same commit as the code it checks is refused in review.
 
 | # | Guarantee | Enforced by |
 |---|---|---|
-| 1 | only a batch that passed required CI or cleared replay can publish. Push landing advances main to the tested tree outside ignored paths. API landing merges tested member heads in order and checks the final tree | `TestForgeHasNoMergeCall` pins the push capability. `TestEveryPathEndsIdle` checks Publishing entry and every push target. `TestRenamedIgnoredFileDrops` checks the rebuilt tree. `TestEveryPathEndsIdleAPI`, `TestAPILanding` and the API `merged` e2e check API ordering, recovery and the resulting tree |
+| 1 | only a batch that passed required CI or cleared replay can publish. Except for failures confirmed on main, every failing test passed at least once on the tree that lands. Push landing advances main to the tested tree outside ignored paths. API landing merges tested member heads in order and checks the final tree | `TestJudge` checks replay clearance. `TestForgeHasNoMergeCall` pins the push capability. `TestEveryPathEndsIdle` checks Publishing entry and every push target. `TestRenamedIgnoredFileDrops` checks the rebuilt tree. `TestEveryPathEndsIdleAPI`, `TestAPILanding` and the API `merged` e2e check API ordering, recovery and the resulting tree |
 | 2 | each batch ends and the queue becomes quiescent after external events stop | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check that the reachable state graph has no cycle and every end state is idle. `TestDeadlineOnFailedRead` checks expiry during a read outage |
 | 3 | no GitHub write is needed for the queue to leave any phase | removal is an exclusion in the record; deadline exits only change the record (`TestScenarios`, "GitHub refuses ...") |
 | 4 | reporting never stops progress | the reporter returns no error; `TestReportingFailuresDoNotStopTheQueue` runs a batch to merged with every reporting call failing |
@@ -130,16 +130,20 @@ results. Run all walks with `go test -v ./internal/machine/ -run TestEveryPathEn
 ## Verdict
 
 Each replay round reruns the failing tests of one failed required job at main and at each
-batch commit. A job that reported no test ids is one id: the whole job. `machine.Judge` decides, per
-test:
+batch commit. A job that reported no test ids is one id: the whole job. `machine.Judge` uses the
+first matching row for each test.
 
 | Results from main to the tip | Meaning |
 |---|---|
+| a result is missing, or the test is not found at the tip | undecided |
 | fails at main, and main's own required runs failed | main already had it; no change is blamed |
 | fails at main, and main's own required runs did not fail | the rerun is unreliable: undecided |
-| passes everywhere | flaky; no change is blamed |
-| passes or does not exist before commit k, then fails from k to the tip | change k is a suspect |
-| anything else, a missing result, or test not found at the tip | undecided |
+| passes at the tip | no change is blamed, even if the test failed at an earlier prefix |
+| fails at the tip | the member after the last slot where the test passed or did not exist is a suspect |
+
+A passing tip can mean an earlier failure was intermittent or a later change fixed it.
+It rules out a deterministic failure on the tree that lands, but an intermittent
+regression can also pass the rerun.
 
 The culprit is the earliest suspect in the round. A test with a missing answer
 cannot clear its job or hide a suspect identified by a complete test. The queue
