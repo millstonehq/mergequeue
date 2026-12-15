@@ -67,7 +67,7 @@ type workflow struct {
 type job struct {
 	id                                        string
 	timeout                                   jobTimeout
-	excludesBatch                             bool
+	excludesBatch, allowFailure               bool
 	replaySlot, finalReport                   bool
 	startReport, junit, rerunUsesIDs          bool
 	firstReportArgsUnknown, reportArgsUnknown bool
@@ -89,15 +89,9 @@ func CheckGitHubActions(root string, required []string, levels Levels) ([]Findin
 }
 
 func check(workflows []workflow, required []string, levels Levels) []Finding {
-	var findings []Finding
+	var findings findings
 	add := func(rule, location, message string) {
-		level := levels[rule]
-		if level == "" {
-			level = defaults[rule]
-		}
-		if level != Off {
-			findings = append(findings, Finding{rule, level, location, message})
-		}
+		findings.add(levels, rule, location, message)
 	}
 
 	var slots []struct {
@@ -141,18 +135,7 @@ func check(workflows []workflow, required []string, levels Levels) []Finding {
 					continue
 				}
 				location := w.file + ":" + j.id
-				if !j.finalReport {
-					add(reportAlways, location, "job needs a completion mq report step that runs after failure")
-				}
-				if !j.startReport && !j.firstReportArgsUnknown {
-					add(reportStart, location, "first step must run mq report --start with --rerun")
-				}
-				if !j.junit && !j.reportArgsUnknown {
-					add(junit, location, "completion mq report needs --junit")
-				}
-				if !j.rerunUsesIDs {
-					add(rerunIDs, location, "the --rerun command must reference $MQ_TEST_IDS_FILE")
-				}
+				findings.checkReports(levels, location, j)
 				if j.timeout.dynamic {
 					continue
 				}
@@ -181,4 +164,68 @@ func check(workflows []workflow, required []string, levels Levels) []Finding {
 		}
 	}
 	return findings
+}
+
+type findings []Finding
+
+func (f *findings) add(levels Levels, rule, location, message string) {
+	level := levels[rule]
+	if level == "" {
+		level = defaults[rule]
+	}
+	if level != Off {
+		*f = append(*f, Finding{rule, level, location, message})
+	}
+}
+
+func (f *findings) checkReports(levels Levels, location string, j job) {
+	if !j.finalReport {
+		f.add(levels, reportAlways, location, "job needs a completion mq report step that runs after failure")
+	}
+	if !j.startReport && !j.firstReportArgsUnknown {
+		f.add(levels, reportStart, location, "first step must run mq report --start with --rerun")
+	}
+	if !j.junit && !j.reportArgsUnknown {
+		f.add(levels, junit, location, "completion mq report needs --junit")
+	}
+	if !j.rerunUsesIDs {
+		f.add(levels, rerunIDs, location, "the --rerun command must reference $MQ_TEST_IDS_FILE")
+	}
+}
+
+type requiredGitLabJob struct {
+	name     string
+	names    []string
+	complete bool
+}
+
+type gitLabFacts struct {
+	jobs                   map[string]job
+	required               []requiredGitLabJob
+	replaySlot, replayName bool
+}
+
+func checkGitLabFacts(facts gitLabFacts, levels Levels) []Finding {
+	const file = ".gitlab-ci.yml"
+	var f findings
+	for _, required := range facts.required {
+		if !required.complete {
+			f.add(levels, batchTrigger, "mergequeue.toml", fmt.Sprintf("required job %q or one of its shards was not found", required.name))
+		}
+		for _, id := range required.names {
+			j := facts.jobs[id]
+			location := file + ":" + id
+			if j.allowFailure {
+				f.add(levels, batchTrigger, location, "required job must not allow failure")
+			}
+			f.checkReports(levels, location, j)
+		}
+	}
+	if !facts.replaySlot {
+		f.add(levels, replayFits, "CI workflows", "no replay job runs mq slot")
+	}
+	if !facts.replayName {
+		f.add(levels, replayFits, file, "workflow:name must use $MQ_REPLAY_NAME")
+	}
+	return f
 }

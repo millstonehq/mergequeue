@@ -16,49 +16,80 @@ import (
 var testIDsReference = regexp.MustCompile(`\$MQ_TEST_IDS_FILE\b|\$\{MQ_TEST_IDS_FILE\}`)
 
 func (r *actionsReader) readSteps(j *job, steps []*actionlint.Step) error {
-	var hasRerun, ignoresIDs bool
+	commands := jobCommands{job: j}
 	for index, step := range steps {
 		visit := func(script string, afterFailure bool) {
-			for _, args := range mqCommands(script) {
-				command, known := shellLiteral(args[0])
-				if !known {
-					continue
-				}
-				if command == "slot" {
-					j.replaySlot = true
-				}
-				if command != "report" {
-					continue
-				}
-				report, known := reportOptions(args[1:])
-				if report.rerun != "" {
-					hasRerun = true
-					ignoresIDs = ignoresIDs || !testIDsReference.MatchString(report.rerun)
-				}
-				j.reportArgsUnknown = j.reportArgsUnknown || !known
-				if index == 0 {
-					j.startReport = j.startReport || report.start && report.rerun != ""
-					j.firstReportArgsUnknown = j.firstReportArgsUnknown || !known
-				}
-				if !report.start {
-					j.finalReport = j.finalReport || afterFailure
-					j.junit = j.junit || report.junit != ""
-				}
-			}
+			commands.read(script, index == 0, afterFailure, false)
 		}
 		if err := r.visitStep(step, nil, nil, true, visit); err != nil {
 			return err
 		}
 	}
-	j.rerunUsesIDs = (hasRerun || j.reportArgsUnknown) && !ignoresIDs
+	commands.finish()
 	return nil
+}
+
+type jobCommands struct {
+	job                  *job
+	hasRerun, ignoresIDs bool
+}
+
+func (c *jobCommands) read(script string, first, afterFailure, gitLab bool) {
+	j := c.job
+	findCommands := mqCommands
+	if gitLab {
+		findCommands = shellMQCommands
+	}
+	for _, args := range findCommands(script) {
+		command, known := shellLiteral(args[0])
+		if !known {
+			continue
+		}
+		switch command {
+		case "slot":
+			j.replaySlot = true
+		case "report":
+			literal := shellLiteral
+			if gitLab {
+				literal = func(word *syntax.Word) (string, bool) { return gitLabReportLiteral(word, j.id) }
+			}
+			report, known, invalid := parseReportOptions(args[1:], literal)
+			if gitLab && (invalid || known && (report.job != j.id || report.start && (report.whole != "" || report.junit != "") ||
+				!report.start && (report.whole == "" || report.rerun != "" && report.junit == ""))) {
+				continue
+			}
+			if gitLab && !afterFailure && (!first || known && !report.start) {
+				continue
+			}
+			if report.rerun != "" && (!gitLab || !report.start) {
+				c.hasRerun = true
+				c.ignoresIDs = c.ignoresIDs || !testIDsReference.MatchString(report.rerun)
+			}
+			j.reportArgsUnknown = j.reportArgsUnknown || !known
+			if first {
+				j.startReport = j.startReport || report.start && report.rerun != ""
+				j.firstReportArgsUnknown = j.firstReportArgsUnknown || !known
+			}
+			if !report.start {
+				j.finalReport = j.finalReport || afterFailure
+				j.junit = j.junit || report.junit != ""
+			}
+		}
+	}
+}
+
+func (c *jobCommands) finish() {
+	c.job.rerunUsesIDs = (c.hasRerun || c.job.reportArgsUnknown) && !c.ignoresIDs
 }
 
 // Actions interpolates before the shell sees quoting, even inside single quotes.
 const runtimeExpression = "${__mq_runtime_expression}"
 
 func mqCommands(script string) [][]*syntax.Word {
-	script = interpolate(script, func(actionlint.ExprNode, string) string { return runtimeExpression })
+	return shellMQCommands(interpolate(script, func(actionlint.ExprNode, string) string { return runtimeExpression }))
+}
+
+func shellMQCommands(script string) [][]*syntax.Word {
 	// Keep complete commands from partial trees. Recovered words are unknown.
 	file, _ := syntax.NewParser(syntax.RecoverErrors(1)).Parse(strings.NewReader(script), "")
 	var commands [][]*syntax.Word
@@ -131,16 +162,21 @@ func shellLiteral(w *syntax.Word) (string, bool) {
 }
 
 type reportFlags struct {
-	start        bool
-	junit, rerun string
+	start                    bool
+	junit, rerun, job, whole string
 }
 
 func reportOptions(words []*syntax.Word) (reportFlags, bool) {
+	report, known, _ := parseReportOptions(words, shellLiteral)
+	return report, known
+}
+
+func parseReportOptions(words []*syntax.Word, literal func(*syntax.Word) (string, bool)) (reportFlags, bool, bool) {
 	args := make([]string, len(words))
 	for i, w := range words {
-		arg, ok := shellLiteral(w)
+		arg, ok := literal(w)
 		if !ok {
-			return reportFlags{}, false
+			return reportFlags{}, false, false
 		}
 		args[i] = arg
 	}
@@ -150,11 +186,11 @@ func reportOptions(words []*syntax.Word) (reportFlags, bool) {
 	flags.BoolVar(&report.start, "start", false, "")
 	flags.StringVar(&report.junit, "junit", "", "")
 	flags.StringVar(&report.rerun, "rerun", "", "")
-	for _, name := range []string{"job", "whole", "test-id"} {
-		flags.String(name, "", "")
-	}
+	flags.StringVar(&report.job, "job", "", "")
+	flags.StringVar(&report.whole, "whole", "", "")
+	flags.String("test-id", "", "")
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
-		return reportFlags{}, false
+		return reportFlags{}, false, true
 	}
-	return report, true
+	return report, true, false
 }

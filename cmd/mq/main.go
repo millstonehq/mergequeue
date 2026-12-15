@@ -39,7 +39,7 @@ const usage = `usage: mq <command>
                                       upload a required job's JUnit and rerun commands
   plan                                write the replay plan (reads MQ_HEAD, MQ_COMMITS, MQ_JOBS)
   slot <k>                            rerun the planned tests at commit k (reads MQ_HEAD)
-  lint                                check the local CI configuration mq needs
+  lint                                check the CI configuration mq needs
   version                             print the version
 
 --test-id: classname (classname::name, the default), file (file::name) or id (the testcase
@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return err
 	}
 	if args[0] == "lint" {
-		return runLint(args[1:], stdout, cfg)
+		return runLint(ctx, args[1:], stdout, cfg, getenv)
 	}
 	s, err := openStore(ctx, cfg)
 	if err != nil {

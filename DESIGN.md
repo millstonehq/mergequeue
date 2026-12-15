@@ -23,6 +23,18 @@ tests in the same commit as the code it checks is refused in review.
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
 | 10 | with `keep_tested`, a push keeps the original member head in the batch. After bounded pushes stop, each still-labeled PR's newest head lands or is excluded at that head | `TestEveryPathEndsIdleKeepTested` checks immutable batch members and terminal heads. The tick tests check that landing an old head or judging it the culprit keeps a newer head queued |
 
+## CI lint
+
+GitHub Actions and GitLab supply command and job facts to the rules in
+`internal/lint/lint.go`. The GitLab reader gets the static jobs and merged YAML from
+the project's CI Lint API at the base branch. Static jobs supply the resolved
+`before_script`, `script`, `after_script` and `allow_failure`. The merged YAML
+supplies the replay workflow name and any exit-code-specific failure allowances. Batch-push and API-replay selection depend
+on runtime pipeline context.
+
+`TestGitLabLintCommand` drives `mq lint` with GitLab configuration and a CI Lint
+response, and checks finding levels and command failure.
+
 ## State machine
 
 The queue's state is one record. `machine.Step(record, observation)` is a pure function that

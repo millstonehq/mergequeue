@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,11 +10,17 @@ import (
 	"github.com/millstonehq/mergequeue/internal/lint"
 )
 
-func runLint(args []string, out io.Writer, cfg config.Config) error {
+func runLint(ctx context.Context, args []string, out io.Writer, cfg config.Config, getenv func(string) string) error {
 	if len(args) != 0 {
 		return errors.New("usage: mq lint")
 	}
-	findings, err := lint.CheckGitHubActions(".", cfg.CI.Required, cfg.Lint)
+	var findings []lint.Finding
+	var err error
+	if cfg.Forge == "gitlab" {
+		findings, err = lint.CheckGitLab(ctx, cfg.BaseURL, cfg.Repository, cfg.BaseBranch, getenv("MQ_FORGE_TOKEN"), cfg.CI.Required, cfg.Lint)
+	} else {
+		findings, err = lint.CheckGitHubActions(".", cfg.CI.Required, cfg.Lint)
+	}
 	if err != nil {
 		return err
 	}

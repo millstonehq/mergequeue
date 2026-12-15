@@ -384,8 +384,8 @@ format.
 
 ### Check the CI configuration
 
-Run `mq lint` from the repository root. It reads `mergequeue.toml` and the GitHub
-Actions workflow files locally. Configure a rule with the optional `[lint]` table:
+Run `mq lint` from the repository root. It reads `mergequeue.toml` and checks your provider's
+CI configuration. Configure a rule with the optional `[lint]` table:
 
 ```toml
 [lint]
@@ -400,7 +400,7 @@ Use `off` to suppress a rule, `observe` to print findings without failing, or
 | `enforce` | `batch-trigger`, `no-state-ci`, `report-always`, `replay-fits` |
 | `observe` | `report-start`, `junit`, `rerun-reads-ids` |
 
-Lint checks commands in workflow steps and local composite actions. It skips a
+For GitHub Actions, lint reads the local workflow files and checks commands in workflow steps and local composite actions. It skips a
 required job only if its `if` condition is false on every batch push. For
 `needs.<job>.result`, lint uses `skipped` for excluded dependencies and treats
 other results as unknown. Runtime expressions can leave report flags or job
@@ -518,7 +518,30 @@ with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
   requires approval from someone other than the author, resolved discussions, no requested
   changes and no conflicts.
 
-`mq lint` checks GitHub Actions only.
+### Lint GitLab CI
+
+With `forge = "gitlab"`, `mq lint` uses `MQ_FORGE_TOKEN` to request the resolved configuration
+and static job list at `base_branch` from the [GitLab CI Lint API](https://docs.gitlab.com/api/lint/#validate-existing-cicd-configuration).
+The command checks the configuration on GitLab. Commit and push CI changes to the configured
+branch for them to appear in its findings.
+
+- `batch-trigger` checks that the required jobs exist, including any parallel shards, and
+  that their static configuration does not allow failure.
+- `report-always` looks for a completion `mq report` in `after_script`.
+  `report-start` checks for a start report with `--rerun` in the first script entry.
+  `junit` checks for a completion report with `--junit`, and `rerun-reads-ids` checks
+  whether the completion report's rerun command references `$MQ_TEST_IDS_FILE`.
+- `replay-fits` checks for an `mq slot` command and a `workflow:name` of `"$MQ_REPLAY_NAME"`.
+
+#### Not handled
+
+GitLab's CI Lint simulator supports push pipelines on existing refs and has no input for
+replay variables. Lint leaves `rules:`, `only:`, `except:` and `workflow:rules` unevaluated.
+Jobs with these filters stay in scope for the static checks. The selection portion of
+`batch-trigger` (required jobs on a batch push), `no-state-ci` (pipelines on `mq/state` and
+`mq/tmp-*`), and the API replay job selection and rule-level overrides are outside the
+static checks. The GitHub `replay-fits` timeout comparison uses `timeout-minutes`;
+GitLab runner and project timeouts are outside the static checks.
 
 ## Commands
 
@@ -527,7 +550,7 @@ with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
 | `mq tick` | anywhere | reads the host and the queue's record, takes the next step |
 | `mq tick --loop` | the tick job | ticks until the queue is empty, and starts a new tick job before this one times out |
 | `mq report` | the end of every required job | uploads the test reports and the job's rerun command |
-| `mq lint` | repository root | checks the local CI configuration mq needs |
+| `mq lint` | repository root | checks the CI configuration mq needs |
 | `mq plan` | the replay job | lists the failed tests and the batch commits |
 | `mq slot <k>` | the replay job, once per commit | reruns the failed tests at commit k |
 
