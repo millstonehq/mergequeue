@@ -39,7 +39,7 @@ const usage = `usage: mq <command>
   report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]
                                       upload a required job's JUnit and rerun commands
   plan                                write the replay plan (reads MQ_HEAD, MQ_COMMITS, MQ_JOBS)
-  slot <k>                            rerun the planned tests at commit k (reads MQ_HEAD)
+  slot <entry>                        rerun one planned job at one commit (reads MQ_HEAD)
   lint                                check the CI configuration mq needs
   version                             print the version
 
@@ -117,7 +117,7 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 		OrderReplayJobs: func(ctx context.Context, failed []ci.Job) ([]ci.Job, error) {
 			return replay.OrderJobs(ctx, s, failed)
 		},
-		ReadSlots: func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error) {
+		ReadSlots: func(ctx context.Context, head string) ([]machine.JobResults, error) {
 			return replay.ReadSlots(ctx, s, head)
 		},
 	}

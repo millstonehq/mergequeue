@@ -24,7 +24,7 @@ import (
 // plan is replays/<replay-id>/plan.json.
 type plan struct {
 	Head    string    `json:"head"`
-	Commits []string  `json:"commits"` // main, then one per member: slot k runs at Commits[k]
+	Commits []string  `json:"commits"` // main, then one per member
 	Tests   []string  `json:"tests"`   // union of every job's ids, sorted
 	Jobs    []planJob `json:"jobs"`
 }
@@ -44,11 +44,18 @@ type planJob struct {
 	TestID junit.Convention `json:"test_id,omitempty"`
 }
 
+func (j planJob) missing(results map[string]machine.TestResult) bool {
+	return slices.ContainsFunc(j.IDs, func(id string) bool { return !machine.Answered(results[id]) })
+}
+
+// Each job owns a consecutive block of entries, one per commit.
+func (p *plan) entry(job, commit int) int { return job*len(p.Commits) + commit }
+
 // JobID is the test id that stands for a whole failed job.
 func JobID(workflow, job string) string { return "job:" + workflow + "/" + job }
 
-// Plan is `mq plan`. It reads the failed job report, writes replays/<replay-id>/plan.json,
-// and prints a slots matrix for the commits still missing answers.
+// Plan is `mq plan`. It reads the failed job reports, writes replays/<replay-id>/plan.json,
+// and prints a slots matrix for the job and commit pairs still missing answers.
 //
 // Inputs come from --head, --commits (comma-separated) and --jobs (JSON array of ci.Job), or
 // from MQ_HEAD, MQ_COMMITS and MQ_JOBS, which keeps workflow inputs out of shell text.
@@ -61,7 +68,8 @@ func Plan(ctx context.Context, s store.Store, args []string, out io.Writer) erro
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return errors.New("usage: mq plan --head replay-id --commits sha,sha,... --jobs json")
 	}
-	if _, err := replayKey(*head, "plan.json"); err != nil {
+	base, attempt, err := parseReplayID(*head)
+	if err != nil {
 		return err
 	}
 	p := plan{Head: *head, Commits: strings.Split(*commitList, ","), Tests: []string{}}
@@ -73,9 +81,6 @@ func Plan(ctx context.Context, s store.Store, args []string, out io.Writer) erro
 	var failed []ci.Job
 	if err := json.Unmarshal([]byte(*jobList), &failed); err != nil {
 		return fmt.Errorf("--jobs must be a JSON array of failed jobs: %w", err)
-	}
-	if !isSHA(*head) && len(failed) != 1 {
-		return errors.New("a replay round requires one failed job")
 	}
 	seen := map[string]bool{}
 	for _, job := range failed {
@@ -100,15 +105,19 @@ func Plan(ctx context.Context, s store.Store, args []string, out io.Writer) erro
 	if err := putJSON(ctx, s, key, p); err != nil {
 		return err
 	}
-	round, attempt, _ := parseReplayID(p.Head)
-	slots := make([]string, 0, len(p.Commits))
-	answers, err := readSlotAttempts(ctx, s, &p, round, attempt-1)
+	answers, err := readSlotAttempts(ctx, s, &p, base, attempt-1)
 	if err != nil {
 		return err
 	}
-	for k, results := range answers {
-		if slices.ContainsFunc(p.Tests, func(id string) bool { return !machine.Answered(results[id]) }) || attempt == 1 {
-			slots = append(slots, strconv.Itoa(k))
+	var slots []string
+	for j, job := range p.Jobs {
+		if attempt > 1 && job.Command == "" {
+			continue
+		}
+		for k, results := range answers[j].Slots {
+			if job.missing(results) {
+				slots = append(slots, strconv.Itoa(p.entry(j, k)))
+			}
 		}
 	}
 	_, err = fmt.Fprintf(out, "slots=[%s]\n", strings.Join(slots, ","))
@@ -157,6 +166,9 @@ func planFor(ctx context.Context, s store.Store, prefix string, job ci.Job) (pla
 	}
 	if strings.ContainsAny(job.Workflow+job.Name, "\r\n\x00") {
 		return pj, errors.New("job names must be single lines")
+	}
+	if job.Unavailable {
+		return whole(""), nil
 	}
 	r, err := getJSON[report](ctx, s, prefix+"report.json")
 	if err != nil {
@@ -226,9 +238,9 @@ func replayKey(id, name string) (string, error) {
 	return store.ReplayPrefix + id + "/" + name, nil
 }
 
-func parseReplayID(id string) (round string, attempt int, err error) {
-	round, suffix, hasAttempt := strings.Cut(id, "-a")
-	sha, number, hasRound := strings.Cut(round, "-r")
+func parseReplayID(id string) (base string, attempt int, err error) {
+	base, suffix, hasAttempt := strings.Cut(id, "-a")
+	sha, number, hasRound := strings.Cut(base, "-r")
 	if !isSHA(sha) {
 		return "", 0, errors.New("replay identifier must start with a commit SHA")
 	}
@@ -239,18 +251,18 @@ func parseReplayID(id string) (round string, attempt int, err error) {
 		}
 	}
 	if !hasAttempt {
-		return round, 1, nil
+		return base, 1, nil
 	}
 	attempt, err = strconv.Atoi(suffix)
-	if !hasRound || err != nil || attempt < 2 || attempt > machine.MaxReplayAttempts || strconv.Itoa(attempt) != suffix {
+	if err != nil || attempt < 2 || attempt > machine.MaxReplayAttempts || strconv.Itoa(attempt) != suffix {
 		return "", 0, errors.New("invalid replay attempt")
 	}
-	return round, attempt, nil
+	return base, attempt, nil
 }
 
-func attemptID(round string, attempt int) string {
+func attemptID(base string, attempt int) string {
 	if attempt == 1 {
-		return round
+		return base
 	}
-	return round + "-a" + strconv.Itoa(attempt)
+	return base + "-a" + strconv.Itoa(attempt)
 }

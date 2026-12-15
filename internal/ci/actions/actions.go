@@ -333,8 +333,8 @@ func (a *Actions) Replay(ctx context.Context, key, head string) (ci.Replay, erro
 // head on any other branch (main, after a fast-forward) are left alone.
 func (a *Actions) Cancel(ctx context.Context, head string) error {
 	var cancel []workflowRun
-	// Round identifiers name replay runs only.
-	if !strings.Contains(head, "-r") {
+	// Suffixed identifiers name replay attempts only.
+	if !strings.Contains(head, "-") {
 		runs, err := a.runsFor(ctx, head)
 		if err != nil {
 			return err

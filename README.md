@@ -216,7 +216,7 @@ minutes on each of 9 runners (main plus 8 commits).
 | `mq` with test ids | 200 runner-min, 20 min | 436 runner-min, 44 min |
 | `mq` without test ids (failed job is 15 min) | 200 runner-min, 20 min | 562 runner-min, 58 min |
 
-With one broken pull request, `mq` spends one failed run (200), one round of reruns (36) and one
+With one broken pull request, `mq` spends one failed run (200), one replay (36) and one
 run of the other 7 (200).
 
 When the queue is always full, cost depends on how many pull requests break a test:
@@ -366,7 +366,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
      pull requests and statuses. That token allows 1,000 requests an hour, enough for about
      four labeled pull requests. Use an App token for a busier queue.
 4. Make the [changes to your CI](#changes-to-your-ci).
-5. Add a replay workflow that runs `mq plan`, then `mq slot <k>` for each commit of the batch.
+5. Add a replay workflow that runs `mq plan`, then `mq slot <entry>` for each entry in
+   the printed `slots` array. Each entry runs one failed job at one commit, including main.
+   The workflow controls how many entries run in parallel.
 
 ### Landing mode
 
@@ -532,9 +534,9 @@ with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
   [`CI_PIPELINE_ID` and `CI_JOB_RETRY_COUNT`](https://docs.gitlab.com/ci/variables/predefined_variables/).
   The first execution has retry count zero.
 - Select the replay jobs on API pipelines with `MQ_REPLAY_NAME` set. Keep the workflow name
-  shown above so the tick can find the pipeline again. Run `mq plan` once and run `mq slot <k>`
-  in a fresh checkout for each index it prints. For example, `slots=[0,1,2]` calls for three
-  jobs with indices 0, 1 and 2. Fetch the batch branch and its history so all planned commits
+  shown above so the tick can find the pipeline again. Run `mq plan` once and run `mq slot <entry>`
+  in a fresh checkout for each entry it prints. Two failed jobs at main and two batch commits
+  give `slots=[0,1,2,3,4,5]`. Fetch the batch branch and its history so all planned commits
   are available. The pipeline supplies `MQ_KEY`, `MQ_HEAD`, `MQ_COMMITS` and `MQ_JOBS`.
 - Label an open merge request targeting the base branch after its checks pass. The adapter
   requires approval from someone other than the author, resolved discussions, no requested
@@ -573,8 +575,8 @@ GitLab runner and project timeouts are outside the static checks.
 | `mq tick --loop` | the tick job | ticks until the queue is empty, and starts a new tick job before this one times out |
 | `mq report` | the end of every required job | uploads the test reports and the job's rerun command |
 | `mq lint` | repository root | checks the CI configuration mq needs |
-| `mq plan` | the replay job | lists the failed tests and the batch commits |
-| `mq slot <k>` | the replay job, once per commit | reruns the failed tests at commit k |
+| `mq plan` | the replay job | prints matrix entries for job and commit pairs missing answers |
+| `mq slot <entry>` | the replay job, once per matrix entry | reruns one failed job at one commit |
 
 ## Following the queue
 

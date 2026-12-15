@@ -44,19 +44,17 @@ type Exclusion struct {
 }
 
 type Record struct {
-	Version       int
-	Phase         Phase
-	Base          string      // main when the batch was built
-	Members       []Member    // batch order
-	Key           string      // BatchKey(Base, Members, the time the batch was started)
-	Head          string      // batch head commit, from Testing on
-	Commits       []string    // one per member, the batch commit after applying it; Head is the last
-	ReplayJobs    []ReplayJob // ordered failed jobs captured when testing finishes
-	ReplayRound   int         // index into ReplayJobs
-	ReplayRetry   int         // retries after the first dispatch of this round
-	ReplayUnclear bool        // an earlier round ended without a verdict clearing its job
-	Deadline      time.Time
-	Excluded      map[int]Exclusion
+	Version     int
+	Phase       Phase
+	Base        string      // main when the batch was built
+	Members     []Member    // batch order
+	Key         string      // BatchKey(Base, Members, the time the batch was started)
+	Head        string      // batch head commit, from Testing on
+	Commits     []string    // one per member, the batch commit after applying it; Head is the last
+	ReplayJobs  []ReplayJob // ordered failed jobs captured when testing finishes
+	ReplayRetry int         // retries after the first dispatch
+	Deadline    time.Time
+	Excluded    map[int]Exclusion
 	// Candidate is the tested batch rebuilt on a main that moved only at ignored paths. It
 	// is set only in Publishing, and is what main is fast-forwarded to. Base, Head, Commits
 	// and Key stay the tested values.
@@ -179,8 +177,8 @@ type Effect struct {
 	Members []Member
 	Key     string
 	Head    string
-	Job     *ReplayJob // StartReplay: selected job, if replay is split into rounds
-	Commits []string   // StartReplay: main, then one per member
+	Jobs    []ReplayJob // StartReplay: all failed jobs in plan order
+	Commits []string    // StartReplay: main, then one per member
 }
 
 type Config struct {
@@ -281,23 +279,13 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 				exclude(&rec, obs, cfg.KeepTested, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
 				return idle(rec), Effect{}, "culprit"
 			}
-			if v.Kind == VerdictMerge || (v.Kind == VerdictUndecided && len(rec.ReplayJobs) > 0) {
-				if v.Missing && len(rec.ReplayJobs) > 0 &&
-					!rec.ReplayJobs[rec.ReplayRound].Unavailable && rec.ReplayRetry < MaxReplayAttempts-1 {
-					rec.ReplayRetry++
-					rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
-					return rec, replay(rec), "asking again for missing replay results"
-				}
-				rec.ReplayUnclear = rec.ReplayUnclear || v.Kind == VerdictUndecided
-				if rec.ReplayRound+1 < len(rec.ReplayJobs) {
-					rec.ReplayRound++
-					rec.ReplayRetry = 0
-					rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
-					return rec, replay(rec), "replaying next failed job"
-				}
-				if !rec.ReplayUnclear {
-					return publish(rec, obs, cfg, "replay found no culprit")
-				}
+			if v.Kind == VerdictMerge {
+				return publish(rec, obs, cfg, "replay found no culprit")
+			}
+			if v.Kind == VerdictUndecided && v.Missing && rec.ReplayRetry < MaxReplayAttempts-1 {
+				rec.ReplayRetry++
+				rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
+				return rec, replay(rec), "asking again for missing replay results"
 			}
 			return undecided(rec, obs, "the replay did not identify a culprit")
 		}
@@ -413,28 +401,20 @@ func idle(rec Record) Record {
 	return Record{Version: Version, Phase: Idle, Excluded: rec.Excluded}
 }
 
-// MaxReplayAttempts bounds the initial dispatch and retries for one job.
+// MaxReplayAttempts bounds the initial dispatch and retries for the entire replay.
 const MaxReplayAttempts = 3
 
-// ReplayID identifies the workflow and stored results for this round.
+// ReplayID identifies the workflow and stored results for this attempt.
 func (rec Record) ReplayID() string {
-	if len(rec.ReplayJobs) == 0 {
-		return rec.Head
-	}
-	id := fmt.Sprintf("%s-r%d", rec.Head, rec.ReplayRound+1)
 	if rec.ReplayRetry > 0 {
-		id += fmt.Sprintf("-a%d", rec.ReplayRetry+1)
+		return fmt.Sprintf("%s-a%d", rec.Head, rec.ReplayRetry+1)
 	}
-	return id
+	return rec.Head
 }
 
 func replay(rec Record) Effect {
-	effect := Effect{Kind: StartReplay, Key: rec.Key, Head: rec.ReplayID(), Commits: append([]string{rec.Base}, rec.Commits...)}
-	if len(rec.ReplayJobs) > 0 {
-		job := rec.ReplayJobs[rec.ReplayRound]
-		effect.Job = &job
-	}
-	return effect
+	return Effect{Kind: StartReplay, Key: rec.Key, Head: rec.ReplayID(),
+		Commits: append([]string{rec.Base}, rec.Commits...), Jobs: rec.ReplayJobs}
 }
 
 func build(rec Record) Effect {
@@ -536,6 +516,40 @@ const (
 	Absent   TestResult = "absent"
 	NotFound TestResult = "not_found"
 )
+
+// JobResults keeps test ids local to one job, even when another job runs the same tests.
+type JobResults struct {
+	Tests []string
+	Slots []map[string]TestResult // main, then each batch commit in order
+}
+
+// JudgeReplay combines job verdicts in batch order. Only a missing answer
+// from a job with a rerun command can justify another attempt.
+func (rec Record) JudgeReplay(results []JobResults, mainFailed bool) Verdict {
+	if len(results) == 0 || (len(rec.ReplayJobs) > 0 && len(results) != len(rec.ReplayJobs)) {
+		return Verdict{Kind: VerdictUndecided, Missing: slices.ContainsFunc(rec.ReplayJobs, func(j ReplayJob) bool { return !j.Unavailable })}
+	}
+	verdict := Verdict{Kind: VerdictMerge}
+	earliest := len(rec.Members)
+	for i, job := range results {
+		v := Judge(job.Tests, job.Slots, rec.Members, mainFailed)
+		switch v.Kind {
+		case VerdictCulprit:
+			position := slices.IndexFunc(rec.Members, func(m Member) bool { return m.ID == v.Culprit })
+			if position < earliest {
+				earliest, verdict = position, v
+			}
+		case VerdictUndecided:
+			if verdict.Kind != VerdictCulprit {
+				verdict.Kind = VerdictUndecided
+				if v.Missing && len(rec.ReplayJobs) > 0 && !rec.ReplayJobs[i].Unavailable {
+					verdict.Missing = true
+				}
+			}
+		}
+	}
+	return verdict
+}
 
 // Judge evaluates one failed job's replay. A job without failing test ids counts
 // as one test. Slot k is main plus the first k members. A nil slot never reported.

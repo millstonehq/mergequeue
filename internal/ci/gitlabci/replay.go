@@ -14,7 +14,7 @@ import (
 )
 
 // The pipeline runs on the base branch. Its name carries the complete
-// machine.Record.ReplayID, including any round and attempt suffixes.
+// machine.Record.ReplayID, including the attempt suffix.
 func (g *GitLabCI) replayName(head string) string { return g.marker + " " + head }
 
 func (g *GitLabCI) findReplay(ctx context.Context, head string) (*sdk.PipelineInfo, error) {
@@ -108,7 +108,7 @@ func (g *GitLabCI) StartReplay(ctx context.Context, key, head string, commits []
 func (g *GitLabCI) Cancel(ctx context.Context, head string) error {
 	var batches []*sdk.PipelineInfo
 	var err error
-	if !strings.Contains(head, "-r") {
+	if !strings.Contains(head, "-") {
 		batches, err = g.batches(ctx, head)
 	}
 	replay, replayErr := g.findReplay(ctx, head)

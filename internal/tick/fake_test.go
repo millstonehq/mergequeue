@@ -315,10 +315,10 @@ func (h *fakeHub) Replay(_ context.Context, _, head string) (ci.Replay, error) {
 func (h *fakeHub) Cancel(context.Context, string) error { return h.reporting() }
 func (h *fakeHub) Redispatch(context.Context) error     { return nil }
 
-func (h *fakeHub) slots(_ context.Context, head string) ([]string, []map[string]machine.TestResult, error) {
+func (h *fakeHub) slots(_ context.Context, head string) ([]machine.JobResults, error) {
 	if h.verdict == nil {
-		return nil, nil, errors.New("no replay results")
+		return nil, errors.New("no replay results")
 	}
 	tests, slots := h.verdict(head)
-	return tests, slots, nil
+	return []machine.JobResults{{Tests: tests, Slots: slots}}, nil
 }

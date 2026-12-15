@@ -107,11 +107,11 @@ func TestReplayMatchesBaseBranchAndFullReplayID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := machine.Record{Head: head, ReplayJobs: []ci.Job{{}, {}}, ReplayRound: 1, ReplayRetry: 1}
+	rec := machine.Record{Head: head, ReplayJobs: []ci.Job{{}, {}}, ReplayRetry: 1}
 	id := rec.ReplayID()
-	name := "queue replay " + head + "-r2-a2"
+	name := "queue replay " + head + "-a2"
 	f.addPipeline(1, "main", other, "success", "api", "queue replay "+head+"-r2")
-	f.addPipeline(2, "main", other, "success", "api", "queue replay "+other+"-r2-a2")
+	f.addPipeline(2, "main", other, "success", "api", "queue replay "+other+"-a2")
 	f.addPipeline(3, "main", other, "success", "api", "queue replay "+head+"-r20")
 	f.addPipeline(4, branch, head, "success", "api", name)
 	f.addPipeline(5, "main", head, "success", "push", name)
@@ -130,7 +130,7 @@ func TestReplayMatchesBaseBranchAndFullReplayID(t *testing.T) {
 	if v := f.inputs(); v["MQ_REPLAY_NAME"] != name || v["MQ_HEAD"] != id {
 		t.Fatalf("replay variables %v", v)
 	}
-	for replayID, want := range map[string]machine.RunState{head + "-r2": machine.RunPassed, id: machine.RunRunning, head + "-r2-a3": machine.RunNone} {
+	for replayID, want := range map[string]machine.RunState{head + "-r2": machine.RunPassed, id: machine.RunRunning, head + "-a3": machine.RunNone} {
 		if got, err := g.Replay(t.Context(), "key", replayID); err != nil || got.State != want {
 			t.Errorf("Replay %s = %+v, %v, want %v", replayID, got, err, want)
 		}
@@ -186,10 +186,10 @@ func TestCancelIsScopedAndContinuesAfterAnError(t *testing.T) {
 func TestCancelOnlyExpiredAttempt(t *testing.T) {
 	f := newFake(t)
 	f.addPipeline(1, branch, head, "running", "push", "")
-	f.addPipeline(2, "main", other, "running", "api", "mq replay "+head+"-r1")
-	f.addPipeline(3, "main", other, "running", "api", "mq replay "+head+"-r1-a2")
-	f.addPipeline(4, "main", other, "running", "api", "mq replay "+head+"-r1-a3")
-	if err := f.adapter("unit").Cancel(t.Context(), head+"-r1-a2"); err != nil || !slices.Equal(f.writes(), []string{"/pipelines/3/cancel"}) {
+	f.addPipeline(2, "main", other, "running", "api", "mq replay "+head)
+	f.addPipeline(3, "main", other, "running", "api", "mq replay "+head+"-a2")
+	f.addPipeline(4, "main", other, "running", "api", "mq replay "+head+"-a3")
+	if err := f.adapter("unit").Cancel(t.Context(), head+"-a2"); err != nil || !slices.Equal(f.writes(), []string{"/pipelines/3/cancel"}) {
 		t.Fatalf("Cancel = %v, writes %v", err, f.writes())
 	}
 }

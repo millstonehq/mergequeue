@@ -277,13 +277,13 @@ func TestUnreadableRecordStartsOver(t *testing.T) {
 
 var _ = errors.New
 
-type roundCI struct {
+type replayCI struct {
 	*fakeHub
 	jobs       []ci.Job
 	dispatched []string
 }
 
-func (c *roundCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
+func (c *replayCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
 	r, err := c.fakeHub.Runs(ctx, head)
 	if r.State == machine.RunFailed {
 		r.Failed = c.jobs
@@ -291,56 +291,52 @@ func (c *roundCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
 	return r, err
 }
 
-func (c *roundCI) StartReplay(ctx context.Context, key, head string, commits []string, jobs []ci.Job) error {
-	if len(jobs) != 1 || !slices.Equal(commits, []string{"m0", "m0+1", "m0+1+2"}) {
-		return errors.New("expected one job at all three commits")
+func (c *replayCI) StartReplay(ctx context.Context, key, head string, commits []string, jobs []ci.Job) error {
+	if !slices.Equal(jobs, c.jobs) || !slices.Equal(commits, []string{"m0", "m0+1", "m0+1+2"}) {
+		return errors.New("expected all failed jobs at all three commits")
 	}
-	c.dispatched = append(c.dispatched, jobs[0].Name)
+	c.dispatched = append(c.dispatched, head)
 	return c.fakeHub.StartReplay(ctx, key, head, commits, jobs)
 }
 
-func TestReplayRounds(t *testing.T) {
-	for _, culprit := range []bool{false, true} {
-		name := "six flaky jobs clear one at a time"
-		if culprit {
-			name = "first round excludes only the culprit"
-		}
-		t.Run(name, func(t *testing.T) {
-			h := twoPRs()
+func jobResults(middle, tip machine.TestResult) machine.JobResults {
+	return machine.JobResults{Tests: []string{"test"}, Slots: []map[string]machine.TestResult{
+		{"test": machine.Pass}, {"test": middle}, {"test": tip},
+	}}
+}
+
+func TestReplayJobs(t *testing.T) {
+	clear := jobResults(machine.Pass, machine.Pass)
+	first := jobResults(machine.Fail, machine.Fail)
+	second := jobResults(machine.Pass, machine.Fail)
+	unclear := jobResults(machine.Pass, machine.NotFound)
+	for _, tc := range []struct {
+		name     string
+		jobs     []machine.JobResults
+		wantMain string
+	}{
+		{"both clear", []machine.JobResults{clear, clear}, "m0+1+2"},
+		{"six flaky jobs clear together", []machine.JobResults{clear, clear, clear, clear, clear, clear}, "m0+1+2"},
+		{"first job excludes only the culprit", []machine.JobResults{second, clear, clear, clear, clear, clear}, "m0+1"},
+		{"earliest member across jobs", []machine.JobResults{second, first}, "m0+2"},
+		{"undecided then clear", []machine.JobResults{unclear, clear}, "m0"},
+		{"undecided cannot hide a culprit", []machine.JobResults{unclear, second}, "m0+1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, now := twoPRs(), t0
 			h.failed["m0+1+2"] = true
-			names := []string{"a", "b", "c", "d", "e", "f"}
-			c := &roundCI{fakeHub: h}
-			for _, name := range names {
+			c := &replayCI{fakeHub: h}
+			for _, name := range []string{"a", "b", "c", "d", "e", "f"}[:len(tc.jobs)] {
 				c.jobs = append(c.jobs, ci.Job{Workflow: "checks", Name: name})
 			}
 			q := queue(h, nil, c)
 			q.OrderReplayJobs = func(_ context.Context, jobs []ci.Job) ([]ci.Job, error) { return jobs, nil }
-			h.verdict = func(string) ([]string, []map[string]machine.TestResult) {
-				last := machine.Pass
-				if culprit {
-					last = machine.Fail
-				}
-				return []string{"test"}, []map[string]machine.TestResult{{"test": machine.Pass}, {"test": machine.Pass}, {"test": last}}
-			}
-			now := t0
-			want := names
-			if culprit {
-				want = names[:1]
-			}
-			for i := range want {
-				for j := 0; len(c.dispatched) <= i && j < 10; j++ {
-					run(t, q, &now, 1)
-				}
-				if !slices.Equal(c.dispatched, want[:i+1]) || h.main != "m0" {
-					t.Fatalf("round %d: dispatched %v, main %s", i+1, c.dispatched, h.main)
-				}
+			q.ReadSlots = func(context.Context, string) ([]machine.JobResults, error) { return tc.jobs, nil }
+			if res := run(t, q, &now, 2); res.Phase != machine.Replaying || h.main != "m0" {
+				t.Fatalf("before replay: %+v, main %s", res, h.main)
 			}
 			res := run(t, q, &now, 20)
-			wantMain := "m0+1+2"
-			if culprit {
-				wantMain = "m0+1"
-			}
-			if !res.Idle || h.main != wantMain || !slices.Equal(c.dispatched, want) {
+			if !res.Idle || h.main != tc.wantMain || !slices.Equal(c.dispatched, []string{"m0+1+2"}) {
 				t.Fatalf("result %+v, main %s, dispatched %v", res, h.main, c.dispatched)
 			}
 		})
@@ -348,47 +344,69 @@ func TestReplayRounds(t *testing.T) {
 }
 
 func TestReplayMissingAnswers(t *testing.T) {
-	const round = "m0+1+2-r1"
+	const head = "m0+1+2"
+	lost := ci.Job{Name: "lost"}
+	unavailable := ci.Job{Name: "unreported", Unavailable: true}
+	clear := jobResults(machine.Pass, machine.Pass)
+	missing := jobResults(machine.Absent, machine.Pass)
+	broken := jobResults(machine.Pass, machine.Fail)
 	for _, tc := range []struct {
-		name          string
-		jobs          []ci.Job
-		passedAttempt string
-		culpritRound  string
-		wantDispatch  []string
-		wantMain      string
+		name         string
+		jobs         []ci.Job
+		results      []machine.JobResults
+		passOnRetry  bool
+		wantDispatch []string
+		wantMain     string
 	}{
-		{"killed job passes on replay", []ci.Job{{Name: "lost"}}, round, "", []string{round}, "m0+1+2"},
-		{"missing slot answers on second attempt", []ci.Job{{Name: "lost"}}, round + "-a2", "", []string{round, round + "-a2"}, "m0+1+2"},
-		{"three empty answers end undecided", []ci.Job{{Name: "lost"}}, "", "", []string{round, round + "-a2", round + "-a3"}, "m0"},
-		{"missing answers do not hide a culprit", []ci.Job{{Name: "lost"}, {Name: "broken"}}, "", "m0+1+2-r2", []string{round, round + "-a2", round + "-a3", "m0+1+2-r2"}, "m0+1"},
-		{"job without any report ends undecided", []ci.Job{{Name: "unreported", Unavailable: true}}, "", "", []string{round}, "m0"},
+		{"killed job passes on replay", []ci.Job{lost}, []machine.JobResults{clear}, false, []string{head}, head},
+		{"missing slot answers on second attempt", []ci.Job{lost}, []machine.JobResults{missing}, true, []string{head, head + "-a2"}, head},
+		{"three empty answers end undecided", []ci.Job{lost}, nil, false, []string{head, head + "-a2", head + "-a3"}, "m0"},
+		{"missing answers do not hide a culprit", []ci.Job{lost, {Name: "broken"}}, []machine.JobResults{missing, broken}, false, []string{head}, "m0+1"},
+		{"job without any report ends undecided", []ci.Job{unavailable}, nil, false, []string{head}, "m0"},
+		{"only unavailable job missing", []ci.Job{lost, unavailable}, []machine.JobResults{clear, missing}, false, []string{head}, "m0"},
+		{"available job missing", []ci.Job{unavailable, lost}, []machine.JobResults{missing, missing}, false, []string{head, head + "-a2", head + "-a3"}, "m0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := twoPRs()
-			h.failed["m0+1+2"] = true
-			c := &roundCI{fakeHub: h, jobs: tc.jobs}
+			h, now := twoPRs(), t0
+			h.failed[head] = true
+			c := &replayCI{fakeHub: h, jobs: tc.jobs}
 			q := queue(h, nil, c)
 			q.OrderReplayJobs = func(_ context.Context, jobs []ci.Job) ([]ci.Job, error) { return jobs, nil }
 			var attempts []string
-			h.verdict = func(id string) ([]string, []map[string]machine.TestResult) {
+			q.ReadSlots = func(_ context.Context, id string) ([]machine.JobResults, error) {
 				attempts = append(attempts, id)
-				switch id {
-				case tc.passedAttempt:
-					p := map[string]machine.TestResult{"job": machine.Pass}
-					return []string{"job"}, []map[string]machine.TestResult{p, p, p}
-				case tc.culpritRound:
-					p := map[string]machine.TestResult{"broken": machine.Pass}
-					return []string{"broken"}, []map[string]machine.TestResult{p, p, {"broken": machine.Fail}}
-				default:
-					return []string{"job"}, []map[string]machine.TestResult{nil, nil, nil}
+				if tc.passOnRetry && id == head+"-a2" {
+					return []machine.JobResults{clear}, nil
 				}
+				return tc.results, nil
 			}
-			now := t0
 			res := run(t, q, &now, 25)
-			if !res.Idle || h.main != tc.wantMain || !slices.Equal(attempts, tc.wantDispatch) {
-				t.Fatalf("result %+v, main %s, observed attempts %v", res, h.main, attempts)
+			if !res.Idle || h.main != tc.wantMain || !slices.Equal(attempts, tc.wantDispatch) || !slices.Equal(c.dispatched, tc.wantDispatch) {
+				t.Fatalf("result %+v, main %s, dispatched %v, observed %v", res, h.main, c.dispatched, attempts)
 			}
 		})
+	}
+}
+
+func TestInFlightReplayRound(t *testing.T) {
+	h, now := twoPRs(), t0
+	data := []byte(`{"version":1,"phase":"replaying","base":"m0","head":"m0+1+2",
+		"key":"aaaaaaaaaaaaaaaa","commits":["m0+1","m0+1+2"],
+		"members":[{"id":1,"head":"a"},{"id":2,"head":"b"}],
+		"deadline":"2026-01-01T00:30:00Z","replay_round":1,"replay_unclear":true,
+		"replay_jobs":[{"name":"a"},{"name":"b"}]}`)
+	if _, err := h.WriteRecord(t.Context(), data, "", "replaying"); err != nil {
+		t.Fatal(err)
+	}
+	h.replays["m0+1+2-r2"] = true
+	c := &replayCI{fakeHub: h, jobs: []ci.Job{{Name: "a"}, {Name: "b"}}}
+	q := queue(h, nil, c)
+	q.ReadSlots = func(context.Context, string) ([]machine.JobResults, error) {
+		return []machine.JobResults{jobResults(machine.Pass, machine.NotFound), jobResults(machine.Pass, machine.Pass)}, nil
+	}
+	res := run(t, q, &now, 10)
+	if !res.Idle || h.main != "m0" || h.builds != 0 || !slices.Equal(c.dispatched, []string{"m0+1+2"}) || len(h.changes) != 0 {
+		t.Fatalf("result %+v, main %s, dispatched %v, changes %v", res, h.main, c.dispatched, h.changes)
 	}
 }
 

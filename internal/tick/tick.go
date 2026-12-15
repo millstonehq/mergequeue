@@ -17,8 +17,8 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// SlotReader returns the planned test ids and each commit's results for a finished replay.
-type SlotReader func(ctx context.Context, head string) ([]string, []map[string]machine.TestResult, error)
+// SlotReader returns each job's results in plan order.
+type SlotReader func(ctx context.Context, head string) ([]machine.JobResults, error)
 
 type Queue struct {
 	Forge           forge.Forge
@@ -43,21 +43,19 @@ type Result struct {
 
 // record is the stored form of machine.Record.
 type record struct {
-	Version       int                       `json:"version"`
-	Writer        string                    `json:"writer"`
-	Phase         machine.Phase             `json:"phase"`
-	Base          string                    `json:"base,omitempty"`
-	Members       []member                  `json:"members,omitempty"`
-	Key           string                    `json:"key,omitempty"`
-	Head          string                    `json:"head,omitempty"`
-	Commits       []string                  `json:"commits,omitempty"`
-	Deadline      time.Time                 `json:"deadline,omitzero"`
-	Excluded      map[int]machine.Exclusion `json:"excluded,omitempty"`
-	ReplayJobs    []ci.Job                  `json:"replay_jobs,omitempty"`
-	ReplayRetry   int                       `json:"replay_retry,omitempty"`
-	ReplayUnclear bool                      `json:"replay_unclear,omitempty"`
-	ReplayRound   int                       `json:"replay_round,omitempty"`
-	Candidate     *candidate                `json:"candidate,omitempty"`
+	Version     int                       `json:"version"`
+	Writer      string                    `json:"writer"`
+	Phase       machine.Phase             `json:"phase"`
+	Base        string                    `json:"base,omitempty"`
+	Members     []member                  `json:"members,omitempty"`
+	Key         string                    `json:"key,omitempty"`
+	Head        string                    `json:"head,omitempty"`
+	Commits     []string                  `json:"commits,omitempty"`
+	Deadline    time.Time                 `json:"deadline,omitzero"`
+	Excluded    map[int]machine.Exclusion `json:"excluded,omitempty"`
+	ReplayJobs  []ci.Job                  `json:"replay_jobs,omitempty"`
+	ReplayRetry int                       `json:"replay_retry,omitempty"`
+	Candidate   *candidate                `json:"candidate,omitempty"`
 }
 
 type candidate struct {
@@ -74,7 +72,7 @@ type member struct {
 func encode(r machine.Record, writer string) ([]byte, error) {
 	out := record{Version: machine.Version, Writer: writer, Phase: r.Phase, Base: r.Base, Key: r.Key,
 		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded,
-		ReplayJobs: r.ReplayJobs, ReplayRound: r.ReplayRound, ReplayRetry: r.ReplayRetry, ReplayUnclear: r.ReplayUnclear}
+		ReplayJobs: r.ReplayJobs, ReplayRetry: r.ReplayRetry}
 	if c := r.Candidate; c != nil {
 		out.Candidate = &candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
 	}
@@ -104,13 +102,11 @@ func decode(data []byte) (machine.Record, string, error) {
 	}
 	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
 		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded}
-	if in.ReplayRound < 0 || (in.ReplayRound != 0 && in.ReplayRound >= len(in.ReplayJobs)) ||
-		in.ReplayRetry < 0 || in.ReplayRetry >= machine.MaxReplayAttempts ||
+	if in.ReplayRetry < 0 || in.ReplayRetry >= machine.MaxReplayAttempts ||
 		(in.ReplayRetry > 0 && len(in.ReplayJobs) == 0) {
-		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay round and was reset", nil
+		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay retry count and was reset", nil
 	}
-	out.ReplayJobs, out.ReplayRound = in.ReplayJobs, in.ReplayRound
-	out.ReplayRetry, out.ReplayUnclear = in.ReplayRetry, in.ReplayUnclear
+	out.ReplayJobs, out.ReplayRetry = in.ReplayJobs, in.ReplayRetry
 	if c := in.Candidate; c != nil {
 		out.Candidate = &machine.Candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
 	}
@@ -190,12 +186,12 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		obs.Replay = replay.State
 		if replay.State == machine.RunPassed || replay.State == machine.RunFailed ||
 			(len(rec.ReplayJobs) > 0 && replay.State == machine.RunRunning && now.After(rec.Deadline)) {
-			tests, slots, err := q.ReadSlots(ctx, rec.ReplayID())
+			results, err := q.ReadSlots(ctx, rec.ReplayID())
 			note("read replay results", err)
 			mainRuns, mainErr := q.CI.Runs(ctx, rec.Base)
 			note("read main's runs", mainErr)
 			if err == nil && mainErr == nil {
-				v := machine.Judge(tests, slots, rec.Members, mainRuns.State == machine.RunFailed)
+				v := rec.JudgeReplay(results, mainRuns.State == machine.RunFailed)
 				obs.Verdict = &v
 			}
 		}
@@ -268,18 +264,17 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 
 	switch effect.Kind {
 	case machine.StartReplay:
-		if effect.Job != nil {
-			if obs.Replay == machine.RunRunning && prev.ReplayID() != next.ReplayID() {
-				note("cancel expired replay", q.CI.Cancel(ctx, prev.ReplayID()))
+		if obs.Replay == machine.RunRunning && prev.ReplayID() != next.ReplayID() {
+			note("cancel expired replay", q.CI.Cancel(ctx, prev.ReplayID()))
+		}
+		failed := effect.Jobs
+		if len(failed) == 0 {
+			if rec.Phase != machine.Testing {
+				runs, err = q.CI.Runs(ctx, rec.Head)
+				note("read runs", err)
 			}
-			note("start replay", q.CI.StartReplay(ctx, effect.Key, effect.Head, effect.Commits, []ci.Job{*effect.Job}))
-			break
+			failed = runs.Failed
 		}
-		if len(runs.Failed) == 0 && rec.Phase != machine.Testing {
-			runs, err = q.CI.Runs(ctx, effect.Head)
-			note("read runs", err)
-		}
-		failed := runs.Failed
 		note("start replay", q.CI.StartReplay(ctx, effect.Key, effect.Head, effect.Commits, failed))
 	case machine.LandMembers:
 		result, err := q.land(ctx, effect.Head, effect.Members, false)

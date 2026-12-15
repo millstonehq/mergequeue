@@ -86,8 +86,8 @@ func (c *tickClient) queue() tick.Queue {
 		OrderReplayJobs: func(_ context.Context, failed []ci.Job) ([]ci.Job, error) {
 			return failed, nil
 		},
-		ReadSlots: func(context.Context, string) ([]string, []map[string]machine.TestResult, error) {
-			return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}, nil
+		ReadSlots: func(context.Context, string) ([]machine.JobResults, error) {
+			return []machine.JobResults{{Tests: []string{"t"}, Slots: []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}}}, nil
 		},
 	}
 }
@@ -138,7 +138,7 @@ func (c *tickClient) BuildBatch(ctx context.Context, key, base string, ms []mach
 	}
 	h := c.project.fake
 	batch := object{"id": 3, "ref": machine.BatchBranch(key), "sha": b.Head, "status": status, "source": "push"}
-	replay := object{"id": 4, "ref": "main", "name": "mq replay " + b.Head + "-r1", "status": "success", "source": "api"}
+	replay := object{"id": 4, "ref": "main", "name": "mq replay " + b.Head, "status": "success", "source": "api"}
 	h.set("GET /pipelines/3/jobs", list{object{"id": 5, "name": "test", "status": status}})
 	h.set("POST /pipeline", replay)
 	h.set("GET /pipelines", func() any {

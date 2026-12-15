@@ -17,28 +17,26 @@ import (
 	"github.com/millstonehq/mergequeue/internal/store"
 )
 
-// slot is replays/<replay-id>/slot-<k>.json.
+// slot is replays/<replay-id>/slot-<entry>.json.
 type slot struct {
 	Index   int                           `json:"index"`
 	Commit  string                        `json:"commit"`
-	Results map[string]machine.TestResult `json:"results"` // every planned id
+	Results map[string]machine.TestResult `json:"results"` // this job's planned ids
 }
 
 // withheld are removed from the environment of rerun commands: the code under test is the
 // batch's, and none of it needs to write to the repository.
 var withheld = []string{"MQ_PUSH_TOKEN", "MQ_FORGE_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"}
 
-// Slot is `mq slot [--head replay-id] <k>`. It checks out commit k of the plan, reruns each
-// job's planned ids there and writes replays/<replay-id>/slot-<k>.json. The head comes from
-// --head or MQ_HEAD.
+// Slot runs one matrix entry at its planned commit. The head comes from --head or MQ_HEAD.
 func Slot(ctx context.Context, s store.Store, args []string) error {
 	flags := flag.NewFlagSet("slot", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	head := flags.String("head", os.Getenv("MQ_HEAD"), "replay identifier")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 1 {
-		return errors.New("usage: mq slot --head replay-id <k>")
+		return errors.New("usage: mq slot --head replay-id <entry>")
 	}
-	k, err := strconv.Atoi(flags.Arg(0))
+	entry, err := strconv.Atoi(flags.Arg(0))
 	if err != nil {
 		return errors.New("slot index must be an integer")
 	}
@@ -53,30 +51,25 @@ func Slot(ctx context.Context, s store.Store, args []string) error {
 	if p == nil {
 		return fmt.Errorf("%s is missing: mq plan has not run for this head", planKey)
 	}
-	if k < 0 || k >= len(p.Commits) {
-		return fmt.Errorf("slot %d is outside the plan's %d commits", k, len(p.Commits))
+	if entry < 0 || entry >= len(p.Jobs)*len(p.Commits) {
+		return fmt.Errorf("slot %d is outside the replay plan", entry)
 	}
-	commit := p.Commits[k]
+	job := p.Jobs[entry/len(p.Commits)]
+	commit := p.Commits[entry%len(p.Commits)]
 	if !isSHA(commit) {
 		return errors.New("the plan holds an invalid commit SHA")
 	}
 	checkout := exec.CommandContext(ctx, "git", "checkout", "--detach", commit, "--")
 	checkout.Stdout, checkout.Stderr = os.Stderr, os.Stderr
 	if err := checkout.Run(); err != nil {
-		return fmt.Errorf("checkout of slot %d (%s): %w", k, commit, err)
+		return fmt.Errorf("checkout of slot %d (%s): %w", entry, commit, err)
 	}
-	result := slot{Index: k, Commit: commit, Results: map[string]machine.TestResult{}}
-	for _, job := range p.Jobs {
-		got, err := rerun(ctx, job)
-		if err != nil {
-			return fmt.Errorf("%s: %w", JobID(job.Workflow, job.Name), err)
-		}
-		for id, r := range got {
-			result.Results[id] = merge(result.Results[id], r)
-		}
+	results, err := rerun(ctx, job)
+	if err != nil {
+		return fmt.Errorf("%s: %w", JobID(job.Workflow, job.Name), err)
 	}
-	key, _ := replayKey(*head, "slot-"+strconv.Itoa(k)+".json")
-	return putJSON(ctx, s, key, result)
+	key, _ := replayKey(*head, "slot-"+strconv.Itoa(entry)+".json")
+	return putJSON(ctx, s, key, slot{Index: entry, Commit: commit, Results: results})
 }
 
 // rerun runs one job's command in the current checkout and returns a result for each of its
@@ -158,21 +151,6 @@ func rerun(ctx context.Context, job planJob) (map[string]machine.TestResult, err
 	return results, nil
 }
 
-// merge combines two results for one id from different jobs: a failure anywhere is a
-// failure. A pass takes precedence over a test not found, which takes precedence over
-// a missing answer.
-func merge(a, b machine.TestResult) machine.TestResult {
-	switch {
-	case a == machine.Fail || b == machine.Fail:
-		return machine.Fail
-	case a == machine.Pass || b == machine.Pass:
-		return machine.Pass
-	case a == machine.NotFound || b == machine.NotFound:
-		return machine.NotFound
-	}
-	return machine.Absent
-}
-
 func childEnv(env []string) []string {
 	var out []string
 	for _, kv := range env {
@@ -185,51 +163,63 @@ func childEnv(env []string) []string {
 	return out
 }
 
-// ReadSlots returns the replay's planned test ids and one result map per plan commit. A slot
-// that never reported, or reported for another commit, is nil. With no plan it returns no
-// tests, which machine.Judge reads as undecided.
-func ReadSlots(ctx context.Context, s store.Store, id string) ([]string, []map[string]machine.TestResult, error) {
-	round, attempt, err := parseReplayID(id)
+// ReadSlots returns results in plan order. If an attempt lost its plan,
+// use the most recent plan available. No plan leaves every job unanswered.
+func ReadSlots(ctx context.Context, s store.Store, id string) ([]machine.JobResults, error) {
+	base, attempt, err := parseReplayID(id)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for n := attempt; n >= 1; n-- {
-		key, _ := replayKey(attemptID(round, n), "plan.json")
+		key, _ := replayKey(attemptID(base, n), "plan.json")
 		p, err := getJSON[plan](ctx, s, key)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if p != nil {
-			slots, err := readSlotAttempts(ctx, s, p, round, attempt)
-			return p.Tests, slots, err
+			return readSlotAttempts(ctx, s, p, base, attempt)
 		}
 	}
-	return nil, nil, nil
+	return nil, nil
 }
 
-// readSlotAttempts keeps the first answer to each test at each commit.
-func readSlotAttempts(ctx context.Context, s store.Store, p *plan, round string, attempts int) ([]map[string]machine.TestResult, error) {
-	slots := make([]map[string]machine.TestResult, len(p.Commits))
-	for n := 1; n <= attempts; n++ {
+// readSlotAttempts keeps the first answer to each test within a job and commit.
+func readSlotAttempts(ctx context.Context, s store.Store, p *plan, base string, attempts int) ([]machine.JobResults, error) {
+	jobs := make([]machine.JobResults, len(p.Jobs))
+	for j, job := range p.Jobs {
+		slots := make([]map[string]machine.TestResult, len(p.Commits))
+		jobs[j] = machine.JobResults{Tests: job.IDs, Slots: slots}
 		for k, commit := range p.Commits {
-			key, _ := replayKey(attemptID(round, n), "slot-"+strconv.Itoa(k)+".json")
-			got, err := getJSON[slot](ctx, s, key)
+			results, err := job.readEntry(ctx, s, base, attempts, p.entry(j, k), commit)
 			if err != nil {
 				return nil, err
 			}
-			if got == nil || got.Index != k || got.Commit != commit || got.Results == nil {
-				continue
-			}
-			if slots[k] == nil {
-				slots[k] = got.Results
-				continue
-			}
-			for id, result := range got.Results {
-				if !machine.Answered(slots[k][id]) {
-					slots[k][id] = result
-				}
+			slots[k] = results
+		}
+	}
+	return jobs, nil
+}
+
+func (j planJob) readEntry(ctx context.Context, s store.Store, base string, attempts, entry int, commit string) (map[string]machine.TestResult, error) {
+	var results map[string]machine.TestResult
+	for n := 1; n <= attempts && j.missing(results); n++ {
+		key, _ := replayKey(attemptID(base, n), "slot-"+strconv.Itoa(entry)+".json")
+		got, err := getJSON[slot](ctx, s, key)
+		if err != nil {
+			return nil, err
+		}
+		if got == nil || got.Index != entry || got.Commit != commit {
+			continue
+		}
+		if results == nil {
+			results = got.Results
+			continue
+		}
+		for id, result := range got.Results {
+			if !machine.Answered(results[id]) {
+				results[id] = result
 			}
 		}
 	}
-	return slots, nil
+	return results, nil
 }
