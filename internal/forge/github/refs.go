@@ -285,16 +285,18 @@ func (f *Forge) Tree(ctx context.Context, commit string) ([]forge.Entry, error) 
 	return out, nil
 }
 
-// commitFor returns the message and parents of member m's batch commit on top of tip.
+// commitFor returns the message and parents of member m's batch commit on top of tip. Both
+// methods write the same message, the PR title with its number and the description, so the
+// first-parent history reads the same either way and checks that read the batch's commit
+// messages see what the author declared. A merge commit also has the PR head as a parent,
+// which is what makes GitHub mark the PR merged.
 func commitFor(method forge.MergeMethod, m machine.Member, pr *gh.PullRequest, tip string) (string, []string) {
-	if method == forge.Merge {
-		return fmt.Sprintf("Merge #%d: %s", m.ID, pr.GetTitle()), []string{tip, m.Head}
-	}
 	message := fmt.Sprintf("%s (#%d)", pr.GetTitle(), m.ID)
-	// The description rides along, as on a squash merge, so checks that read the batch's
-	// commit messages see what the author declared there.
 	if body := strings.TrimSpace(strings.ReplaceAll(pr.GetBody(), "\r\n", "\n")); body != "" {
 		message += "\n\n" + body
+	}
+	if method == forge.Merge {
+		return message, []string{tip, m.Head}
 	}
 	return message, []string{tip}
 }

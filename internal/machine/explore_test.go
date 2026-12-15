@@ -55,7 +55,8 @@ type world struct {
 	unlabels  int
 	relabels  int
 	mainMoves int
-	pins      int // commits to main at ignored paths left
+	pins      int  // commits to main at ignored paths left
+	mergeMode bool // GitHub takes a landed PR out of the open queue
 }
 
 func (w world) changes() []Change {
@@ -121,9 +122,11 @@ func observations(w world) []Observation {
 			o := base
 			o.Build = &Build{Conflict: id}
 			out = append(out, o)
-			o = base
-			o.Build = &Build{AlreadyMerged: id}
-			out = append(out, o)
+			if !w.mergeMode {
+				o = base
+				o.Build = &Build{AlreadyMerged: id}
+				out = append(out, o)
+			}
 		}
 	case Testing:
 		for _, r := range []RunState{RunUnknown, RunNone, RunRunning, RunPassed, RunFailed} {
@@ -263,6 +266,9 @@ func explore(t *testing.T, start world, config Config) *graph {
 								t.Fatalf("PR %d published a second time at head %s\nfrom %s\neffect %+v", m.ID, m.Head, w.key(), eff)
 							}
 							n.merged[m.ID-1], n.published[m.ID-1] = true, m.Head
+							if n.mergeMode && n.heads[m.ID-1] == m.Head {
+								n.labeled[m.ID-1] = false
+							}
 						}
 					}
 					for _, e := range externals(n, config.KeepTested) {
@@ -403,6 +409,7 @@ func TestEveryPathEndsIdle(t *testing.T) {
 		// Unlabeling and relabeling only lift exclusions, and a rejected rebuild excludes
 		// nothing. Without them this walk takes seconds; with relabel it takes minutes.
 		{"one commit at ignored paths", world{pushes: 1, mainMoves: 1, pins: 1}, 0},
+		{"one commit at ignored paths in merge mode", world{pushes: 1, mainMoves: 1, pins: 1, mergeMode: true}, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -422,6 +429,7 @@ func TestEveryPathEndsIdleKeepTested(t *testing.T) {
 		{"two pushes including the same PR", world{pushes: 2}},
 		{"one push with label and main changes", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}},
 		{"one push with an ignored main change", world{pushes: 1, mainMoves: 1, pins: 1}},
+		{"one push with an ignored main change in merge mode", world{pushes: 1, mainMoves: 1, pins: 1, mergeMode: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			everyPathEndsIdle(t, c.budget, 0, config)
@@ -433,7 +441,7 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
 		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins}
+		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode}
 	g := explore(t, start, config)
 	if want != 0 && len(g.states) != want {
 		t.Errorf("%d states, want %d", len(g.states), want)

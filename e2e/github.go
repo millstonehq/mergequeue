@@ -317,6 +317,28 @@ type pull struct {
 	Title  string
 }
 
+// treeFiles identifies the leaves in a commit, including their object types and modes.
+func (r *repo) treeFiles(ctx context.Context, sha string) (map[string][3]string, error) {
+	commit, _, err := r.api.Git.GetCommit(ctx, r.owner, r.name, sha)
+	if err != nil {
+		return nil, err
+	}
+	tree, _, err := r.api.Git.GetTree(ctx, r.owner, r.name, commit.GetTree().GetSHA(), true)
+	if err != nil {
+		return nil, err
+	}
+	if tree.GetTruncated() {
+		return nil, fmt.Errorf("tree for %s was truncated", sha)
+	}
+	files := make(map[string][3]string)
+	for _, entry := range tree.Entries {
+		if entry.GetType() != "tree" {
+			files[entry.GetPath()] = [3]string{entry.GetType(), entry.GetMode(), entry.GetSHA()}
+		}
+	}
+	return files, nil
+}
+
 // openPR pushes branch with c on top of main and opens a pull request from it.
 func (r *repo) openPR(ctx context.Context, branch, title string, c change) (pull, error) {
 	main, err := r.head(ctx, sandboxBase)

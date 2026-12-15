@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -11,18 +12,17 @@ import (
 // scenario drives the sandbox through one case and returns nil only when its pass condition
 // held before the context's deadline.
 type scenario struct {
-	name       string
-	run        func(ctx context.Context, s *scenarioRun) error
-	squashOnly bool
+	name string
+	run  func(ctx context.Context, s *scenarioRun) error
 }
 
 var scenarios = []scenario{
-	{"merged", scenarioMerged, false},
-	{"culprit", scenarioCulprit, false},
-	{"undecided", scenarioUndecided, false},
-	{"red-main", scenarioRedMain, false},
-	{"main-moves", scenarioMainMoves, false},
-	{"ignored-move", scenarioIgnoredMove, true},
+	{name: "merged", run: scenarioMerged},
+	{name: "culprit", run: scenarioCulprit},
+	{name: "undecided", run: scenarioUndecided},
+	{name: "red-main", run: scenarioRedMain},
+	{name: "main-moves", run: scenarioMainMoves},
+	{name: "ignored-move", run: scenarioIgnoredMove},
 }
 
 // Text the queue writes that the scenarios look for.
@@ -33,7 +33,7 @@ const (
 	noCulprit      = "the replay did not identify a culprit"
 	mainMovedLog   = "idle: main moved"
 	rebuiltLog     = "rebuilt on main"
-	// ignoredDir holds the sandbox's [ignore] paths under squash.
+	// ignoredDir holds the sandbox's [ignore] paths.
 	ignoredDir = "pins/"
 )
 
@@ -432,7 +432,8 @@ func scenarioIgnoredMove(ctx context.Context, s *scenarioRun) error {
 	}
 	pin := ignoredDir + s.name + ".txt"
 	content := "a bot wrote a pin\n"
-	if _, err := s.r.pushMain(ctx, "e2e: a bot writes a pin mid-batch", change{pin: &content}); err != nil {
+	pinned, err := s.r.pushMain(ctx, "e2e: a bot writes a pin mid-batch", change{pin: &content})
+	if err != nil {
 		return err
 	}
 	err = s.until(ctx, "#g and the pin both on main", all(
@@ -446,6 +447,36 @@ func scenarioIgnoredMove(ctx context.Context, s *scenarioRun) error {
 	}
 	if main == tested {
 		return fmt.Errorf("main is the tested head %s; the rebuild on the pin was not published", tested)
+	}
+	commit, _, err := s.r.api.Git.GetCommit(ctx, s.r.owner, s.r.name, main)
+	if err != nil {
+		return err
+	}
+	wantParents := []string{pinned}
+	if s.method == "merge" {
+		wantParents = append(wantParents, g.Head)
+	}
+	var parents []string
+	for _, p := range commit.Parents {
+		parents = append(parents, p.GetSHA())
+	}
+	if !slices.Equal(parents, wantParents) {
+		return fmt.Errorf("rebuilt commit parents %v, want %v", parents, wantParents)
+	}
+	oldFiles, err := s.r.treeFiles(ctx, tested)
+	if err != nil {
+		return err
+	}
+	newFiles, err := s.r.treeFiles(ctx, main)
+	if err != nil {
+		return err
+	}
+	if _, found := oldFiles[pin]; found {
+		return fmt.Errorf("%s is already in the tested tree", pin)
+	}
+	delete(newFiles, pin)
+	if !maps.Equal(oldFiles, newFiles) {
+		return fmt.Errorf("rebuilt tree differs from the tested tree outside %s", pin)
 	}
 	runs, err := s.r.ciRuns(ctx, tested)
 	if err != nil {
@@ -468,7 +499,8 @@ func scenarioIgnoredMove(ctx context.Context, s *scenarioRun) error {
 	if slices.ContainsFunc(comments, func(c string) bool { return strings.Contains(c, removedComment) }) {
 		return fmt.Errorf("#%d was removed from the queue", g.Number)
 	}
-	if !slices.ContainsFunc(comments, func(c string) bool { return strings.Contains(c, mergedComment+" in "+main) }) {
+	// A PR GitHub already marked merged can leave the open queue before the reporting tick.
+	if s.method == "squash" && !slices.ContainsFunc(comments, func(c string) bool { return strings.Contains(c, mergedComment+" in "+main) }) {
 		return fmt.Errorf("#%d has no merge comment naming main %s", g.Number, main)
 	}
 	return nil

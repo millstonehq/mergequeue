@@ -261,7 +261,8 @@ does not restart the batch under test.
   replays, runs and the verdict read only the tested values.
 - Main moving again during Publishing rebuilds again, within `publish_limit`.
 - A main read that is behind the base being published from takes no action that tick.
-- Only `merge_method = "squash"` accepts `[ignore] paths`.
+- Both merge methods rebuild on current main. In merge mode each rebuilt commit keeps its PR
+  head as its second parent, so GitHub can mark the PR merged (`ignored-move` e2e).
 - With no `[ignore] paths`, a tick makes the same calls and writes the same record as without
   the feature (`TestEmptyIgnoreMakesSameCalls`).
 
@@ -301,7 +302,7 @@ url = "s3://bucket/prefix"
 region = "us-east-1"
 # endpoint = "https://s3.example.com"
 
-[ignore]                         # optional; needs merge_method = "squash"
+[ignore]                         # optional
 paths = ["deploy/**/images/kustomization.yaml"]
 ```
 

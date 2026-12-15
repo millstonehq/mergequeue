@@ -94,9 +94,6 @@ func (c *Config) validate() error {
 	if err != nil {
 		return fmt.Errorf("[ignore] paths: %w", err)
 	}
-	if !set.Empty() && c.MergeMethod != forge.Squash {
-		return fmt.Errorf("[ignore] paths needs merge_method squash")
-	}
 	c.IgnoreSet = set
 	c.Machine.MaxBatch = c.MaxBatch
 	c.Machine.KeepTested = c.KeepTested

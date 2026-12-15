@@ -81,12 +81,16 @@ func TestIgnoreAbsentIsEmpty(t *testing.T) {
 }
 
 func TestIgnorePaths(t *testing.T) {
-	c, err := load(t, "squash", "\n[ignore]\npaths = [\"pins/**\"]\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !c.IgnoreSet.Matches("pins/a.txt") || c.IgnoreSet.Matches("src/a.go") {
-		t.Fatal("the set does not match the configured glob")
+	for _, method := range []string{"squash", "merge"} {
+		t.Run(method, func(t *testing.T) {
+			c, err := load(t, method, "\n[ignore]\npaths = [\"pins/**\"]\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !c.IgnoreSet.Matches("pins/a.txt") || c.IgnoreSet.Matches("src/a.go") {
+				t.Fatal("the set does not match the configured glob")
+			}
+		})
 	}
 }
 
@@ -94,13 +98,6 @@ func TestIgnoreInvalidGlob(t *testing.T) {
 	_, err := load(t, "squash", "\n[ignore]\npaths = [\"pins/[a\"]\n")
 	if err == nil || !strings.Contains(err.Error(), "pins/[a") {
 		t.Fatalf("error %v, want one naming pins/[a", err)
-	}
-}
-
-func TestIgnoreNeedsSquash(t *testing.T) {
-	_, err := load(t, "merge", "\n[ignore]\npaths = [\"pins/**\"]\n")
-	if err == nil || err.Error() != "[ignore] paths needs merge_method squash" {
-		t.Fatalf("error %v", err)
 	}
 }
 

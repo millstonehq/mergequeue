@@ -207,7 +207,7 @@ func TestBuildBatchMerge(t *testing.T) {
 	if !slices.Equal(first.Parents, []string{b.base, b.members[0].Head}) || !slices.Equal(second.Parents, []string{build.Commits[0], b.members[1].Head}) {
 		t.Errorf("merge parents %v and %v", first.Parents, second.Parents)
 	}
-	if first.Message != "Merge #1: Add one\n\nmq-batch: "+b.key || second.Message != "Merge #2: Add two\n\nmq-batch: "+b.key {
+	if first.Message != "Add one (#1)\n\nWhy one.\n\nCo-authored-by: A <a@example.com>\nmq-batch: "+b.key || second.Message != "Add two (#2)\n\nmq-batch: "+b.key {
 		t.Errorf("messages %q and %q", first.Message, second.Message)
 	}
 }
@@ -232,6 +232,29 @@ func TestBuildBatchMemberAlreadyInBase(t *testing.T) {
 	// GitHub answers 204 when there is nothing to merge; the commit keeps base's tree.
 	if tree := b.fake.get(build.Head).Tree; tree != "t1" {
 		t.Fatalf("tree %s, want base's t1", tree)
+	}
+	for _, method := range []forge.MergeMethod{forge.Squash, forge.Merge} {
+		t.Run("candidate/"+string(method), func(t *testing.T) {
+			newBase := b.fake.commit("update pins", "pins-t1", b.base)
+			key := machine.BatchKey(newBase, b.members, attempt1)
+			candidate, err := b.f.BuildCandidate(t.Context(), key, newBase, b.members, method)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if method == forge.Squash {
+				if candidate.AlreadyMerged != 1 || candidate.Head != "" || candidate.Commits != nil {
+					t.Fatalf("squash candidate %+v, want #1 already merged", candidate)
+				}
+				return
+			}
+			if candidate.AlreadyMerged != 0 || candidate.Head == "" || !slices.Equal(candidate.Commits, []string{candidate.Head}) {
+				t.Fatalf("merge candidate %+v, want one commit", candidate)
+			}
+			c := b.fake.get(candidate.Head)
+			if c.Tree != "pins-t1" || !slices.Equal(c.Parents, []string{newBase, root}) {
+				t.Fatalf("merge candidate commit %+v, want the new base's tree and parents [%s %s]", c, newBase, root)
+			}
+		})
 	}
 }
 
@@ -280,29 +303,33 @@ func TestTreeTruncatedIsIncomplete(t *testing.T) {
 }
 
 func TestCandidatePushesNoBatchBranch(t *testing.T) {
-	b := newBatchRepo(t)
-	build, err := b.f.BuildCandidate(t.Context(), b.key, b.base, b.members, forge.Squash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if build.Head == "" || len(build.Commits) != len(b.members) || build.Commits[len(build.Commits)-1] != build.Head {
-		t.Fatalf("build %+v", build)
-	}
-	for _, r := range b.fake.requests {
-		if r.Method != http.MethodGet && strings.Contains(r.Path, "mq/batch-") {
-			t.Fatalf("%s %s wrote a batch branch", r.Method, r.Path)
-		}
-		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/git/refs") && strings.Contains(fmt.Sprint(r.Body["ref"]), "mq/batch-") {
-			t.Fatalf("created a batch branch: %v", r.Body)
-		}
-	}
-	if got := b.fake.ref("heads/mq/tmp-" + b.key[:16]); got != build.Head {
-		t.Fatalf("mq/tmp at %s, want %s", got, build.Head)
-	}
-	// The same commits BuildBatch makes.
-	other := newBatchRepo(t)
-	if batch := other.build(t, forge.Squash); !slices.Equal(batch.Commits, build.Commits) {
-		t.Fatalf("candidate %v, batch %v", build.Commits, batch.Commits)
+	for _, method := range []forge.MergeMethod{forge.Squash, forge.Merge} {
+		t.Run(string(method), func(t *testing.T) {
+			b := newBatchRepo(t)
+			build, err := b.f.BuildCandidate(t.Context(), b.key, b.base, b.members, method)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if build.Head == "" || len(build.Commits) != len(b.members) || build.Commits[len(build.Commits)-1] != build.Head {
+				t.Fatalf("build %+v", build)
+			}
+			for _, r := range b.fake.requests {
+				if r.Method != http.MethodGet && strings.Contains(r.Path, "mq/batch-") {
+					t.Fatalf("%s %s wrote a batch branch", r.Method, r.Path)
+				}
+				if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/git/refs") && strings.Contains(fmt.Sprint(r.Body["ref"]), "mq/batch-") {
+					t.Fatalf("created a batch branch: %v", r.Body)
+				}
+			}
+			if got := b.fake.ref("heads/mq/tmp-" + b.key[:16]); got != build.Head {
+				t.Fatalf("mq/tmp at %s, want %s", got, build.Head)
+			}
+			// The same commits BuildBatch makes.
+			other := newBatchRepo(t)
+			if batch := other.build(t, method); !slices.Equal(batch.Commits, build.Commits) {
+				t.Fatalf("candidate %v, batch %v", build.Commits, batch.Commits)
+			}
+		})
 	}
 }
 

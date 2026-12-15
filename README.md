@@ -369,7 +369,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 
 `merge_method = "squash"` puts one commit per pull request on main, and `mq` closes each pull
 request with a link to its commit. `merge_method = "merge"` puts one merge commit per pull
-request on main, and GitHub marks each one merged.
+request on main, with the same message, and GitHub marks each one merged.
 
 Set `keep_tested = true` for queues where automation frequently pushes to labeled pull
 requests. A batch keeps the member heads it started with. If it lands, the newer head stays
@@ -418,7 +418,7 @@ paths = ["deploy/**/images/kustomization.yaml"]
 
 A commit that changes only these files does not restart the batch. When the batch passes, `mq`
 rebuilds it on top of the bot's commit and moves main there without a new CI run. It does this
-only if every other file is the same as in the tested batch.
+only if every other file is the same as in the tested batch. This works with both merge methods.
 
 ```mermaid
 ---
