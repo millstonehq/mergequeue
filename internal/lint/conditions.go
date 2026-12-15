@@ -2,185 +2,139 @@ package lint
 
 import (
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/rhysd/actionlint"
 )
 
-// Match quoted literals and identifiers as whole tokens. Only status calls
-// outside string literals can override the implicit success() check.
-var conditionToken = regexp.MustCompile(`(?i)'(?:[^']|'')*'|\b(always|cancelled|failure)\s*\(\s*\)|[a-z_][a-z0-9_-]*`)
+// Bare conditions also accept simple double-quoted words. Leave quoted text
+// inside Actions string literals and the stricter ${{ }} syntax untouched.
+var bareString = regexp.MustCompile(`'[^']*'|"[a-zA-Z0-9_-]+"`)
 
-func runsAfterFailure(expr string) bool {
-	for _, token := range conditionToken.FindAllStringSubmatch(expr, -1) {
-		if token[1] != "" {
-			// The remaining condition may depend on runtime context.
-			return true
-		}
-	}
-	return false
-}
-
-// Bare conditions also accept simple double-quoted words. Inside ${{ }},
-// strings use single quotes with a doubled quote for a literal apostrophe.
-var expressionToken = regexp.MustCompile(`^(?:'(?:[^']|'')*'|"[a-z0-9_-]+"|[a-z_][a-z0-9_-]*(?:\.(?:[a-z_][a-z0-9_-]*|\*))*|==|!=|&&|\|\||[!(),])`)
-
-type conditionParser struct {
-	tokens  []string
-	skipped map[string]bool
-	invalid bool
-}
-
-// batchCondition distinguishes an unknown operand from a malformed expression.
-// Both sides of every operator must parse, even when one decides the result.
-func batchCondition(expr string, skipped map[string]bool) truth {
+func condition(expr string) actionlint.ExprNode {
 	expr = strings.TrimSpace(expr)
-	if expr == "" {
+	if rest, wrapped := strings.CutPrefix(expr, "${{"); wrapped {
+		expr = rest
+	} else {
+		if strings.Contains(expr, `"`) {
+			expr = bareString.ReplaceAllStringFunc(expr, func(s string) string {
+				if s[0] == '"' {
+					return "'" + s[1:len(s)-1] + "'"
+				}
+				return s
+			})
+		}
+		expr += "}}"
+	}
+	lexer := actionlint.NewExprLexer(expr)
+	node, err := actionlint.NewExprParser().Parse(lexer)
+	if err != nil || lexer.Offset() != len(expr) {
+		return nil
+	}
+	return node
+}
+
+// Only a status call can override the implicit success() check.
+func runsAfterFailure(expr string) bool {
+	found := false
+	actionlint.VisitExprNode(condition(expr), func(n, _ actionlint.ExprNode, entering bool) {
+		if call, ok := n.(*actionlint.FuncCallNode); entering && ok && len(call.Args) == 0 {
+			switch strings.ToLower(call.Callee) {
+			case "always", "failure", "cancelled":
+				found = true
+			}
+		}
+	})
+	return found
+}
+
+func batchCondition(expr string, skipped map[string]bool) truth {
+	if strings.TrimSpace(expr) == "" {
 		return isTrue
 	}
-	expr, wrapped := strings.CutPrefix(expr, "${{")
-	if wrapped {
-		var closed bool
-		if expr, closed = strings.CutSuffix(expr, "}}"); !closed {
-			return unknown
-		}
-	}
-	p := conditionParser{skipped: skipped}
-	for rest := strings.TrimSpace(strings.ToLower(expr)); rest != ""; {
-		token := expressionToken.FindString(rest)
-		if token == "" || (wrapped && token[0] == '"') {
-			return unknown
-		}
-		p.tokens = append(p.tokens, token)
-		rest = strings.TrimLeft(rest[len(token):], " \r\n\t")
-	}
-	result := p.or()
-	if p.invalid || len(p.tokens) != 0 {
+	root := condition(expr)
+	if root == nil {
 		return unknown
 	}
-	return result.truth
+	// A malformed call invalidates even a short-circuited branch.
+	valid := true
+	actionlint.VisitExprNode(root, func(n, _ actionlint.ExprNode, entering bool) {
+		if call, ok := n.(*actionlint.FuncCallNode); entering && ok {
+			signatures := actionlint.BuiltinFuncSignatures[strings.ToLower(call.Callee)]
+			if len(signatures) != 0 && !slices.ContainsFunc(signatures, func(sig *actionlint.FuncSignature) bool {
+				return len(call.Args) == len(sig.Params) || sig.VariableLengthParams && len(call.Args) >= len(sig.Params)-1
+			}) {
+				valid = false
+			}
+		}
+	})
+	if !valid {
+		return unknown
+	}
+	return batchValue(root, skipped).truth
 }
 
-func (p *conditionParser) peek() string {
-	if len(p.tokens) == 0 {
-		return ""
-	}
-	return p.tokens[0]
+func propertyOf(n *actionlint.ObjectDerefNode, name string) bool {
+	v, ok := n.Receiver.(*actionlint.VariableNode)
+	return ok && v.Name == name
 }
 
-func (p *conditionParser) take(token string) bool {
-	if p.peek() != token {
-		return false
-	}
-	p.tokens = p.tokens[1:]
-	return true
-}
-
-// && and || return an operand. With an unknown left operand, sometimes
-// only the truth of the result is known, not its value in a comparison.
-func (p *conditionParser) or() value {
-	left := p.and()
-	for p.take("||") {
-		right := p.and()
-		if left.truth == isFalse {
-			left = right
-		} else if left.truth == unknown && right.truth == isTrue {
-			left = value{truth: isTrue}
+func batchValue(node actionlint.ExprNode, skipped map[string]bool) value {
+	eval := func(n actionlint.ExprNode) value { return batchValue(n, skipped) }
+	switch n := node.(type) {
+	case *actionlint.BoolNode:
+		return boolean(n.Value)
+	case *actionlint.StringNode:
+		return literal(strings.ToLower(n.Value))
+	case *actionlint.ObjectDerefNode:
+		if propertyOf(n, "github") {
+			switch n.Property {
+			case "event_name":
+				return literal("push")
+			case "ref":
+				return value{truth: isTrue, kind: prefix, text: "refs/heads/" + batchPrefix}
+			case "ref_name":
+				return value{truth: isTrue, kind: prefix, text: batchPrefix}
+			}
 		}
-	}
-	return left
-}
-
-func (p *conditionParser) and() value {
-	left := p.comparison()
-	for p.take("&&") {
-		right := p.comparison()
-		if left.truth == isTrue {
-			left = right
-		} else if left.truth == unknown && right.truth == isFalse {
-			left = value{truth: isFalse}
+		if dep, ok := n.Receiver.(*actionlint.ObjectDerefNode); ok && propertyOf(dep, "needs") && n.Property == "result" && skipped[dep.Property] {
+			return literal("skipped")
 		}
-	}
-	return left
-}
-
-func (p *conditionParser) comparison() value {
-	left := p.unary()
-	for p.peek() == "==" || p.peek() == "!=" {
-		op := p.peek()
-		p.take(op)
-		left = equal(left, p.unary())
-		if op == "!=" {
-			left = left.not()
+	case *actionlint.NotOpNode:
+		return eval(n.Operand).not()
+	case *actionlint.CompareOpNode:
+		if n.Kind.IsEqualityOp() {
+			v := equal(eval(n.Left), eval(n.Right))
+			if n.Kind == actionlint.CompareOpNodeKindNotEq {
+				return v.not()
+			}
+			return v
 		}
-	}
-	return left
-}
-
-func (p *conditionParser) unary() value {
-	if p.take("!") {
-		return p.unary().not()
-	}
-	if p.take("(") {
-		v := p.or()
-		if !p.take(")") {
-			p.invalid = true
+	case *actionlint.LogicalOpNode:
+		// && and || return an operand. Sometimes only its truth is known.
+		left, right := eval(n.Left), eval(n.Right)
+		decisive := isTrue
+		if n.Kind == actionlint.LogicalOpNodeKindAnd {
+			decisive = isFalse
 		}
-		return v
-	}
-	token := p.peek()
-	switch token {
-	case "", ")", ",", "==", "!=", "&&", "||":
-		p.invalid = true
-		return value{}
-	}
-	p.take(token)
-	switch token {
-	case "true", "false":
-		return boolean(token == "true")
-	case "github.event_name":
-		return literal("push")
-	case "github.ref":
-		return value{truth: isTrue, kind: prefix, text: "refs/heads/" + batchPrefix}
-	case "github.ref_name":
-		return value{truth: isTrue, kind: prefix, text: batchPrefix}
-	}
-	if token[0] == '\'' || token[0] == '"' {
-		return literal(strings.ReplaceAll(token[1:len(token)-1], "''", "'"))
-	}
-	if p.take("(") {
-		return p.call(token)
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) == 3 && parts[0] == "needs" && parts[2] == "result" && p.skipped[parts[1]] {
-		return literal("skipped")
-	}
-	return value{}
-}
-
-func (p *conditionParser) call(name string) value {
-	var args []value
-	if !p.take(")") {
-		args = append(args, p.or())
-		for p.take(",") {
-			args = append(args, p.or())
+		if left.truth == decisive {
+			return left
 		}
-		if !p.take(")") {
-			p.invalid = true
+		if left.truth != unknown {
+			return right
 		}
-	}
-	switch name {
-	case "always", "success", "failure", "cancelled":
-		if len(args) != 0 {
-			p.invalid = true
+		if right.truth == decisive {
+			return value{truth: decisive}
 		}
-		if name == "always" {
+	case *actionlint.FuncCallNode:
+		name := strings.ToLower(n.Callee)
+		switch name {
+		case "always":
 			return boolean(true)
+		case "startswith", "endswith", "contains":
+			return stringTest(name, eval(n.Args[0]), eval(n.Args[1]))
 		}
-	case "startswith", "contains", "endswith":
-		if len(args) != 2 {
-			p.invalid = true
-			return value{}
-		}
-		return stringTest(name, args[0], args[1])
 	}
 	return value{}
 }

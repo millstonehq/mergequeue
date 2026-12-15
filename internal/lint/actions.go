@@ -8,39 +8,24 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
-	"go.yaml.in/yaml/v4"
+	"github.com/rhysd/actionlint"
 )
 
 const actionsDir = ".github/workflows"
 const batchPrefix = "mq/batch-"
 
-type actionsWorkflow struct {
-	Name string
-	On   yaml.Node
-	Jobs map[string]struct {
-		If      string
-		Needs   jobNeeds
-		Timeout string `yaml:"timeout-minutes"`
-		Steps   []actionsStep
+func text(s *actionlint.String) string {
+	if s == nil {
+		return ""
 	}
-}
-
-type jobNeeds []string
-
-func (n *jobNeeds) UnmarshalYAML(node *yaml.Node) error {
-	if node.Kind == yaml.ScalarNode {
-		*n = jobNeeds{node.Value}
-		return nil
-	}
-	return node.Decode((*[]string)(n))
+	return s.Value
 }
 
 // Evaluate dependencies first, but expose only a job's direct needs to its if.
 // A missing dependency or a cycle gives no evidence that a job was skipped.
-func (w actionsWorkflow) excludedJobs() map[string]bool {
+func excludedJobs(w *actionlint.Workflow) map[string]bool {
 	excluded := make(map[string]bool)
 	var visit func(string) bool
 	visit = func(id string) bool {
@@ -49,26 +34,21 @@ func (w actionsWorkflow) excludedJobs() map[string]bool {
 		}
 		excluded[id] = false
 		job := w.Jobs[id]
+		if job == nil {
+			return false
+		}
 		skipped := make(map[string]bool)
 		for _, need := range job.Needs {
-			skipped[strings.ToLower(need)] = visit(need)
+			name := strings.ToLower(need.Value)
+			skipped[name] = visit(name)
 		}
-		excluded[id] = batchCondition(job.If, skipped) == isFalse
+		excluded[id] = batchCondition(text(job.If), skipped) == isFalse
 		return excluded[id]
 	}
 	for id := range w.Jobs {
 		visit(id)
 	}
 	return excluded
-}
-
-type pushFilter struct {
-	Branches       []string
-	BranchesIgnore []string `yaml:"branches-ignore"`
-	Tags           []string
-	TagsIgnore     []string `yaml:"tags-ignore"`
-	Paths          []string
-	PathsIgnore    []string `yaml:"paths-ignore"`
 }
 
 func readActions(root string) ([]workflow, error) {
@@ -106,21 +86,36 @@ func readActions(root string) ([]workflow, error) {
 	return workflows, nil
 }
 
+// actionlint also diagnoses unrelated workflow schema issues. Only a failure
+// to produce a syntax tree prevents mq from checking its own rules.
+func parseActions(data []byte) (*actionlint.Workflow, error) {
+	w, diagnostics := actionlint.Parse(data)
+	if w == nil {
+		return nil, diagnostics[0]
+	}
+	return w, nil
+}
+
 func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error) {
-	var raw actionsWorkflow
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return workflow{}, err
-	}
-	w := workflow{name: raw.Name, file: file}
-	if w.name == "" {
-		w.name = file // GitHub displays the workflow path when name is omitted.
-	}
-	push, err := actionsPush(raw.On)
+	raw, err := parseActions(data)
 	if err != nil {
 		return workflow{}, err
 	}
-	if push != nil && push.includesBranches() {
-		matches, err := compileBranches(*push)
+	w := workflow{name: text(raw.Name), file: file}
+	if w.name == "" {
+		w.name = file // GitHub displays the workflow path when name is omitted.
+	}
+	for _, event := range raw.On {
+		push, ok := event.(*actionlint.WebhookEvent)
+		// In a flow mapping like {push:, ...}, the YAML lexer keeps
+		// the colon on the unquoted event name.
+		if !ok || !(push.EventName() == "push" || !push.Hook.Quoted && push.EventName() == "push:") {
+			continue
+		}
+		if push.Branches == nil && push.BranchesIgnore == nil && (push.Tags != nil || push.TagsIgnore != nil) {
+			continue
+		}
+		matches, err := compileBranches(push)
 		if err != nil {
 			return workflow{}, err
 		}
@@ -129,93 +124,22 @@ func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error
 		_, allBatches := matches.coverage(batchPrefix, true)
 		w.batchPush = allBatches && push.Paths == nil && push.PathsIgnore == nil
 	}
-	excluded := raw.excludedJobs()
-	for _, id := range slices.Sorted(maps.Keys(raw.Jobs)) {
-		rawJob := raw.Jobs[id]
-		j := job{id: id, excludesBatch: excluded[id]}
-		j.timeout.minutes, _ = strconv.Atoi(rawJob.Timeout)
-		j.timeout.dynamic = strings.Contains(rawJob.Timeout, "${{")
-		hasRerun, allRerunsUseIDs := false, true
-		for index, step := range rawJob.Steps {
-			visit := func(script string, afterFailure bool) {
-				for _, command := range shellCommands(script) {
-					args, ok := mqArgs(command)
-					if !ok {
-						continue
-					}
-					switch args[0].value {
-					case "slot":
-						j.replaySlot = true
-					case "report":
-						var rerun, junit option
-						var start bool
-						options, unknown := reportOptions(args[1:])
-						for _, opt := range options {
-							unknown = unknown || opt.dynamic
-							switch opt.name {
-							case "start":
-								start, _ = strconv.ParseBool(opt.value)
-							case "rerun":
-								rerun = opt
-							case "junit":
-								junit = opt
-							}
-						}
-						if rerun.value != "" && !unknown {
-							hasRerun = true
-							allRerunsUseIDs = allRerunsUseIDs && testIDsReference.MatchString(rerun.value)
-						}
-						j.reportArgsUnknown = j.reportArgsUnknown || unknown
-						if index == 0 {
-							j.startReport = j.startReport || (start && rerun.value != "")
-							j.firstReportArgsUnknown = j.firstReportArgsUnknown || unknown
-						}
-						if !start || unknown {
-							j.finalReport = j.finalReport || afterFailure
-							j.junit = j.junit || junit.value != ""
-						}
-					}
-				}
-			}
-			if err := r.visitStep(step, runsAfterFailure(step.If), nil, visit); err != nil {
-				return workflow{}, fmt.Errorf("job %s: %w", id, err)
+	excluded := excludedJobs(raw)
+	for _, rawJob := range slices.SortedFunc(maps.Values(raw.Jobs), func(a, b *actionlint.Job) int {
+		return strings.Compare(a.ID.Value, b.ID.Value)
+	}) {
+		id := rawJob.ID.Value
+		j := job{id: id, excludesBatch: excluded[strings.ToLower(id)]}
+		if t := rawJob.TimeoutMinutes; t != nil {
+			j.timeout.dynamic = t.Expression != nil
+			if float64(int(t.Value)) == t.Value {
+				j.timeout.minutes = int(t.Value)
 			}
 		}
-		j.rerunUsesIDs = (hasRerun || j.reportArgsUnknown) && allRerunsUseIDs
+		if err := r.readSteps(&j, rawJob.Steps); err != nil {
+			return workflow{}, fmt.Errorf("job %s: %w", j.id, err)
+		}
 		w.jobs = append(w.jobs, j)
 	}
 	return w, nil
-}
-
-func (p pushFilter) includesBranches() bool {
-	return p.Branches != nil || p.BranchesIgnore != nil || (p.Tags == nil && p.TagsIgnore == nil)
-}
-
-func actionsPush(on yaml.Node) (*pushFilter, error) {
-	switch on.Kind {
-	case yaml.AliasNode:
-		return actionsPush(*on.Alias)
-	case yaml.ScalarNode:
-		if on.Value == "push" {
-			return &pushFilter{}, nil
-		}
-	case yaml.SequenceNode:
-		for _, event := range on.Content {
-			if event.Value == "push" {
-				return &pushFilter{}, nil
-			}
-		}
-	case yaml.MappingNode:
-		for i := 0; i < len(on.Content); i += 2 {
-			if on.Content[i].Value != "push" {
-				continue
-			}
-			var push pushFilter
-			if err := on.Content[i+1].Decode(&push); err != nil {
-				return nil, err
-			}
-			return &push, nil
-		}
-	}
-	return nil, nil
 }

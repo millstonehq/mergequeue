@@ -6,6 +6,8 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
+
+	"github.com/rhysd/actionlint"
 )
 
 type branchPattern struct {
@@ -18,19 +20,25 @@ type branchFilter struct {
 	defaultInclude bool
 }
 
-func compileBranches(push pushFilter) (branchFilter, error) {
+func compileBranches(push *actionlint.WebhookEvent) (branchFilter, error) {
 	filter := branchFilter{defaultInclude: push.Branches == nil}
-	for _, original := range append(slices.Clone(push.Branches), push.BranchesIgnore...) {
-		pattern, negate := strings.CutPrefix(original, "!")
-		expr, err := syntax.Parse(branchRegexp(pattern), syntax.Perl)
-		if err != nil {
-			return filter, fmt.Errorf("invalid branch filter %q: %w", original, err)
+	for _, group := range []*actionlint.WebhookEventFilter{push.Branches, push.BranchesIgnore} {
+		if group == nil {
+			continue
 		}
-		prog, err := syntax.Compile(expr.Simplify())
-		if err != nil {
-			return filter, err
+		for _, item := range group.Values {
+			original := item.Value
+			pattern, negate := strings.CutPrefix(original, "!")
+			expr, err := syntax.Parse(branchRegexp(pattern), syntax.Perl)
+			if err != nil {
+				return filter, fmt.Errorf("invalid branch filter %q: %w", original, err)
+			}
+			prog, err := syntax.Compile(expr.Simplify())
+			if err != nil {
+				return filter, err
+			}
+			filter.patterns = append(filter.patterns, branchPattern{prog, !negate && !filter.defaultInclude})
 		}
-		filter.patterns = append(filter.patterns, branchPattern{prog, !negate && !filter.defaultInclude})
 	}
 	return filter, nil
 }

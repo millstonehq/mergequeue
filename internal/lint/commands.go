@@ -1,173 +1,160 @@
 package lint
 
 import (
+	"flag"
+	"io"
 	"path"
 	"regexp"
 	"strings"
-	"unicode"
+
+	"github.com/rhysd/actionlint"
+	"mvdan.cc/sh/v3/expand"
+	"mvdan.cc/sh/v3/pattern"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 var testIDsReference = regexp.MustCompile(`\$MQ_TEST_IDS_FILE\b|\$\{MQ_TEST_IDS_FILE\}`)
-var assignment = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z_0-9]*=`)
 
-type shellWord struct {
-	value   string
-	dynamic bool
+func (r *actionsReader) readSteps(j *job, steps []*actionlint.Step) error {
+	var hasRerun, ignoresIDs bool
+	for index, step := range steps {
+		visit := func(script string, afterFailure bool) {
+			for _, args := range mqCommands(script) {
+				command, known := shellLiteral(args[0])
+				if !known {
+					continue
+				}
+				if command == "slot" {
+					j.replaySlot = true
+				}
+				if command != "report" {
+					continue
+				}
+				report, known := reportOptions(args[1:])
+				if report.rerun != "" {
+					hasRerun = true
+					ignoresIDs = ignoresIDs || !testIDsReference.MatchString(report.rerun)
+				}
+				j.reportArgsUnknown = j.reportArgsUnknown || !known
+				if index == 0 {
+					j.startReport = j.startReport || report.start && report.rerun != ""
+					j.firstReportArgsUnknown = j.firstReportArgsUnknown || !known
+				}
+				if !report.start {
+					j.finalReport = j.finalReport || afterFailure
+					j.junit = j.junit || report.junit != ""
+				}
+			}
+		}
+		if err := r.visitStep(step, nil, nil, true, visit); err != nil {
+			return err
+		}
+	}
+	j.rerunUsesIDs = (hasRerun || j.reportArgsUnknown) && !ignoresIDs
+	return nil
 }
 
-// shellCommands recognizes literal commands without evaluating shell expansions.
-func shellCommands(script string) [][]shellWord {
-	var commands [][]shellWord
-	var command []shellWord
-	var word strings.Builder
-	var quote rune
-	var inWord, dynamic bool
-	flushWord := func() {
-		if inWord {
-			command = append(command, shellWord{word.String(), dynamic})
-			word.Reset()
-			inWord = false
-			dynamic = false
+// Actions interpolates before the shell sees quoting, even inside single quotes.
+const runtimeExpression = "${__mq_runtime_expression}"
+
+func mqCommands(script string) [][]*syntax.Word {
+	script = interpolate(script, func(actionlint.ExprNode, string) string { return runtimeExpression })
+	// Keep complete commands from partial trees. Recovered words are unknown.
+	file, _ := syntax.NewParser(syntax.RecoverErrors(1)).Parse(strings.NewReader(script), "")
+	var commands [][]*syntax.Word
+	syntax.Walk(file, func(n syntax.Node) bool {
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
 		}
-	}
-	flushCommand := func() {
-		flushWord()
-		if len(command) != 0 {
-			commands = append(commands, command)
-			command = nil
+		args := call.Args
+		// The shell parser separates assignments before a command. Assignments
+		// following env are arguments of the wrapper.
+		for len(args) >= 2 {
+			name, known := shellLiteral(args[0])
+			if known && (name == "env" || name == "command") || envAssignment(args[0]) {
+				args = args[1:]
+				continue
+			}
+			if known && path.Base(name) == "mq" || !known && mqSuffix(args[0]) {
+				commands = append(commands, args[1:])
+			}
+			break
 		}
-	}
-	chars := []rune(script)
-	for i := 0; i < len(chars); i++ {
-		c := chars[i]
-		switch {
-		case c == '\\' && quote != '\'' && i+1 < len(chars):
-			next := chars[i+1]
-			if quote == 0 || strings.ContainsRune("\"\\$`\n", next) {
-				i++
-				if next != '\n' {
-					inWord = true
-					word.WriteRune(next)
-				}
-			} else {
-				word.WriteRune(c)
-			}
-		case c == '$' && i+1 < len(chars) && chars[i+1] == '{' && i+2 < len(chars) && chars[i+2] == '{':
-			end := strings.Index(string(chars[i+3:]), "}}")
-			if end >= 0 {
-				length := len([]rune(string(chars[i+3:])[:end]))
-				word.WriteString(string(chars[i : i+length+5]))
-				i += length + 4
-				inWord, dynamic = true, true
-			} else {
-				word.WriteRune(c)
-				inWord = true
-			}
-		case quote != '\'' && (c == '`' || c == '$' && i+1 < len(chars) && strings.ContainsRune("({", chars[i+1])):
-			start := i
-			if c == '$' {
-				i++
-			}
-			i = expansionEnd(chars, i)
-			word.WriteString(string(chars[start : i+1]))
-			inWord, dynamic = true, true
-		case c == '$' && quote != '\'' && i+1 < len(chars) && (unicode.IsLetter(chars[i+1]) || strings.ContainsRune("_0123456789@*#?$!-", chars[i+1])):
-			word.WriteRune(c)
-			inWord, dynamic = true, true
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			} else {
-				word.WriteRune(c)
-			}
-		case c == '\'' || c == '"':
-			quote = c
-			inWord = true
-		case c == '#' && !inWord:
-			for i+1 < len(chars) && chars[i+1] != '\n' {
-				i++
-			}
-		case strings.ContainsRune("\n;|&", c):
-			flushCommand()
-		case unicode.IsSpace(c):
-			flushWord()
-		default:
-			inWord = true
-			word.WriteRune(c)
-		}
-	}
-	if quote == 0 {
-		flushCommand()
-	}
+		return false
+	})
 	return commands
 }
 
-// expansionEnd keeps command substitutions and parameter expansions in one
-// word, even when their contents have quotes or shell separators.
-func expansionEnd(chars []rune, start int) int {
-	opener := chars[start]
-	closer := map[rune]rune{'(': ')', '{': '}', '`': '`'}[opener]
-	var quote rune
-	for i := start + 1; i < len(chars); i++ {
-		c := chars[i]
-		switch {
-		case c == '\\' && quote != '\'' && i+1 < len(chars):
-			i++
-		case quote == 0 && c == closer:
-			return i
-		case quote != '\'' && c == '$' && i+1 < len(chars) && strings.ContainsRune("({", chars[i+1]):
-			i = expansionEnd(chars, i+1)
-		case quote == 0 && c == opener:
-			i = expansionEnd(chars, i)
-		case quote != 0 && c == quote:
-			quote = 0
-		case quote == 0 && (c == '\'' || c == '"'):
-			quote = c
-		}
+func envAssignment(word *syntax.Word) bool {
+	first, ok := word.Parts[0].(*syntax.Lit)
+	if !ok {
+		return false
 	}
-	return len(chars) - 1
+	key, _, assigned := strings.Cut(first.Value, "=")
+	return assigned && syntax.ValidName(key)
 }
 
-func mqArgs(command []shellWord) ([]shellWord, bool) {
-	for len(command) > 0 && (assignment.MatchString(command[0].value) || command[0].value == "env" || command[0].value == "command") {
-		command = command[1:]
+// A runtime directory can still leave a known executable, e.g. "$RUNNER_TEMP/mq".
+func mqSuffix(w *syntax.Word) bool {
+	parts := w.Parts
+	if q, ok := parts[len(parts)-1].(*syntax.DblQuoted); ok {
+		parts = q.Parts
 	}
-	if len(command) >= 2 && path.Base(command[0].value) == "mq" && !command[1].dynamic {
-		return command[1:], true
+	if len(parts) == 0 {
+		return false
 	}
-	return nil, false
+	lit, ok := parts[len(parts)-1].(*syntax.Lit)
+	return ok && strings.HasSuffix(lit.Value, "/mq")
 }
 
-type option struct {
-	name, value string
-	dynamic     bool
+// Let mvdan resolve quotes and escapes only for literal words. Never expand
+// variables, look up users, or run command substitutions.
+func shellLiteral(w *syntax.Word) (string, bool) {
+	if w.End().IsRecovered() || syntax.SplitBraces(w) {
+		return "", false
+	}
+	for i, part := range w.Parts {
+		if lit, ok := part.(*syntax.Lit); ok && (i == 0 && strings.HasPrefix(lit.Value, "~") || pattern.HasMeta(lit.Value, 0)) {
+			return "", false
+		}
+	}
+	for node := range syntax.Preorder(w) {
+		switch node.(type) {
+		case *syntax.Word, *syntax.Lit, *syntax.SglQuoted, *syntax.DblQuoted:
+		default:
+			return "", false
+		}
+	}
+	s, err := expand.Literal(nil, w)
+	return s, err == nil && !strings.Contains(s, runtimeExpression)
 }
 
-func reportOptions(args []shellWord) ([]option, bool) {
-	var options []option
-	for len(args) != 0 {
-		arg := args[0].value
-		dynamic := args[0].dynamic
-		args = args[1:]
-		name, value, equal := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if dynamic && (!equal || strings.ContainsAny(name, "$`")) {
-			return options, true
+type reportFlags struct {
+	start        bool
+	junit, rerun string
+}
+
+func reportOptions(words []*syntax.Word) (reportFlags, bool) {
+	args := make([]string, len(words))
+	for i, w := range words {
+		arg, ok := shellLiteral(w)
+		if !ok {
+			return reportFlags{}, false
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "--" {
-			break
-		}
-		switch name {
-		case "start":
-			if !equal {
-				value = "true"
-			}
-		case "job", "whole", "junit", "rerun", "test-id":
-			if !equal && len(args) != 0 && !strings.HasPrefix(args[0].value, "-") {
-				value, dynamic = args[0].value, args[0].dynamic
-				args = args[1:]
-			}
-		}
-		options = append(options, option{name, value, dynamic})
+		args[i] = arg
 	}
-	return options, false
+	var report reportFlags
+	flags := flag.NewFlagSet("report", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.BoolVar(&report.start, "start", false, "")
+	flags.StringVar(&report.junit, "junit", "", "")
+	flags.StringVar(&report.rerun, "rerun", "", "")
+	for _, name := range []string{"job", "whole", "test-id"} {
+		flags.String(name, "", "")
+	}
+	if flags.Parse(args) != nil || flags.NArg() != 0 {
+		return reportFlags{}, false
+	}
+	return report, true
 }
