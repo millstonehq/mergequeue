@@ -154,23 +154,23 @@ func (f *Forge) Main(ctx context.Context) (string, error) {
 	return sha, err
 }
 
-func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
+func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	pulls, err := all(func(o gh.ListOptions) ([]*gh.PullRequest, *gh.Response, error) {
 		return f.api.PullRequests.List(ctx, f.owner, f.repo, &gh.PullRequestListOptions{State: "open", Base: f.cfg.BaseBranch, ListOptions: o})
 	})
 	if err != nil {
 		return nil, err
 	}
-	var changes []machine.Change
+	var changes []forge.Change
 	for _, pr := range pulls {
 		if !hasLabel(pr, f.cfg.Label) {
 			continue
 		}
-		change := machine.Change{ID: pr.GetNumber(), Head: pr.GetHead().GetSHA()}
+		change := forge.Change{Change: machine.Change{ID: pr.GetNumber(), Head: pr.GetHead().GetSHA()}}
 		at, err := f.labeledAt(ctx, change.ID)
 		if err == nil {
 			change.LabeledAt = at
-			change.Ready, err = f.ready(ctx, change.Head)
+			err = f.readChecks(ctx, &change)
 		}
 		if err != nil {
 			change.Ready = false
@@ -210,26 +210,28 @@ func (f *Forge) labeledAt(ctx context.Context, id int) (time.Time, error) {
 	return latest, nil
 }
 
-// ready reports whether every required check passed on head. The newest check run of a
+// readChecks records whether every required check passed and the first terminal failure. The newest check run of a
 // name decides it, as in GitHub's required checks, and a skipped run passes. A name
 // reported both as a check run and as a commit status must pass in both.
-func (f *Forge) ready(ctx context.Context, head string) (bool, error) {
+func (f *Forge) readChecks(ctx context.Context, change *forge.Change) error {
 	if len(f.cfg.RequiredChecks) == 0 {
-		return true, nil
+		change.Ready = true
+		return nil
 	}
+	head := change.Head
 	runs, err := all(func(o gh.ListOptions) ([]*gh.CheckRun, *gh.Response, error) {
 		res, resp, err := f.api.Checks.ListCheckRunsForRef(ctx, f.owner, f.repo, head, &gh.ListCheckRunsOptions{Filter: gh.Ptr("latest"), ListOptions: o})
 		return res.GetCheckRuns(), resp, err
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
 	statuses, err := all(func(o gh.ListOptions) ([]*gh.RepoStatus, *gh.Response, error) {
 		res, resp, err := f.api.Repositories.GetCombinedStatus(ctx, f.owner, f.repo, head, &o)
 		return res.GetStatuses(), resp, err
 	})
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	newest := map[string]*gh.CheckRun{}
@@ -243,23 +245,39 @@ func (f *Forge) ready(ctx context.Context, head string) (bool, error) {
 		prior, seen := passed[name]
 		passed[name] = ok && (!seen || prior)
 	}
+	failed := map[string]string{}
 	for name, run := range newest {
-		observe(name, run.GetStatus() == "completed" && (run.GetConclusion() == "success" || run.GetConclusion() == "skipped"))
+		completed := run.GetStatus() == "completed"
+		conclusion := run.GetConclusion()
+		ok := completed && (conclusion == "success" || conclusion == "skipped")
+		observe(name, ok)
+		if completed && !ok && conclusion != "" {
+			failed[name] = conclusion
+		}
 	}
 	// The combined status holds the newest status of each context.
 	seen := map[string]bool{}
 	for _, s := range statuses {
 		if !seen[s.GetContext()] {
 			seen[s.GetContext()] = true
-			observe(s.GetContext(), s.GetState() == "success")
+			name, state := s.GetContext(), s.GetState()
+			observe(name, state == "success")
+			if (state == "failure" || state == "error") && failed[name] == "" {
+				failed[name] = state
+			}
+			if name == statusContext {
+				change.QueueStatus = forge.Status{State: forge.StatusState(state), Description: s.GetDescription(), URL: s.GetTargetURL()}
+			}
 		}
 	}
+	change.Ready = true
 	for _, name := range f.cfg.RequiredChecks {
-		if !passed[name] {
-			return false, nil
+		change.Ready = change.Ready && passed[name]
+		if conclusion := failed[name]; change.FailedCheck == "" && conclusion != "" {
+			change.FailedCheck = truncate(name, 138-len(conclusion)) + ": " + conclusion
 		}
 	}
-	return true, nil
+	return nil
 }
 
 func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error {

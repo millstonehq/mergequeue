@@ -114,7 +114,7 @@ func (c *tickClient) Main(ctx context.Context) (string, error) {
 	return c.Forge.Main(ctx)
 }
 
-func (c *tickClient) Changes(ctx context.Context) ([]machine.Change, error) {
+func (c *tickClient) Changes(ctx context.Context) ([]forge.Change, error) {
 	c.step()
 	return c.Forge.Changes(ctx)
 }

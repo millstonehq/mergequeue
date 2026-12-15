@@ -62,11 +62,15 @@ func (h *fakeHub) Main(context.Context) (string, error) {
 	return h.main, nil
 }
 
-func (h *fakeHub) Changes(context.Context) ([]machine.Change, error) {
+func (h *fakeHub) Changes(context.Context) ([]forge.Change, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.call("Changes")
-	return slices.Clone(h.changes), nil
+	var changes []forge.Change
+	for _, c := range h.changes {
+		changes = append(changes, forge.Change{Change: c})
+	}
+	return changes, nil
 }
 
 func (h *fakeHub) ReadRecord(context.Context) ([]byte, string, error) {

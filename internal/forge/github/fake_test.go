@@ -447,6 +447,7 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case "POST /statuses/{sha}":
 		body["sha"] = params["sha"]
 		f.created = append(f.created, body)
+		f.statuses[params["sha"]] = append([]map[string]any{body}, f.statuses[params["sha"]]...)
 		reply(w, http.StatusCreated, body)
 	case "GET /issues/{issue_number}/comments":
 		var items []any

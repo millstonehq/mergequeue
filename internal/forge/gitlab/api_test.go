@@ -357,7 +357,7 @@ func TestUnread(t *testing.T) {
 		changes, err := f.Changes(ctx)
 		a := f.inspect(ctx, mergeRequest{IID: 1, SHA: head}, map[string]pipeline{})
 		if err != nil || len(changes) != 1 || changes[0].ID != 1 || changes[0].Head != head ||
-			changes[0].Ready != c.ready || changes[0] != a.Change || a.Unread != c.unread ||
+			changes[0].Ready != c.ready || changes[0].Change != a.Change || a.Unread != c.unread ||
 			(changes[0].LabeledAt.IsZero() != strings.HasSuffix(c.key, "/resource_label_events")) {
 			t.Errorf("%s: %+v, %+v, %v", name, changes, a, err)
 		}

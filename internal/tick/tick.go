@@ -163,9 +163,13 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		note("read main", err)
 		return Result{Phase: rec.Phase}, err
 	}
-	if obs.Changes, err = q.Forge.Changes(ctx); err != nil {
+	changes, err := q.Forge.Changes(ctx)
+	if err != nil {
 		note("read pull requests", err)
 		return Result{Phase: rec.Phase}, err
+	}
+	for _, change := range changes {
+		obs.Changes = append(obs.Changes, change.Change)
 	}
 	// A main that moved on top of the head being published means the fast-forward landed.
 	// Not knowing must not read as "main moved": that would batch the published PRs again.
@@ -296,7 +300,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	for _, m := range next.Members {
 		line.Members = append(line.Members, m.ID)
 	}
-	report(ctx, q, obs.Changes, prev, next, &runs, reason, note)
+	report(ctx, q, changes, prev, next, &runs, reason, note)
 	for id, ex := range next.Excluded {
 		if _, was := prev.Excluded[id]; !was {
 			if line.Excluded == nil {

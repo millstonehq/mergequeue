@@ -28,7 +28,7 @@ type Forge interface {
 	Main(ctx context.Context) (string, error)
 	// Changes lists open PRs targeting the base branch that carry the queue label. A PR whose
 	// details cannot be read is returned with Ready false, never as an error for the whole list.
-	Changes(ctx context.Context) ([]machine.Change, error)
+	Changes(ctx context.Context) ([]Change, error)
 
 	// ReadRecord returns the queue record from the mq/state branch and the commit holding it,
 	// or nil data and "" when the branch does not exist.
@@ -70,6 +70,13 @@ type Forge interface {
 	UpsertIssue(ctx context.Context, title, body string, open bool) error
 	// DeleteBranches deletes mq/batch-* branches other than keep.
 	DeleteBranches(ctx context.Context, keep string) error
+}
+
+// Change carries the machine input and the status information used by the reporter.
+type Change struct {
+	machine.Change
+	FailedCheck string
+	QueueStatus Status
 }
 
 type StatusState string

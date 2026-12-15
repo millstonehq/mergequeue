@@ -20,14 +20,11 @@ func reportStopped(ctx context.Context, q Queue, reason string, note func(string
 
 // report tells people what the tick did. It returns nothing: a failure here is logged through
 // note and never reaches the queue's progress (DESIGN.md guarantee 4).
-func report(ctx context.Context, q Queue, changes []machine.Change, prev, next machine.Record, runs *ci.Runs, reason string, note func(string, error)) {
-	if equal(prev, next) {
-		return
-	}
-
+func report(ctx context.Context, q Queue, changes []forge.Change, prev, next machine.Record, runs *ci.Runs, reason string, note func(string, error)) {
+	changed := !equal(prev, next)
 	for _, c := range changes {
 		ex, now := next.Excluded[c.ID]
-		if _, before := prev.Excluded[c.ID]; !now || before || ex.Head != c.Head {
+		if _, before := prev.Excluded[c.ID]; !changed || !now || before || ex.Head != c.Head {
 			continue
 		}
 		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
@@ -51,28 +48,41 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 	position := 0
 	for _, c := range changes {
 		status := forge.Status{State: forge.StatusPending}
+		inBatch := slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && (!q.Config.KeepTested || m.Head == c.Head) })
 		switch ex, out := next.Excluded[c.ID]; {
 		case out && ex.Head == c.Head && ex.Reason == "merged":
 			continue
 		case out && ex.Head == c.Head:
 			status = forge.Status{State: forge.StatusFailure, Description: "Removed: " + ex.Reason}
-		case slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && (!q.Config.KeepTested || m.Head == c.Head) }):
+		case inBatch:
 			status.Description = fmt.Sprintf("In the batch (%s)", next.Phase)
 			if runs != nil {
 				status.URL = runs.URL
 			}
 		case !c.Ready:
-			status.Description = "Waiting for its own required checks"
+			status = requiredChecksStatus(c)
 		default:
 			position++
 			status.Description = fmt.Sprintf("Queued, position %d", position)
 		}
-		if len(status.Description) > 140 {
-			status.Description = status.Description[:137] + "..."
+		description := []rune(status.Description)
+		if len(description) > 140 {
+			status.Description = string(description[:137]) + "..."
+		}
+		if !changed {
+			ex, out := next.Excluded[c.ID]
+			excluded := out && ex.Head == c.Head
+			if c.Ready || excluded || inBatch ||
+				(c.FailedCheck == "" && c.QueueStatus.State != forge.StatusFailure) || status == c.QueueStatus {
+				continue
+			}
 		}
 		note("status", q.Forge.SetStatus(ctx, c.Head, status))
 	}
 
+	if !changed {
+		return
+	}
 	if prev.Phase != machine.Idle && next.Phase == machine.Idle {
 		note("delete batch branches", q.Forge.DeleteBranches(ctx, ""))
 		if prev.Head != "" && reason != "merged" {
@@ -103,4 +113,11 @@ func report(ctx context.Context, q Queue, changes []machine.Change, prev, next m
 		fmt.Fprintf(&b, "\nRemoved from the queue:\n%s\n", strings.Join(out, "\n"))
 	}
 	note("issue", q.Forge.UpsertIssue(ctx, issueTitle, b.String(), true))
+}
+
+func requiredChecksStatus(c forge.Change) forge.Status {
+	if c.FailedCheck != "" {
+		return forge.Status{State: forge.StatusFailure, Description: c.FailedCheck}
+	}
+	return forge.Status{State: forge.StatusPending, Description: "Waiting for its own required checks"}
 }

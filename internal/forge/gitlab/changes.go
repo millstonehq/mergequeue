@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/millstonehq/mergequeue/internal/forge"
 	"github.com/millstonehq/mergequeue/internal/gitlabapi"
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
@@ -78,7 +79,7 @@ func (f *Forge) inspect(ctx context.Context, mr mergeRequest, pipelines map[stri
 	return a
 }
 
-func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
+func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	listed, err := gitlabapi.All[mergeRequest](ctx, f.api, "/merge_requests", url.Values{
 		"state": {"opened"}, "target_branch": {f.cfg.BaseBranch}, "labels": {f.cfg.Label},
 		// Asks GitLab to recompute stale conflict flags.
@@ -87,12 +88,12 @@ func (f *Forge) Changes(ctx context.Context) ([]machine.Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	var changes []machine.Change
+	var changes []forge.Change
 	heads := map[int]string{}
 	pipelines := map[string]pipeline{}
 	for _, mr := range listed {
 		a := f.inspect(ctx, mr, pipelines)
-		changes = append(changes, a.Change)
+		changes = append(changes, forge.Change{Change: a.Change})
 		heads[mr.IID] = mr.SHA
 	}
 	f.headsMu.Lock()

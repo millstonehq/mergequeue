@@ -1,6 +1,7 @@
 package github
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/millstonehq/mergequeue/internal/forge"
 	"github.com/millstonehq/mergequeue/internal/machine"
+	"github.com/millstonehq/mergequeue/internal/tick"
 )
 
 func passing(name string, id int) map[string]any {
@@ -221,5 +223,36 @@ func TestRetryOnRateLimit(t *testing.T) {
 	}
 	if sha, err := f.Main(t.Context()); err != nil || sha != "abc" || calls.Load() != 2 {
 		t.Fatalf("Main = %q, %v after %d calls", sha, err, calls.Load())
+	}
+}
+
+func TestCancelledRequiredCheckReportsWhileIdle(t *testing.T) {
+	fake := newFake(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	const check = "PR static checks"
+	fake.refs["heads/main"] = "base"
+	fake.pulls[1] = &fakePull{Number: 1, Head: "head", Base: "main", State: "open",
+		Labels: []string{"queue"}, Events: []map[string]any{labeled("queue", now)}}
+	fake.statuses["head"] = []map[string]any{{"context": "merge queue", "state": "pending", "description": "Waiting for its own required checks"}}
+	fake.checkRuns["head"] = []map[string]any{{"id": 1, "name": check, "status": "completed", "conclusion": "cancelled"}}
+	q := tick.Queue{Forge: fake.forge(t, "still pending", check), Log: io.Discard}
+	run := func() {
+		t.Helper()
+		result, err := q.Tick(t.Context(), now)
+		if err != nil || !result.Idle {
+			t.Fatalf("tick: %+v, %v", result, err)
+		}
+	}
+	run()
+	run()
+	if got := fake.created; len(got) != 1 || got[0]["sha"] != "head" || got[0]["state"] != "failure" ||
+		got[0]["description"] != "PR static checks: cancelled" {
+		t.Fatalf("cancelled check status: %v", got)
+	}
+	fake.checkRuns["head"] = append(fake.checkRuns["head"], passing(check, 2))
+	run()
+	if got := fake.created; len(got) != 2 || got[1]["state"] != "pending" ||
+		got[1]["description"] != "Waiting for its own required checks" {
+		t.Fatalf("rerun status: %v", got)
 	}
 }
