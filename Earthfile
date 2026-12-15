@@ -46,3 +46,15 @@ publish:
     ARG SRC_PATH=.
     ARG --required tag
     BUILD --platform=linux/amd64 --platform=linux/arm64 +image --SRC_PATH=$SRC_PATH --tag=$tag
+
+contract:
+    FROM +source
+    ARG TARGETARCH
+    ARG GOARCH=$TARGETARCH
+    RUN mkdir /out && CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go test -c -tags contract -o /out/ \
+        ./internal/forge/github ./internal/forge/gitlab ./internal/ci/actions ./internal/ci/gitlabci ./internal/store/s3
+    SAVE ARTIFACT /out/actions.test
+    SAVE ARTIFACT /out/github.test
+    SAVE ARTIFACT /out/gitlab.test
+    SAVE ARTIFACT /out/gitlabci.test
+    SAVE ARTIFACT /out/s3.test

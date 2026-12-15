@@ -262,7 +262,7 @@ does not restart the batch under test.
 - Main moving again during Publishing rebuilds again, within `publish_limit`.
 - A main read that is behind the base being published from takes no action that tick.
 - Both merge methods rebuild on current main. In merge mode each rebuilt commit keeps its PR
-  head as its second parent, so GitHub can mark the PR merged (`ignored-move` e2e).
+  head as its second parent, so GitHub can mark the PR merged (`TestContractMerge/merge`).
 - With no `[ignore] paths`, a tick makes the same calls and writes the same record as without
   the feature (`TestEmptyIgnoreMakesSameCalls`).
 

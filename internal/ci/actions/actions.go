@@ -275,16 +275,27 @@ func (a *Actions) StartReplay(ctx context.Context, key, head string, commits []s
 	if err != nil || id == 0 {
 		return err
 	}
-	// The next tick finds this run only by its title.
-	var run workflowRun
-	if _, err := a.api.do(ctx, http.MethodGet, fmt.Sprintf("/actions/runs/%d", id), nil, &run); err != nil {
-		return err
+	// GitHub can show the workflow name before evaluating run-name. The
+	// next tick needs the evaluated title, so re-read only this dispatch.
+	want := ReplayRunName(head)
+	for delay := 250 * time.Millisecond; ; delay *= 2 {
+		var run workflowRun
+		if _, err := a.api.do(ctx, http.MethodGet, fmt.Sprintf("/actions/runs/%d", id), nil, &run); err != nil {
+			return err
+		}
+		if run.DisplayTitle == want {
+			return nil
+		}
+		if run.done() || delay > 2*time.Second {
+			return fmt.Errorf("replay run %d is titled %q, not %q: %s must set run-name: mq replay ${{ inputs.head }}",
+				id, run.DisplayTitle, want, a.cfg.ReplayWorkflow)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
 	}
-	if want := ReplayRunName(head); run.DisplayTitle != want {
-		return fmt.Errorf("replay run %d is titled %q, not %q: %s must set run-name: mq replay ${{ inputs.head }}",
-			id, run.DisplayTitle, want, a.cfg.ReplayWorkflow)
-	}
-	return nil
 }
 
 // findReplay returns the replay run for head, or nil. GitHub lists runs newest first, so

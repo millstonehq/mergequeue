@@ -132,6 +132,17 @@ func TestStartReplayIsIdempotentAndUsesTheBaseBranch(t *testing.T) {
 	}
 }
 
+func TestStartReplayWaitsForRunName(t *testing.T) {
+	f := newFake(t)
+	f.firstTitle = "mq-replay"
+	if err := f.adapter("CI").StartReplay(t.Context(), "key", head, []string{head}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.dispatches()); got != 1 {
+		t.Fatalf("got %d dispatches, want one", got)
+	}
+}
+
 func TestStartReplayRefusesAReplayWorkflowWithoutRunName(t *testing.T) {
 	f := newFake(t)
 	f.runName = func(map[string]any) string { return "mq-replay" }

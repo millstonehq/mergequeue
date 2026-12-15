@@ -40,8 +40,9 @@ type fake struct {
 	requests  []request
 	nextID    int64
 	// runName is the title a dispatched replay run gets: the workflow's run-name.
-	runName func(inputs map[string]any) string
-	srv     *httptest.Server
+	runName    func(inputs map[string]any) string
+	firstTitle string
+	srv        *httptest.Server
 }
 
 func template(t *testing.T, file, list string) map[string]any {
@@ -189,6 +190,12 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case r.Method == http.MethodGet && len(parts) == 2:
+			if f.firstTitle != "" {
+				run := maps.Clone(f.runs[i])
+				run["display_title"], f.firstTitle = f.firstTitle, ""
+				json.NewEncoder(w).Encode(run)
+				return
+			}
 			json.NewEncoder(w).Encode(f.runs[i])
 		case r.Method == http.MethodGet && len(parts) == 3 && parts[2] == "jobs":
 			if q.Get("filter") != "latest" {
