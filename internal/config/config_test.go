@@ -39,6 +39,37 @@ func load(t *testing.T, method, extra string) (Config, error) {
 	return Load(name)
 }
 
+func TestForgeSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings, wantErr string
+	}{
+		{"github", "forge = \"github\"", ""},
+		{"gitlab", "forge = \"gitlab\"\nbase_url = \"https://gitlab.example.org\"", ""},
+		{"unknown", "forge = \"other\"", "forge must be"},
+		{"missing URL", "forge = \"gitlab\"", "base_url"},
+		{"plain HTTP", "forge = \"gitlab\"\nbase_url = \"http://gitlab.example.org\"", "base_url"},
+		{"wrong forge", "base_url = \"https://gitlab.example.org\"", "base_url"},
+		{"credentials", "forge = \"gitlab\"\nbase_url = \"https://user@gitlab.example.org\"", "base_url"},
+		{"no inline token", "forge = \"gitlab\"\ntoken = \"\"", "unknown configuration key token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mergequeue.toml")
+			text := tc.settings + "\n" + strings.Replace(base, "%s", "merge", 1)
+			if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || cfg.Forge != tc.name {
+				t.Fatalf("forge = %q, %v", cfg.Forge, err)
+			}
+		})
+	}
+}
+
 func TestIgnoreAbsentIsEmpty(t *testing.T) {
 	c, err := load(t, "merge", "")
 	if err != nil {

@@ -10,12 +10,15 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/gitlabapi"
 	"github.com/millstonehq/mergequeue/internal/ignore"
 	"github.com/millstonehq/mergequeue/internal/lint"
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
 type Config struct {
+	Forge       string
+	BaseURL     string `toml:"base_url"`
 	Repository  string
 	BaseBranch  string `toml:"base_branch"`
 	Label       string
@@ -63,6 +66,18 @@ func Load(filename string) (Config, error) {
 func (c *Config) validate() error {
 	if err := c.Lint.Validate(); err != nil {
 		return err
+	}
+	switch c.Forge {
+	case "", "github":
+		if c.BaseURL != "" {
+			return fmt.Errorf("base_url requires forge gitlab")
+		}
+	case "gitlab":
+		if err := gitlabapi.ValidateBaseURL(c.BaseURL); err != nil {
+			return fmt.Errorf("base_url: %w", err)
+		}
+	default:
+		return fmt.Errorf("forge must be github or gitlab")
 	}
 	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 {
 		return fmt.Errorf("repository, base_branch, label and a positive max_batch are required")

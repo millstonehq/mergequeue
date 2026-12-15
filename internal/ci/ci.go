@@ -1,4 +1,4 @@
-// Package ci is the interface to the CI system. Only GitHub Actions is implemented.
+// Package ci is the interface to the CI system.
 package ci
 
 import (

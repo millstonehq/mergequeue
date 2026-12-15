@@ -50,8 +50,19 @@ func Report(ctx context.Context, s store.Store, args []string) error {
 	}
 	run := os.Getenv("GITHUB_RUN_ID")
 	attempt, err := strconv.Atoi(os.Getenv("GITHUB_RUN_ATTEMPT"))
-	if run == "" || err != nil {
-		return errors.New("mq report runs in a GitHub Actions job: GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT are required")
+	if run == "" {
+		run = os.Getenv("CI_PIPELINE_ID")
+		if run == "" {
+			return errors.New("mq report needs GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT or CI_PIPELINE_ID and CI_JOB_RETRY_COUNT")
+		}
+		// GitLab numbers retries from zero. Reports count the first execution as attempt one.
+		attempt, err = strconv.Atoi(os.Getenv("CI_JOB_RETRY_COUNT"))
+		if err != nil || attempt < 0 {
+			return errors.New("mq report needs a non-negative CI_JOB_RETRY_COUNT")
+		}
+		attempt++
+	} else if err != nil {
+		return errors.New("mq report needs GITHUB_RUN_ATTEMPT")
 	}
 	prefix, err := reportPrefix(run, attempt, *job)
 	if err != nil {

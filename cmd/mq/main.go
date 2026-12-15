@@ -16,8 +16,10 @@ import (
 
 	"github.com/millstonehq/mergequeue/internal/ci"
 	"github.com/millstonehq/mergequeue/internal/ci/actions"
+	"github.com/millstonehq/mergequeue/internal/ci/gitlabci"
 	"github.com/millstonehq/mergequeue/internal/config"
 	"github.com/millstonehq/mergequeue/internal/forge/github"
+	"github.com/millstonehq/mergequeue/internal/forge/gitlab"
 	"github.com/millstonehq/mergequeue/internal/machine"
 	"github.com/millstonehq/mergequeue/internal/replay"
 	"github.com/millstonehq/mergequeue/internal/store"
@@ -30,7 +32,7 @@ var version = "dev"
 
 const usage = `usage: mq <command>
 
-  tick [--loop [--job-timeout 12m]]   read GitHub and the queue's state, take one action;
+  tick [--loop [--job-timeout 12m]]   read the forge and queue state, take one action;
                                       with --loop, until the queue is idle
   report --start --job name --rerun command
   report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]
@@ -89,36 +91,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, getenv fu
 		return replay.Slot(ctx, s, args[1:])
 	}
 
-	q, ci, err := openQueue(cfg, s, getenv, stdout)
+	var gitDir string
+	if cfg.Forge == "gitlab" {
+		gitDir, err = os.MkdirTemp("", "mq-gitlab-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(gitDir)
+	}
+	q, err := openQueue(cfg, s, getenv, stdout, gitDir)
 	if err != nil {
 		return err
 	}
-	return runTicks(ctx, args[1:], stderr, q, ci.Redispatch, time.Now, sleepContext)
+	return runTicks(ctx, args[1:], stderr, q, q.CI.Redispatch, time.Now, sleepContext)
 }
 
-func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log io.Writer) (tick.Queue, *actions.Actions, error) {
+func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log io.Writer, gitDir string) (tick.Queue, error) {
 	token, push := strings.TrimSpace(getenv("MQ_FORGE_TOKEN")), strings.TrimSpace(getenv("MQ_PUSH_TOKEN"))
 	if token == "" || push == "" {
-		return tick.Queue{}, nil, errors.New("MQ_FORGE_TOKEN and MQ_PUSH_TOKEN are both required; the push token must be able to start workflows")
-	}
-	f, err := github.New(github.ForgeConfig{
-		Repository: cfg.Repository, BaseBranch: cfg.BaseBranch, Label: cfg.Label,
-		RequiredChecks: cfg.Admission.RequiredChecks, Token: token, PushToken: push,
-	})
-	if err != nil {
-		return tick.Queue{}, nil, err
-	}
-	// GitHub starts a workflow_dispatch run for the workflow's own token, unlike a push, so
-	// reading runs and dispatching the replay and tick workflows need no write to contents.
-	a, err := actions.New(actions.Config{
-		Repository: cfg.Repository, BaseBranch: cfg.BaseBranch, Required: cfg.CI.Required,
-		ReplayWorkflow: cfg.CI.Replay, TickWorkflow: cfg.CI.Tick, Token: token,
-	})
-	if err != nil {
-		return tick.Queue{}, nil, err
+		return tick.Queue{}, errors.New("MQ_FORGE_TOKEN and MQ_PUSH_TOKEN are both required; the push token must be able to start workflows")
 	}
 	q := tick.Queue{
-		Forge: f, CI: a, Config: cfg.Machine, Method: cfg.MergeMethod, Ignore: cfg.IgnoreSet, Version: version, Log: log,
+		Config: cfg.Machine, Method: cfg.MergeMethod, Ignore: cfg.IgnoreSet, Version: version, Log: log,
 		OrderReplayJobs: func(ctx context.Context, failed []ci.Job) ([]ci.Job, error) {
 			return replay.OrderJobs(ctx, s, failed)
 		},
@@ -126,7 +120,37 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 			return replay.ReadSlots(ctx, s, head)
 		},
 	}
-	return q, a, nil
+	var err error
+	if cfg.Forge == "gitlab" {
+		q.Forge, err = gitlab.New(gitlab.Config{
+			BaseURL: cfg.BaseURL, Project: cfg.Repository, BaseBranch: cfg.BaseBranch, Label: cfg.Label,
+			RequiredJobs: cfg.Admission.RequiredChecks, Token: token, PushToken: push, Dir: gitDir,
+		})
+		if err != nil {
+			return tick.Queue{}, err
+		}
+		q.CI, err = gitlabci.New(gitlabci.Config{
+			BaseURL: cfg.BaseURL, Project: cfg.Repository, BaseBranch: cfg.BaseBranch, Required: cfg.CI.Required,
+			ReplayMarker: cfg.CI.Replay, TickMarker: cfg.CI.Tick, Token: token,
+		})
+	} else {
+		q.Forge, err = github.New(github.ForgeConfig{
+			Repository: cfg.Repository, BaseBranch: cfg.BaseBranch, Label: cfg.Label,
+			RequiredChecks: cfg.Admission.RequiredChecks, Token: token, PushToken: push,
+		})
+		if err != nil {
+			return tick.Queue{}, err
+		}
+		// Workflow dispatch uses the workflow's own token. Only a push requires the push token.
+		q.CI, err = actions.New(actions.Config{
+			Repository: cfg.Repository, BaseBranch: cfg.BaseBranch, Required: cfg.CI.Required,
+			ReplayWorkflow: cfg.CI.Replay, TickWorkflow: cfg.CI.Tick, Token: token,
+		})
+	}
+	if err != nil {
+		return tick.Queue{}, err
+	}
+	return q, nil
 }
 
 func openStore(ctx context.Context, cfg config.Config) (store.Store, error) {

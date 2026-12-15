@@ -5,7 +5,7 @@
 When a batch fails, `mq` reruns only the failed tests to find the pull request that broke them,
 removes it, and merges the rest. Test reports go to an S3 bucket. There is no server to run.
 
-`mq` works with GitHub and GitHub Actions. GitLab support is planned.
+`mq` works with GitHub Actions and [GitLab CI](#set-up-on-gitlab).
 
 ## Why
 
@@ -171,7 +171,7 @@ the test reports are the same on every host.
 | Host | CI | Status |
 |---|---|---|
 | GitHub | GitHub Actions | supported |
-| GitLab | GitLab CI | planned |
+| GitLab | GitLab CI | [supported](#set-up-on-gitlab) |
 
 ## Compared with other merge queues
 
@@ -442,6 +442,83 @@ gitGraph
 - No required check may read these files, because CI never tested their new contents.
 - Add the bot to the ruleset's bypass list for main, next to the App.
 - Needs `merge_method = "squash"`.
+
+## Set up on GitLab
+
+Set `forge = "gitlab"` in the project's `mergequeue.toml`. Omitting `forge` selects GitHub.
+Use the instance root for `base_url` and the full project path for `repository`.
+
+```toml
+forge = "gitlab"
+base_url = "https://gitlab.example.org"
+repository = "group/subgroup/app"
+base_branch = "main"
+label = "merge-when-green"
+max_batch = 8
+merge_method = "merge"            # or "squash"
+keep_tested = false               # keep the tested head when a member is pushed
+
+[admission]
+required_checks = ["lint"]        # jobs on the merge request
+
+[ci]
+required = ["unit", "integration"] # jobs on the batch branch
+replay = "mq replay"               # pipeline name prefix
+tick = "1"                         # value of MQ_TICK
+start_limit = "5m"
+batch_timeout = "40m"
+replay_limit = "40m"
+publish_limit = "5m"
+
+[store]
+url = "s3://my-bucket/mq"
+region = "us-east-1"
+```
+
+Create a project access token with `api` and `write_repository`. Restrict pushes to protected
+`main` and `mq/*` branches to its bot. Give the tick job the token as both `MQ_FORGE_TOKEN`
+and `MQ_PUSH_TOKEN` through masked, protected CI variables scoped to the tick environment.
+Keep the token out of the repository and test jobs. Give the tick, batch and replay jobs the
+S3 access they need.
+
+Create a pipeline schedule on `main` with `MQ_TICK=1`. In `.gitlab-ci.yml`, allow that schedule,
+API pipelines on `main` and pushes to the batch branches in your workflow rules. Install
+`mq` and Git in the runner image. Use one resource group for all ticks in the project.
+
+```yaml
+workflow:
+  name: "$MQ_REPLAY_NAME"
+
+mq-tick:
+  resource_group: merge-queue
+  environment:
+    name: mq-tick
+    action: access
+  timeout: 12m
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $MQ_TICK == "1" && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "api")'
+  script:
+    - mq tick --loop --job-timeout 12m
+```
+
+The loop exits when idle. Before its timeout it starts a new pipeline on the base branch
+with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
+
+- Run each required job on pushes to `mq/batch-*`. Leave `allow_failure` off.
+  One name such as `unit` covers all its parallel shards. Follow the [report steps](#required)
+  using `--job "$CI_JOB_NAME"` for both calls. GitLab 19.3 or later provides
+  [`CI_PIPELINE_ID` and `CI_JOB_RETRY_COUNT`](https://docs.gitlab.com/ci/variables/predefined_variables/).
+  The first execution has retry count zero.
+- Select the replay jobs on API pipelines with `MQ_REPLAY_NAME` set. Keep the workflow name
+  shown above so the tick can find the pipeline again. Run `mq plan` once and run `mq slot <k>`
+  in a fresh checkout for each index it prints. For example, `slots=[0,1,2]` calls for three
+  jobs with indices 0, 1 and 2. Fetch the batch branch and its history so all planned commits
+  are available. The pipeline supplies `MQ_KEY`, `MQ_HEAD`, `MQ_COMMITS` and `MQ_JOBS`.
+- Label an open merge request targeting the base branch after its checks pass. The adapter
+  requires approval from someone other than the author, resolved discussions, no requested
+  changes and no conflicts.
+
+`mq lint` checks GitHub Actions only.
 
 ## Commands
 

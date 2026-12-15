@@ -261,7 +261,8 @@ is not read; the tick reports it and does nothing.
 
 ## Configuration
 
-`mergequeue.toml` at the repository root:
+The repository root holds `mergequeue.toml`. GitHub is the default. For GitLab, see
+[GitLab setup](README.md#set-up-on-gitlab).
 
 ```toml
 repository = "owner/name"
@@ -293,7 +294,7 @@ paths = ["deploy/**/images/kustomization.yaml"]
 ```
 
 Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (both required) and
-the standard AWS chain. The push token creates the batch commits and moves branches, and its
+the standard AWS chain. On GitHub, the push token creates the batch commits and moves branches, and its
 pushes must start workflows, so it is a GitHub App token with contents and workflows write. The
 forge token reads pull requests and runs, reports, and dispatches the replay and tick workflows;
 the workflow's own token works, since GitHub starts `workflow_dispatch` runs for it. That token
@@ -301,7 +302,7 @@ is limited to 1,000 requests an hour per repository, and a tick makes about 4 pl
 labeled pull request, so a queue that often holds more than 4 labeled pull requests needs an
 App token here as well.
 
-## Repository requirements
+## GitHub repository requirements
 
 - A ruleset restricts updates to main to the queue's App. A bot that commits to main, such as an
   image updater writing pins, is on the ruleset's bypass list too. With `[ignore] paths` listing
@@ -315,7 +316,7 @@ App token here as well.
 A person who pushes to main anyway does not break anything: the open batch is rebuilt on the new
 main.
 
-## Hosting
+## GitHub hosting
 
 `mq tick --loop` runs in a tick workflow, one at a time (a concurrency group with
 `cancel-in-progress: false`). It starts on a label, on a finished check, and on a push to main,
@@ -323,10 +324,34 @@ and runs every minute while the record is not idle. An error is logged and retri
 minute; the loop never exits while the record is not idle. Two minutes before the job timeout
 it dispatches the tick workflow again and exits.
 
+## GitLab
+
+With `forge = "gitlab"`, the CLI uses the GitLab REST API for merge requests, statuses and
+pipelines, and a local bare Git clone for commits and ref updates. The queue record, decisions
+and S3 layout are the same as on GitHub. A missing label-add event leaves the merge request
+listed with no label time and `Ready` false.
+
+The forge builds one commit per member. Its subject comes from the immutable member head and
+both dates come from the base commit's committer date. A retry checks the exact commit objects
+and skips a push when the ref already points at the result. An unchanged tree counts as already
+merged only in squash mode. Pushing `mq/batch-<key prefix>` starts batch CI. The queue
+skips CI for `mq/state` and scratch branches. It checks ancestry and the expected old ref
+before advancing the base branch.
+
+The CI adapter reads the newest batch pipeline for that SHA. It counts attempts per full job
+name, including the shard suffix, and reads the latest execution. A report uses the pipeline ID
+and the retry count plus one. Every failed required job goes to replay regardless of the
+reported failure reason. A skipped downstream job leaves its failed prerequisite to replay.
+
+A replay is an API pipeline on the base branch. Its name is `ci.replay`, a space and the
+complete replay ID, for example `mq replay <sha>-r2-a2`. Lookup, dispatch and cancellation
+use that exact name. A scheduled `mq tick --loop` job runs in a project resource group.
+For handoff, the queue starts a base-branch pipeline with `MQ_TICK` set to `ci.tick`.
+See [GitLab setup](README.md#set-up-on-gitlab) for permissions and job rules.
+
 ## Not handled
 
 | Case | Why |
 |---|---|
 | several batches at once | one batch at a time keeps one record per head |
 | a PR based on another PR's branch | not queued; only PRs based on the base branch are, in label order |
-| GitLab | not implemented |

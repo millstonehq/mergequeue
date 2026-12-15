@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/millstonehq/mergequeue/internal/ci/actions"
 	"github.com/millstonehq/mergequeue/internal/config"
+	"github.com/millstonehq/mergequeue/internal/machine"
 	"github.com/millstonehq/mergequeue/internal/store"
 )
 
@@ -82,19 +85,21 @@ func TestQueueIsWiredFromTheConfiguration(t *testing.T) {
 	env := map[string]string{"MQ_FORGE_TOKEN": "f", "MQ_PUSH_TOKEN": "p"}
 	var out bytes.Buffer
 	cfg, s := loadForTest(t)
-	q, ci, err := openQueue(cfg, s, func(k string) string { return env[k] }, &out)
+	q, err := openQueue(cfg, s, func(k string) string { return env[k] }, &out, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Forge == nil || q.CI == nil || ci == nil || q.ReadSlots == nil || q.Config.MaxBatch != 3 ||
+	ci, ok := q.CI.(*actions.Actions)
+	if q.Forge == nil || !ok || ci == nil || q.ReadSlots == nil || q.Config.MaxBatch != 3 ||
 		q.Method != "squash" || q.Config.BatchTimeout.Minutes() != 40 || q.Version != version {
 		t.Fatalf("queue wired as %+v", q)
 	}
 }
 
-func TestReportRunsOnlyInActions(t *testing.T) {
+func TestReportNeedsCIIdentity(t *testing.T) {
 	inConfiguredDir(t)
 	t.Setenv("GITHUB_RUN_ID", "")
+	t.Setenv("CI_PIPELINE_ID", "")
 	var out bytes.Buffer
 	err := run(t.Context(), []string{"report", "--job", "test", "--whole", "make test"}, &out, &out, os.Getenv)
 	if err == nil || !strings.Contains(err.Error(), "GITHUB_RUN_ID") {
@@ -137,6 +142,70 @@ func TestReportStartFromCLI(t *testing.T) {
 	var out bytes.Buffer
 	args := []string{"report", "--start", "--job", "unit", "--rerun", "./run-tests"}
 	if err := run(t.Context(), args, &out, &out, os.Getenv); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitLabQueueFromConfig(t *testing.T) {
+	inConfiguredDir(t)
+	ctx := t.Context()
+	head := strings.Repeat("f", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const project = "/api/v4/projects/group%2Fsubgroup%2Fapp"
+		if r.Header.Get("PRIVATE-TOKEN") != "test-only" {
+			t.Error("missing forge credential")
+		}
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "GET " + project + "/merge_requests":
+			if q := r.URL.Query(); q.Get("labels") != "queue" || q.Get("target_branch") != "main" {
+				t.Errorf("merge request query %v", q)
+			}
+			io.WriteString(w, "[]")
+		case "GET " + project + "/pipelines":
+			if r.URL.Query().Get("sha") != head {
+				t.Errorf("pipeline query %v", r.URL.Query())
+			}
+			io.WriteString(w, `[{"id":42,"ref":"mq/batch-0123456789abcdef","sha":"`+head+`"}]`)
+		case "GET " + project + "/pipelines/42/jobs":
+			io.WriteString(w, `[{"id":7,"name":"CI","status":"success"}]`)
+		case "POST " + project + "/pipeline":
+			var req struct {
+				Ref       string
+				Variables []struct{ Key, Value string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Ref != "main" ||
+				len(req.Variables) != 1 || req.Variables[0].Key != "MQ_TICK" || req.Variables[0].Value != "tick-main" {
+				t.Errorf("tick request %+v, %v", req, err)
+			}
+			io.WriteString(w, `{"id":43}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.EscapedPath())
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	text := "forge = \"gitlab\"\nbase_url = \"" + server.URL + "\"\nkeep_tested = true\n" + configText
+	text = strings.NewReplacer("example/project", "group/subgroup/app", ".github/workflows/mq-replay.yml", "mq replay",
+		".github/workflows/mq-tick.yml", "tick-main").Replace(text)
+	if err := os.WriteFile("mergequeue.toml", []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, s := loadForTest(t)
+	env := map[string]string{"MQ_FORGE_TOKEN": "test-only", "MQ_PUSH_TOKEN": "push-only"}
+	q, err := openQueue(cfg, s, func(k string) string { return env[k] }, io.Discard, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.Config.KeepTested {
+		t.Fatal("GitLab queue lost keep_tested")
+	}
+	if changes, err := q.Forge.Changes(ctx); err != nil || len(changes) != 0 {
+		t.Fatalf("Changes = %v, %v", changes, err)
+	}
+	if runs, err := q.CI.Runs(ctx, head); err != nil || runs.State != machine.RunPassed {
+		t.Fatalf("Runs = %+v, %v", runs, err)
+	}
+	if err := q.CI.Redispatch(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

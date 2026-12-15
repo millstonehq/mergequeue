@@ -1,4 +1,4 @@
-// Package forge is the interface to the code host. Only GitHub is implemented.
+// Package forge is the interface to the code host.
 package forge
 
 import (
