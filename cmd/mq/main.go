@@ -18,6 +18,7 @@ import (
 	"github.com/millstonehq/mergequeue/internal/ci/actions"
 	"github.com/millstonehq/mergequeue/internal/ci/gitlabci"
 	"github.com/millstonehq/mergequeue/internal/config"
+	"github.com/millstonehq/mergequeue/internal/forge"
 	"github.com/millstonehq/mergequeue/internal/forge/github"
 	"github.com/millstonehq/mergequeue/internal/forge/gitlab"
 	"github.com/millstonehq/mergequeue/internal/machine"
@@ -149,6 +150,9 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 	}
 	if err != nil {
 		return tick.Queue{}, err
+	}
+	if cfg.Machine.LandViaAPI {
+		q.Merger = q.Forge.(forge.MemberMerger)
 	}
 	return q, nil
 }

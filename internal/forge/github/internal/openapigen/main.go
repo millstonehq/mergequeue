@@ -49,6 +49,7 @@ var operations = []struct{ method, path string }{
 	{"get", "/repos/{owner}/{repo}/pulls/{pull_number}/commits"},
 	{"get", "/users/{username}"},
 	{"patch", "/repos/{owner}/{repo}/pulls/{pull_number}"},
+	{"put", "/repos/{owner}/{repo}/pulls/{pull_number}/merge"},
 	{"get", "/repos/{owner}/{repo}/issues/{issue_number}/events"},
 	{"get", "/repos/{owner}/{repo}/commits/{ref}/check-runs"},
 	{"get", "/repos/{owner}/{repo}/commits/{ref}/status"},

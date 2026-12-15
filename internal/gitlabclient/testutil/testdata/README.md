@@ -10,6 +10,7 @@ OpenAPI v3 for request validation.
 `gitlab-docs.json` defines the requests and shows the relevant fields from the
 documented response examples for operations outside the snapshot:
 
+- [Merge a merge request](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request)
 - [List merge request resource label events](https://docs.gitlab.com/api/resource_label_events/#list-project-merge-request-label-events)
 - [List merge request discussions](https://docs.gitlab.com/api/discussions/#list-project-merge-request-discussion-items)
 - [List merge request dependencies](https://docs.gitlab.com/api/merge_requests/#list-merge-request-dependencies)

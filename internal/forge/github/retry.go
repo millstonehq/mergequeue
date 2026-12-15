@@ -31,7 +31,8 @@ func (t *retrying) RoundTrip(req *http.Request) (*http.Response, error) {
 			send.Body = body
 		}
 		resp, err := t.next.RoundTrip(send)
-		if err != nil || attempt == 3 {
+		// The publishing tick retries the merge after consulting the forge again.
+		if err != nil || attempt == 3 || (req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/merge")) {
 			return resp, err
 		}
 		delay, limited := t.rateLimited(resp)

@@ -29,6 +29,9 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 		}
 		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
 		if ex.Reason == "merged" {
+			if q.Config.LandViaAPI {
+				continue
+			}
 			published := prev.Head
 			if prev.Candidate != nil {
 				published = prev.Candidate.Head

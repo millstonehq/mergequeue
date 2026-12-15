@@ -57,6 +57,9 @@ type world struct {
 	mainMoves int
 	pins      int  // commits to main at ignored paths left
 	mergeMode bool // GitHub takes a landed PR out of the open queue
+	api       bool
+	refusals  int
+	refused   Member // the API walk permits one permanent refusal
 }
 
 func (w world) changes() []Change {
@@ -88,6 +91,9 @@ func (w world) key() string {
 		}
 	}
 	fmt.Fprintf(&b, "|%d%d%d%d%d", w.pushes, w.unlabels, w.relabels, w.mainMoves, w.pins)
+	if w.api {
+		fmt.Fprintf(&b, "|refusals:%d:%v", w.refusals, w.refused)
+	}
 	return b.String()
 }
 
@@ -151,6 +157,17 @@ func observations(w world) []Observation {
 		}
 	case Publishing:
 		out = append(out, base)
+		if w.api {
+			if w.now.After(w.rec.Deadline) && !slices.ContainsFunc(w.rec.Members, func(m Member) bool {
+				return w.published[m.ID-1] != m.Head
+			}) {
+				o := base
+				result := apiFinished(w, w.rec.Base)
+				o.Landing = &result
+				out = append(out, o)
+			}
+			break
+		}
 		rebuilt := "c" + BatchKey(w.main, w.rec.Members, time.Time{})[:6]
 		var commits []string
 		for i := range w.rec.Members {
@@ -222,10 +239,11 @@ func externals(w world, keepTested bool) []world {
 }
 
 type graph struct {
-	ids    map[string]int32
-	states []world
-	keys   []string
-	edges  [][]int32
+	ids         map[string]int32
+	states      []world
+	keys        []string
+	edges       [][]int32
+	apiOutcomes map[string]int
 }
 
 func (g *graph) id(w world) (int32, bool) {
@@ -240,7 +258,7 @@ func (g *graph) id(w world) (int32, bool) {
 }
 
 func explore(t *testing.T, start world, config Config) *graph {
-	g := &graph{ids: map[string]int32{}}
+	g := &graph{ids: map[string]int32{}, apiOutcomes: map[string]int{}}
 	first, _ := g.id(start)
 	queue := []int32{first}
 	for len(queue) > 0 {
@@ -271,17 +289,23 @@ func explore(t *testing.T, start world, config Config) *graph {
 							}
 						}
 					}
-					for _, e := range externals(n, config.KeepTested) {
-						to, isNew := g.id(e)
-						if to == from && w.rec.Phase == Idle && reason == "idle" {
-							continue // the quiescent idle state
-						}
-						if isNew {
-							queue = append(queue, to)
-						}
-						if !seen[to] {
-							seen[to] = true
-							g.edges[from] = append(g.edges[from], to)
+					variants := []world{n}
+					if eff.Kind == LandMembers {
+						variants = apiOutcomes(t, n, obs, eff, config, g.apiOutcomes)
+					}
+					for _, variant := range variants {
+						for _, e := range externals(variant, config.KeepTested) {
+							to, isNew := g.id(e)
+							if to == from && w.rec.Phase == Idle && reason == "idle" {
+								continue // the quiescent idle state
+							}
+							if isNew {
+								queue = append(queue, to)
+							}
+							if !seen[to] {
+								seen[to] = true
+								g.edges[from] = append(g.edges[from], to)
+							}
 						}
 					}
 				}
@@ -312,13 +336,23 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 			fail("publishing without a pass or a merge verdict")
 		}
 	}
+	if w.refused.ID != 0 && slices.Contains(next.Members, w.refused) {
+		fail("refused member batched again at the same head")
+	}
 	if eff.Kind != None && !slices.Contains(Effects, eff.Kind) {
 		fail("effect outside machine.Effects")
 	}
 	if eff.Kind == StartReplay && (len(eff.Commits) != len(next.Members)+1 || eff.Commits[0] != next.Base || eff.Commits[len(eff.Commits)-1] != next.Head) {
 		fail("replay without main and one commit per member")
 	}
-	if eff.Kind == FastForward {
+	if eff.Kind == LandMembers {
+		if !w.api || next.Phase != Publishing || eff.Head != w.rec.Head || !slices.Equal(eff.Members, w.rec.Members) {
+			fail("API landing without the tested batch and order")
+		}
+	} else if eff.Kind == FastForward {
+		if w.api {
+			fail("ref update during API landing")
+		}
 		if b, h := target(next); next.Phase != Publishing || eff.Base != b || eff.Head != h {
 			fail("fast-forward to something other than the batch or its recorded rebuild")
 		}
@@ -441,10 +475,18 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
 		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode}
+		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode, api: config.LandViaAPI, refusals: budget.refusals}
 	g := explore(t, start, config)
 	if want != 0 && len(g.states) != want {
 		t.Errorf("%d states, want %d", len(g.states), want)
+	}
+	if config.LandViaAPI {
+		for _, event := range []string{"crash after a prefix", "refusal after a prefix", "ignored move between merges", "other move between merges"} {
+			if g.apiOutcomes[event] == 0 {
+				t.Errorf("API explorer did not exercise %s", event)
+			}
+			t.Logf("%s: %d transitions", event, g.apiOutcomes[event])
+		}
 	}
 	most := longest(t, g)
 
@@ -468,4 +510,75 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 		}
 	}
 	t.Logf("%d states, %d end states with nothing left to batch, longest path %d ticks", len(g.states), quiet, most)
+}
+
+// apiOutcomes models the forge becoming the source of truth after each merge.
+// Returning a prefix without a result models a crash or transient failure.
+func apiOutcomes(t *testing.T, w world, obs Observation, effect Effect, config Config, coverage map[string]int) []world {
+	t.Helper()
+	var outcomes []world
+	finish := func(n world, result LandingResult) world {
+		obs.Landing = &result
+		next, after, why := Step(n.rec, obs, config)
+		checkRecord(t, n, obs, next, after, why, config.KeepTested)
+		if next.Phase != Idle || after.Kind != None || why != result.Reason {
+			t.Fatalf("terminal API result did not end the batch: %+v, %q", next, why)
+		}
+		n.rec = next
+		return n
+	}
+	for i, member := range effect.Members {
+		if w.merged[member.ID-1] {
+			continue
+		}
+		outcomes = append(outcomes, w)
+		if i > 0 {
+			coverage["crash after a prefix"]++
+		}
+		if w.refusals > 0 {
+			if i > 0 {
+				coverage["refusal after a prefix"]++
+			}
+			n := w
+			n.refusals--
+			n.refused = member
+			outcomes = append(outcomes, finish(n, LandingResult{RefusedID: member.ID, Reason: "forge refused"}))
+		}
+		if !w.labeled[member.ID-1] || w.heads[member.ID-1] != member.Head {
+			return append(outcomes, finish(w, LandingResult{RefusedID: member.ID, Reason: "member changed"}))
+		}
+		for _, earlier := range effect.Members[:i] {
+			if w.published[earlier.ID-1] != earlier.Head {
+				t.Fatalf("merging #%d before #%d", member.ID, earlier.ID)
+			}
+		}
+		if i > 0 {
+			earlier := fmt.Sprintf("+merge%d", effect.Members[i-1].ID)
+			_, after, _ := strings.Cut(strings.TrimPrefix(w.main, effect.Base), earlier)
+			if strings.Contains(after, "+pin") {
+				coverage["ignored move between merges"]++
+			}
+			if strings.Contains(after, "+human") {
+				coverage["other move between merges"]++
+			}
+		}
+		w.merged[member.ID-1], w.labeled[member.ID-1] = true, false
+		w.published[member.ID-1] = member.Head
+		w.main += fmt.Sprintf("+merge%d", member.ID)
+	}
+	return append(outcomes, w, finish(w, apiFinished(w, effect.Base)))
+}
+
+func apiFinished(w world, base string) LandingResult {
+	reason := "merged"
+	if strings.Contains(strings.TrimPrefix(w.main, base), "+human") {
+		reason = "merged; main differs from the tested tree"
+	}
+	return LandingResult{Reason: reason}
+}
+
+func TestEveryPathEndsIdleAPI(t *testing.T) {
+	config := cfg
+	config.LandViaAPI = true
+	everyPathEndsIdle(t, world{pushes: 1, refusals: 1, pins: 1, mainMoves: 1, mergeMode: true}, 0, config)
 }

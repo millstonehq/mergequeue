@@ -22,6 +22,7 @@ type SlotReader func(ctx context.Context, head string) ([]string, []map[string]m
 
 type Queue struct {
 	Forge           forge.Forge
+	Merger          forge.MemberMerger
 	CI              ci.CI
 	ReadSlots       SlotReader
 	OrderReplayJobs func(context.Context, []ci.Job) ([]ci.Job, error)
@@ -177,19 +178,25 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	if rec.Candidate != nil {
 		pubBase, pubHead = rec.Candidate.Base, rec.Candidate.Head
 	}
-	if rec.Phase == machine.Publishing && obs.Main != pubHead {
+	if rec.Phase == machine.Publishing && !q.Config.LandViaAPI && obs.Main != pubHead {
 		if obs.Landed, err = q.Forge.Contains(ctx, pubHead, obs.Main); err != nil {
 			note("compare main with the published head", err)
 			return Result{Phase: rec.Phase}, err
 		}
 	}
 	if !q.Ignore.Empty() && !obs.Landed && obs.Main != pubBase && obs.Main != pubHead &&
-		(rec.Phase == machine.Testing || rec.Phase == machine.Replaying || rec.Phase == machine.Publishing) {
+		(rec.Phase == machine.Testing || rec.Phase == machine.Replaying || (rec.Phase == machine.Publishing && !q.Config.LandViaAPI)) {
 		line.Ignored = q.readMainMove(ctx, rec, pubBase, &obs, note)
 	}
 	// Phase-specific reads that fail leave their field empty; the phase deadline still runs.
 	var runs ci.Runs
 	switch rec.Phase {
+	case machine.Publishing:
+		if q.Config.LandViaAPI && now.After(rec.Deadline) {
+			// A crash after the last merge can leave an expired record.
+			obs.Landing, err = q.land(ctx, rec.Head, rec.Members, true)
+			note("verify expired API landing", err)
+		}
 	case machine.Testing:
 		runs, err = q.CI.Runs(ctx, rec.Head)
 		note("read runs", err)
@@ -255,7 +262,12 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 
 	// BuildBatch returns the build, which goes to Step at once.
 	if effect.Kind == machine.DoBuild {
-		build, err := q.Forge.BuildBatch(ctx, effect.Key, effect.Base, effect.Members, q.Method)
+		method := q.Method
+		if method == forge.Rebase {
+			// CI and replay use one tree per member.
+			method = forge.Squash
+		}
+		build, err := q.Forge.BuildBatch(ctx, effect.Key, effect.Base, effect.Members, method)
 		note("build batch", err)
 		if err == nil {
 			obs.Build = &build
@@ -289,6 +301,21 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		}
 		failed := runs.Failed
 		note("start replay", q.CI.StartReplay(ctx, effect.Key, effect.Head, effect.Commits, failed))
+	case machine.LandMembers:
+		result, err := q.land(ctx, effect.Head, effect.Members, false)
+		note("land through the forge API", err)
+		if result != nil {
+			obs.Landing = result
+			landed, _, why := machine.Step(next, obs, q.Config)
+			if _, err = q.write(ctx, next, landed, commit, why, false); err != nil {
+				note("write record", err)
+				if !errors.Is(err, forge.ErrNotFastForward) {
+					return Result{Phase: next.Phase}, err
+				}
+				return Result{Phase: next.Phase, Reason: "another tick moved the record first"}, nil
+			}
+			next, reason = landed, why
+		}
 	case machine.FastForward:
 		err := q.Forge.FastForward(ctx, effect.Base, effect.Head)
 		if !errors.Is(err, forge.ErrNotFastForward) {

@@ -335,7 +335,8 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    base_branch = "main"
    label = "merge-when-green"
    max_batch = 8
-   merge_method = "squash"          # or "merge"
+   merge_method = "squash"          # or "merge", or "rebase" with API landing
+   land = "push"                    # or "api"
    keep_tested = false              # allow a batch to finish after a member is pushed
 
    [admission]
@@ -367,20 +368,37 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 4. Make the [changes to your CI](#changes-to-your-ci).
 5. Add a replay workflow that runs `mq plan`, then `mq slot <k>` for each commit of the batch.
 
-`merge_method = "squash"` puts one commit per pull request on main, and `mq` closes each pull
-request with a link to its commit. `merge_method = "merge"` puts one merge commit per pull
-request on main, with the same message, and GitHub marks each one merged.
+### Landing mode
 
-In both merge modes, GitHub and GitLab put the change's author on the commit and
-retain the queue's committer identity. Other commit authors appear in
-`Co-authored-by:` trailers alongside `mq-batch:`.
+| `land` | `merge_method` | Main moves | PR or MR state |
+|---|---|---|---|
+| `push` (default) | `squash` | Once per batch | Closed by mq |
+| `push` | `merge` | Once per batch | Merged when the forge sees the change head on main |
+| `api` | `squash`, `merge`, or `rebase` | Once per member | Merged by the forge |
+
+With `land = "api"`, the forge creates the landing commits by merging each member in batch
+order at its tested head. Enable the selected method in GitHub and allow the App in
+`MQ_PUSH_TOKEN` to merge into main. GitLab uses its project merge method and squash policy.
+The queue requests squash only for `merge_method = "squash"`. For API rebase, batch CI and
+replay use one squash commit per member. GitHub rebases the original commits when landing.
+
+Main briefly includes prefixes of the batch that were never tested on their own. If the
+forge refuses a merge partway through, earlier members stay merged. The queue removes the
+refused change, comments with the reason and requeues later members. Once the last member merges, mq compares main with the tested tree outside
+`[ignore] paths` and reports any difference on the queue issue. Restrict other writers to
+ignored paths while the queue is publishing.
+
+With `land = "push"`, mq credits the change's author and uses the queue as committer
+for both squash and merge commits. Other commit authors appear in `Co-authored-by:`
+trailers alongside `mq-batch:`. With `land = "api"`, the forge sets the author and committer.
 
 Set `keep_tested = true` for queues where automation frequently pushes to labeled pull
 requests. A batch keeps the member heads it started with. If it lands, the newer head stays
 labeled and is eligible for the next batch once its own required checks pass. Only the tested
 head can be excluded for a culprit verdict. Unlabeling a member still drops the batch, and
 the existing rules for changes to main still apply. The default is `false`, which rebuilds
-the batch on a member push so a superseded head does not land.
+the batch on a member push so a superseded head does not land. With API landing, the forge
+refuses a member whose head no longer matches the tested head, including with `keep_tested`.
 
 Tokens come from the environment (`MQ_FORGE_TOKEN`, `MQ_PUSH_TOKEN` and the standard AWS
 variables), never from the file. [DESIGN.md](DESIGN.md) has every setting and the test report
@@ -445,7 +463,6 @@ gitGraph
 - `*` matches within one folder. `**` matches across folders.
 - No required check may read these files, because CI never tested their new contents.
 - Add the bot to the ruleset's bypass list for main, next to the App.
-- Needs `merge_method = "squash"`.
 
 ## Set up on GitLab
 
@@ -460,6 +477,7 @@ base_branch = "main"
 label = "merge-when-green"
 max_batch = 8
 merge_method = "merge"            # or "squash"
+land = "push"                    # or "api"
 keep_tested = false               # keep the tested head when a member is pushed
 
 [admission]

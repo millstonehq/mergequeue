@@ -27,7 +27,7 @@ const (
 	Building   Phase = "building"   // batch commits being pushed
 	Testing    Phase = "testing"    // required runs on the batch head
 	Replaying  Phase = "replaying"  // failed tests rerun at main, main+1, ... main+n
-	Publishing Phase = "publishing" // fast-forwarding main to the batch head
+	Publishing Phase = "publishing" // landing the tested batch
 )
 
 type Member struct {
@@ -148,7 +148,14 @@ type Observation struct {
 	MainIgnorable bool
 	// MainBehind: Publishing, main is a proper ancestor of the base being published from.
 	MainBehind bool
+	Landing    *LandingResult   // Publishing: terminal result of API landing
 	Candidate  *CandidateResult // Publishing: the result of DoCandidate this tick
+}
+
+// LandingResult reports the terminal outcome of publishing through a forge API.
+type LandingResult struct {
+	RefusedID int // zero when all members merged
+	Reason    string
 }
 
 type EffectKind string
@@ -157,12 +164,13 @@ const (
 	None        EffectKind = ""
 	DoBuild     EffectKind = "build"        // push Base + Members as mq/batch-<key>, store Build
 	StartReplay EffectKind = "start-replay" // start the replay for Head unless started
-	FastForward EffectKind = "fast-forward" // move main from Base to Head, refused if main moved
+	FastForward EffectKind = "fast-forward" // publish Head via a ref update
+	LandMembers EffectKind = "land-members" // merge Members in order through the forge API
 	DoCandidate EffectKind = "candidate"    // rebuild Members on Base without CI, return CandidateResult
 )
 
 // Effects is every effect Step can return. Adding one changes DESIGN.md and TestEffects.
-var Effects = []EffectKind{DoBuild, StartReplay, FastForward, DoCandidate}
+var Effects = []EffectKind{DoBuild, StartReplay, FastForward, LandMembers, DoCandidate}
 
 type Effect struct {
 	Kind    EffectKind
@@ -176,6 +184,7 @@ type Effect struct {
 
 type Config struct {
 	MaxBatch     int
+	LandViaAPI   bool
 	KeepTested   bool          // allow labeled members to change head during a batch
 	StartLimit   time.Duration // Building, and Testing while no required run exists
 	BatchTimeout time.Duration // Testing
@@ -192,7 +201,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		rec.Phase = Idle
 	}
 
-	if rec.Phase != Idle {
+	if rec.Phase != Idle && !(cfg.LandViaAPI && rec.Phase == Publishing) {
 		if why := moved(rec, obs, cfg.KeepTested); why != "" {
 			return idle(rec), Effect{}, why
 		}
@@ -287,6 +296,22 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		return rec, Effect{}, "replaying"
 
 	case Publishing:
+		if cfg.LandViaAPI {
+			if result := obs.Landing; result != nil {
+				for _, m := range rec.Members {
+					if m.ID == result.RefusedID {
+						exclude(&rec, obs, false, result.Reason, m.ID)
+						break
+					}
+					exclude(&rec, obs, false, "merged", m.ID)
+				}
+				return idle(rec), Effect{}, result.Reason
+			}
+			if obs.Now.After(rec.Deadline) {
+				return undecided(rec, obs, "the forge did not finish landing the batch")
+			}
+			return rec, apiLanding(rec), "publishing via the forge API"
+		}
 		base, head := target(rec)
 		if obs.Main == head || obs.Landed {
 			exclude(&rec, obs, false, "merged", ids(rec.Members)...)
@@ -344,10 +369,17 @@ func undecided(rec Record, obs Observation, why string) (Record, Effect, string)
 // rebuilt on it.
 func publish(rec Record, obs Observation, cfg Config, why string) (Record, Effect, string) {
 	rec.Phase, rec.Deadline = Publishing, obs.Now.Add(cfg.PublishLimit)
+	if cfg.LandViaAPI {
+		return rec, apiLanding(rec), why
+	}
 	if obs.Main != rec.Base {
 		return rec, candidate(rec, obs), why + "; main moved at ignored paths"
 	}
 	return rec, Effect{Kind: FastForward, Base: rec.Base, Head: rec.Head}, why
+}
+
+func apiLanding(rec Record) Effect {
+	return Effect{Kind: LandMembers, Base: rec.Base, Head: rec.Head, Members: rec.Members}
 }
 
 // target is the base main is published from and the head it is published to: the

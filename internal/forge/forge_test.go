@@ -6,10 +6,8 @@ import (
 	"testing"
 )
 
-// TestForgeHasNoMergeCall pins the interface's method set (DESIGN.md guarantee 1): the only
-// write to main is FastForward from the batch's base to its tested head. A method that could
-// merge, push or update main another way fails this test, and adding one means changing
-// DESIGN.md and this list together.
+// TestForgeHasNoMergeCall pins the default forge capability (DESIGN.md guarantee 1).
+// FastForward is its only write to main. API landing uses the separate MemberMerger capability.
 func TestForgeHasNoMergeCall(t *testing.T) {
 	want := []string{
 		"BuildBatch", "BuildCandidate", "Changes", "Close", "Comment", "Contains", "DeleteBranches", "FastForward", "Main",

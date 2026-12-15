@@ -1,7 +1,7 @@
 # mergequeue design
 
 `mq` tests up to N labeled pull requests together with one CI run on top of main. When the run
-passes, main is fast-forwarded to the tested commit.
+passes, the queue publishes by a conditional ref update or through the forge merge API.
 When it fails, `mq` replays one failed job per round at main, main+1, ... main+n in parallel.
 A culprit is excluded and the rest of the batch is rebuilt.
 
@@ -12,12 +12,12 @@ tests in the same commit as the code it checks is refused in review.
 
 | # | Guarantee | Enforced by |
 |---|---|---|
-| 1 | main moves only by fast-forward to a commit that passed every required workflow, or whose reruns blame no change in the batch; or, with `[ignore] paths` set, to a rebuild of that batch on current main whose files outside those paths are identical to the tested tree | the only write to main is `FastForward` from the batch's base to its tested head, or from the main a rebuild was made on to that rebuild (`TestForgeHasNoMergeCall` pins `forge.Forge`'s methods); `TestEveryPathEndsIdle` checks every entry to Publishing and every fast-forward target; `TestRenamedIgnoredFileDrops` checks the tree comparison |
-| 2 | every batch ends, and the queue returns to idle with nothing left to batch, whatever CI, GitHub and authors do | `TestEveryPathEndsIdle`: no cycle in the reachable state graph, every end state idle |
+| 1 | only a batch that passed required CI or cleared replay can publish. Push landing advances main to the tested tree outside ignored paths. API landing merges tested member heads in order and checks the final tree | `TestForgeHasNoMergeCall` pins the push capability. `TestEveryPathEndsIdle` checks Publishing entry and every push target. `TestRenamedIgnoredFileDrops` checks the rebuilt tree. `TestEveryPathEndsIdleAPI`, `TestAPILanding` and the API `merged` e2e check API ordering, recovery and the resulting tree |
+| 2 | each batch ends and the queue becomes quiescent after external events stop | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check that the reachable state graph has no cycle and every end state is idle |
 | 3 | no GitHub write is needed for the queue to leave any phase | removal is an exclusion in the record; deadline exits only change the record (`TestScenarios`, "GitHub refuses ...") |
 | 4 | reporting never stops progress | the reporter returns no error; `TestReportingFailuresDoNotStopTheQueue` runs a batch to merged with every reporting call failing |
 | 5 | the same record history always produces the same decisions | `Step` is pure (`TestMachineImportsOnlyStdlib`); every record is a commit on `mq/state`, so the history can be replayed through `Step` |
-| 6 | two ticks never both act on one record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`) |
+| 6 | only one tick can advance a particular record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`) |
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken" |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
@@ -41,16 +41,16 @@ The queue's state is one record. `machine.Step(record, observation)` is a pure f
 returns the next record and at most one effect.
 
 ```
-                every phase except Idle, on any tick:
+                active phases before publishing, and push-mode Publishing:
                   main moved, or a member was unlabeled ─► Idle (rebuilt next tick)
                   a member's head changed ─► Idle, unless keep_tested is enabled
                   with keep_tested, a pushed member stays in the batch at its original head
 
   Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
    ▲  └─ none: stays Idle            │ conflict on k,        │ failed               │ main is, or contains,
-   │                                 │ or k already on main  │                      │ the batch head
-   │                                 │ ─► exclude k          ▼                      │ ─► exclude members still
-   │                                 │                    Replaying                 │    at tested heads as merged
+   │                                 │ or k already on main  │                      │ the batch head (push)
+   │                                 │ ─► exclude k          ▼                      │ or API landing ends
+   │                                 │                    Replaying                 │ ─► Idle
    │                                 │ deadline              │ all rounds clear ────┘
    │                                 │ ─► undecided          │ culprit k ─► exclude k
    │                                 │                       │ no verdict, or names a change
@@ -77,7 +77,9 @@ phases and the outcome.
 
 | Scenario | Ends |
 |---|---|
-| batch passes | main fast-forwarded; members merged |
+| batch passes | Publishing lands the tested batch |
+| API refuses member k | earlier members stay merged, k is excluded with the reason, later members requeue |
+| main differs outside ignored paths after the last API merge | batch ends and the queue issue reports the difference |
 | change k breaks a test | k excluded; the rest rebuilt |
 | failures are flaky or already on main | merged |
 | required runs never start, or never finish | members excluded, with the reason |
@@ -149,10 +151,10 @@ main therefore merges, and nothing waits for a person.
    If `mq/state` moved, another tick acted; end this tick.
 5. Carry out the effect. Each is safe to repeat, and a crash before or after it is recovered by
    the next tick repeating it. `BuildBatch` returns the build, and `BuildCandidate` the
-   rebuild, which is passed to `Step` at once.
+   rebuild. These results and terminal API landing results go to `Step` at once.
 6. Report.
 
-The effects are `BuildBatch`, `StartReplay`, `FastForward` and `BuildCandidate`. The push of the batch branch
+The effects are `BuildBatch`, `StartReplay`, `FastForward`, `LandMembers`, and `BuildCandidate`. The push of the batch branch
 starts the required runs; nothing dispatches them, so each runs once per batch. `TestEffects` asserts
 this list; adding to it changes this section and that test together.
 
@@ -162,7 +164,7 @@ After every tick, from the record and the observation. Errors are logged and ign
 
 - a `merge queue` commit status on every labeled PR's head: its position, testing (with the run
   link), excluded and why;
-- a comment and label removal on each newly excluded PR, and for squash merges a comment linking
+- a comment and label removal on each newly excluded PR, and for push-mode squash merges a comment linking
   the commit and closing the PR;
 - one pinned `Merge queue` issue rewritten with the current batch and every excluded PR;
 - deletion of stale `mq/batch-*` branches and cancellation of their runs.
@@ -230,7 +232,7 @@ No feature beyond GET, PUT and LIST is needed. The record is not in the store.
 ## Ignored paths
 
 `[ignore] paths` lists globs over file paths. A commit on main that changes only matching files
-does not restart the batch under test.
+does not restart the batch under test. With push landing, a passed batch follows this path.
 
 ```
  Testing or Replaying, main moved off the base
@@ -266,6 +268,22 @@ does not restart the batch under test.
 - With no `[ignore] paths`, a tick makes the same calls and writes the same record as without
   the feature (`TestEmptyIgnoreMakesSameCalls`).
 
+## API landing
+
+With `land = "api"`, Publishing reads each PR or MR in batch order and skips members already
+merged into the configured branch. The queue sends the tested head of each remaining member
+as the merge precondition. GitHub receives the chosen method and the title and body for the
+landing commit. GitLab receives the squash choice and uses the project's merge settings.
+The forge writes the commits and sets their authors.
+
+Publishing uses the same record and deadline as push landing. The forge's merged state
+recovers the prefix after a crash. A transient error leaves Publishing active for the next
+tick. A permanent refusal ends the batch. The queue records earlier members as merged,
+excludes the refused head with the forge's reason and requeues later members.
+Since main advances with each merge, Publishing checks the final main tree against the tested
+tree after all members merge. It reports differences outside ignored paths on the queue issue
+and ends the batch. The queue never force-pushes a change branch.
+
 ## Record
 
 JSON with explicit field names and `"version": 1`, in the file `record.json` on `mq/state`. Each
@@ -282,7 +300,8 @@ repository = "owner/name"
 base_branch = "main"
 label = "merge-when-green"
 max_batch = 8
-merge_method = "squash"          # or "merge"
+merge_method = "squash"          # or "merge", or "rebase" with API landing
+land = "push"                    # or "api"
 keep_tested = false              # allow a batch to finish after a member is pushed
 
 [admission]
@@ -337,12 +356,13 @@ and runs every minute while the record is not idle. An error is logged and retri
 minute; the loop never exits while the record is not idle. Two minutes before the job timeout
 it dispatches the tick workflow again and exits.
 
-Both forge adapters set the landed commit's author from the PR or MR account
+Both forge adapters set each batch commit's author from the PR or MR account
 and use the queue identity as committer. They use the base commit's committer
 date for both timestamps. Other commit authors are credited once by email in
 `Co-authored-by:` trailers. The forge tests named `TestBuildCommitAuthorship`
 check both identities, trailer deduplication and independent rebuilds in both
-merge modes.
+merge modes. Push landing publishes these commits. API landing lets the forge
+create the commits on main and assign their authors.
 
 ## GitLab
 
@@ -375,3 +395,10 @@ See [GitLab setup](README.md#set-up-on-gitlab) for permissions and job rules.
 |---|---|
 | several batches at once | one batch at a time keeps one record per head |
 | a PR based on another PR's branch | not queued; only PRs based on the base branch are, in label order |
+
+mq keeps its batches out of the GitHub merge queue and GitLab merge trains.
+GitHub builds and checks one merge group per queued change with a fixed minimum group
+size, so handing off a batch would require reporting untested prefixes as passed or
+tracking how to dequeue and fall back.
+GitLab merge trains land each change after its own pipeline, so the states reaching main
+would be different from the batch state mq tested.

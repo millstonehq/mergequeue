@@ -67,6 +67,7 @@ type fakePull struct {
 	Head     string
 	Base     string
 	State    string
+	Merged   bool
 	Labels   []string
 	Events   []map[string]any
 	Comments []string
@@ -231,7 +232,7 @@ func pullJSON(p *fakePull) map[string]any {
 	for _, l := range p.Labels {
 		labels = append(labels, map[string]any{"name": l})
 	}
-	return map[string]any{"number": p.Number, "title": p.Title, "body": p.Body, "state": p.State,
+	return map[string]any{"number": p.Number, "title": p.Title, "body": p.Body, "state": p.State, "merged": p.Merged,
 		"user": map[string]any{"id": 42, "login": "writer"}, "head": map[string]any{"sha": p.Head}, "base": map[string]any{"ref": p.Base}, "labels": labels}
 }
 
@@ -438,6 +439,17 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(w, http.StatusOK, pullJSON(p))
+	case "PUT /pulls/{pull_number}/merge":
+		p := f.pulls[number("pull_number")]
+		switch {
+		case p.Head != str("sha"):
+			message(w, http.StatusConflict, "Head changed")
+		case f.conflicts[p.Head]:
+			message(w, http.StatusServiceUnavailable, "Temporarily unavailable")
+		default:
+			p.State, p.Merged = "closed", true
+			reply(w, http.StatusOK, map[string]any{"merged": true, "sha": p.Head})
+		}
 	case "PATCH /pulls/{pull_number}":
 		p := f.pulls[number("pull_number")]
 		if s := str("state"); s != "" {

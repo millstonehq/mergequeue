@@ -5,6 +5,61 @@
     "version": "1"
   },
   "paths": {
+    "/api/v4/projects/{id}/merge_requests/{merge_request_iid}/merge": {
+      "put": {
+        "operationId": "acceptMergeRequest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "merge_request_iid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "sha": {
+                    "type": "string"
+                  },
+                  "squash": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Merge request",
+            "content": {
+              "application/json": {
+                "example": {
+                  "iid": 1,
+                  "state": "merged",
+                  "target_branch": "main"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v4/projects/{id}/merge_requests/{merge_request_iid}/resource_label_events": {
       "get": {
         "parameters": [

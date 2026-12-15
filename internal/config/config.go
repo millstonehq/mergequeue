@@ -22,6 +22,7 @@ type Config struct {
 	BaseBranch  string `toml:"base_branch"`
 	Label       string
 	MaxBatch    int               `toml:"max_batch"`
+	Land        string            `toml:"land"`
 	MergeMethod forge.MergeMethod `toml:"merge_method"`
 	KeepTested  bool              `toml:"keep_tested"`
 	Admission   struct {
@@ -81,7 +82,19 @@ func (c *Config) validate() error {
 	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 {
 		return fmt.Errorf("repository, base_branch, label and a positive max_batch are required")
 	}
-	if c.MergeMethod != forge.Merge && c.MergeMethod != forge.Squash {
+	switch c.Land {
+	case "", "push":
+		c.Land = "push"
+	case "api":
+		c.Machine.LandViaAPI = true
+	default:
+		return fmt.Errorf("land must be push or api")
+	}
+	if c.MergeMethod != forge.Merge && c.MergeMethod != forge.Squash &&
+		!(c.Machine.LandViaAPI && c.MergeMethod == forge.Rebase) {
+		if c.Machine.LandViaAPI {
+			return fmt.Errorf("merge_method must be merge, squash or rebase")
+		}
 		return fmt.Errorf("merge_method must be merge or squash")
 	}
 	if len(c.Admission.RequiredChecks) == 0 || len(c.CI.Required) == 0 {

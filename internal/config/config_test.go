@@ -147,3 +147,30 @@ func TestKeepTested(t *testing.T) {
 		})
 	}
 }
+
+func TestLand(t *testing.T) {
+	for _, tc := range []struct {
+		setting, method, want, wantErr string
+	}{
+		{method: "squash", want: "push"},
+		{setting: "land = \"push\"\n", method: "merge", want: "push"},
+		{setting: "land = \"api\"\n", method: "squash", want: "api"},
+		{setting: "land = \"api\"\n", method: "rebase", want: "api"},
+		{method: "rebase", wantErr: "merge_method must be merge or squash"},
+		{setting: "land = \"other\"\n", method: "merge", wantErr: "land must be push or api"},
+	} {
+		path := filepath.Join(t.TempDir(), "mergequeue.toml")
+		if err := os.WriteFile(path, []byte(tc.setting+strings.Replace(base, "%s", tc.method, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		switch {
+		case tc.wantErr != "":
+			if err == nil || err.Error() != tc.wantErr {
+				t.Errorf("%q %s: error %v, want %q", tc.setting, tc.method, err, tc.wantErr)
+			}
+		case err != nil || cfg.Land != tc.want || cfg.Machine.LandViaAPI != (tc.want == "api"):
+			t.Errorf("%q %s: land %q, machine API landing %v, error %v", tc.setting, tc.method, cfg.Land, cfg.Machine.LandViaAPI, err)
+		}
+	}
+}

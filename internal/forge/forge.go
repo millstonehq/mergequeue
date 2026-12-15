@@ -15,9 +15,26 @@ var ErrNotFastForward = errors.New("not a fast-forward")
 type MergeMethod string
 
 const (
-	Merge  MergeMethod = "merge"  // one merge commit per change; GitHub marks the PR merged
-	Squash MergeMethod = "squash" // one squash commit per change; the queue closes the PR
+	Merge  MergeMethod = "merge" // one merge commit per change; GitHub marks the PR merged
+	Squash MergeMethod = "squash"
+	Rebase MergeMethod = "rebase"
 )
+
+// ErrMergeRefused marks a permanent refusal. Other errors leave Publishing
+// pending so the next tick can consult the forge again.
+var ErrMergeRefused = errors.New("merge refused")
+
+// MemberMerger is the capability used by API landing.
+type MemberMerger interface {
+	// LandMember reports whether the member is merged into the base branch.
+	// When checkOnly is true it only reads the forge's state.
+	LandMember(ctx context.Context, member machine.Member, method MergeMethod, checkOnly bool) (bool, error)
+}
+
+// PermanentMergeError reports whether a forge response permanently refused a merge.
+func PermanentMergeError(status int) bool {
+	return status >= 400 && status < 500 && status != 429 && status != 408
+}
 
 // Forge is every code-host call the queue makes. Reads and progress effects are used by the
 // executor; reporting calls are used only by the reporter, whose errors never stop a tick.
