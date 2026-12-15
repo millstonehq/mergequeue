@@ -147,6 +147,15 @@
      ],
      "type": "string"
     }
+   },
+   "username": {
+    "description": "The handle for the GitHub user account.",
+    "in": "path",
+    "name": "username",
+    "required": true,
+    "schema": {
+     "type": "string"
+    }
    }
   },
   "responses": {
@@ -4728,6 +4737,428 @@
      "performed_via_github_app"
     ],
     "title": "Parent-issue Removed Issue Event",
+    "type": "object"
+   },
+   "private-user": {
+    "description": "Private User",
+    "properties": {
+     "avatar_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "bio": {
+      "nullable": true,
+      "type": "string"
+     },
+     "blog": {
+      "nullable": true,
+      "type": "string"
+     },
+     "business_plus": {
+      "type": "boolean"
+     },
+     "collaborators": {
+      "type": "integer"
+     },
+     "company": {
+      "nullable": true,
+      "type": "string"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "disk_usage": {
+      "type": "integer"
+     },
+     "email": {
+      "format": "email",
+      "nullable": true,
+      "type": "string"
+     },
+     "events_url": {
+      "type": "string"
+     },
+     "followers": {
+      "type": "integer"
+     },
+     "followers_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "following": {
+      "type": "integer"
+     },
+     "following_url": {
+      "type": "string"
+     },
+     "gists_url": {
+      "type": "string"
+     },
+     "gravatar_id": {
+      "nullable": true,
+      "type": "string"
+     },
+     "hireable": {
+      "nullable": true,
+      "type": "boolean"
+     },
+     "html_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "ldap_dn": {
+      "type": "string"
+     },
+     "location": {
+      "nullable": true,
+      "type": "string"
+     },
+     "login": {
+      "type": "string"
+     },
+     "name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "notification_email": {
+      "format": "email",
+      "nullable": true,
+      "type": "string"
+     },
+     "organizations_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "owned_private_repos": {
+      "type": "integer"
+     },
+     "plan": {
+      "properties": {
+       "collaborators": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "private_repos": {
+        "type": "integer"
+       },
+       "space": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "collaborators",
+       "name",
+       "space",
+       "private_repos"
+      ],
+      "type": "object"
+     },
+     "private_gists": {
+      "type": "integer"
+     },
+     "public_gists": {
+      "type": "integer"
+     },
+     "public_repos": {
+      "type": "integer"
+     },
+     "received_events_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "repos_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "site_admin": {
+      "type": "boolean"
+     },
+     "starred_url": {
+      "type": "string"
+     },
+     "subscriptions_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "total_private_repos": {
+      "type": "integer"
+     },
+     "twitter_username": {
+      "nullable": true,
+      "type": "string"
+     },
+     "two_factor_authentication": {
+      "type": "boolean"
+     },
+     "type": {
+      "type": "string"
+     },
+     "updated_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "user_view_type": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "avatar_url",
+     "events_url",
+     "followers_url",
+     "following_url",
+     "gists_url",
+     "gravatar_id",
+     "html_url",
+     "id",
+     "node_id",
+     "login",
+     "organizations_url",
+     "received_events_url",
+     "repos_url",
+     "site_admin",
+     "starred_url",
+     "subscriptions_url",
+     "type",
+     "url",
+     "bio",
+     "blog",
+     "company",
+     "email",
+     "followers",
+     "following",
+     "hireable",
+     "location",
+     "name",
+     "public_gists",
+     "public_repos",
+     "created_at",
+     "updated_at",
+     "collaborators",
+     "disk_usage",
+     "owned_private_repos",
+     "private_gists",
+     "total_private_repos",
+     "two_factor_authentication"
+    ],
+    "title": "Private User",
+    "type": "object"
+   },
+   "public-user": {
+    "additionalProperties": false,
+    "description": "Public User",
+    "properties": {
+     "avatar_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "bio": {
+      "nullable": true,
+      "type": "string"
+     },
+     "blog": {
+      "nullable": true,
+      "type": "string"
+     },
+     "collaborators": {
+      "type": "integer"
+     },
+     "company": {
+      "nullable": true,
+      "type": "string"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "disk_usage": {
+      "type": "integer"
+     },
+     "email": {
+      "format": "email",
+      "nullable": true,
+      "type": "string"
+     },
+     "events_url": {
+      "type": "string"
+     },
+     "followers": {
+      "type": "integer"
+     },
+     "followers_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "following": {
+      "type": "integer"
+     },
+     "following_url": {
+      "type": "string"
+     },
+     "gists_url": {
+      "type": "string"
+     },
+     "gravatar_id": {
+      "nullable": true,
+      "type": "string"
+     },
+     "hireable": {
+      "nullable": true,
+      "type": "boolean"
+     },
+     "html_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "location": {
+      "nullable": true,
+      "type": "string"
+     },
+     "login": {
+      "type": "string"
+     },
+     "name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "notification_email": {
+      "format": "email",
+      "nullable": true,
+      "type": "string"
+     },
+     "organizations_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "owned_private_repos": {
+      "type": "integer"
+     },
+     "plan": {
+      "properties": {
+       "collaborators": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "private_repos": {
+        "type": "integer"
+       },
+       "space": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "collaborators",
+       "name",
+       "space",
+       "private_repos"
+      ],
+      "type": "object"
+     },
+     "private_gists": {
+      "type": "integer"
+     },
+     "public_gists": {
+      "type": "integer"
+     },
+     "public_repos": {
+      "type": "integer"
+     },
+     "received_events_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "repos_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "site_admin": {
+      "type": "boolean"
+     },
+     "starred_url": {
+      "type": "string"
+     },
+     "subscriptions_url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "total_private_repos": {
+      "type": "integer"
+     },
+     "twitter_username": {
+      "nullable": true,
+      "type": "string"
+     },
+     "type": {
+      "type": "string"
+     },
+     "updated_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "url": {
+      "format": "uri",
+      "type": "string"
+     },
+     "user_view_type": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "avatar_url",
+     "events_url",
+     "followers_url",
+     "following_url",
+     "gists_url",
+     "gravatar_id",
+     "html_url",
+     "id",
+     "node_id",
+     "login",
+     "organizations_url",
+     "received_events_url",
+     "repos_url",
+     "site_admin",
+     "starred_url",
+     "subscriptions_url",
+     "type",
+     "url",
+     "bio",
+     "blog",
+     "company",
+     "email",
+     "followers",
+     "following",
+     "hireable",
+     "location",
+     "name",
+     "public_gists",
+     "public_repos",
+     "created_at",
+     "updated_at"
+    ],
+    "title": "Public User",
     "type": "object"
    },
    "pull-request": {
@@ -10637,6 +11068,63 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/pulls/{pull_number}/commits": {
+   "get": {
+    "description": "Lists a maximum of 250 commits for a pull request. To receive a complete\ncommit list for pull requests with more than 250 commits, use the [List commits](https://docs.github.com/rest/commits/commits#list-commits)\nendpoint.",
+    "externalDocs": {
+     "description": "API method documentation",
+     "url": "https://docs.github.com/rest/pulls/pulls#list-commits-on-a-pull-request"
+    },
+    "operationId": "pulls/list-commits",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/owner"
+     },
+     {
+      "$ref": "#/components/parameters/repo"
+     },
+     {
+      "$ref": "#/components/parameters/pull-number"
+     },
+     {
+      "$ref": "#/components/parameters/per-page"
+     },
+     {
+      "$ref": "#/components/parameters/page"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "items": {
+          "$ref": "#/components/schemas/commit"
+         },
+         "type": "array"
+        }
+       }
+      },
+      "description": "Response",
+      "headers": {
+       "Link": {
+        "$ref": "#/components/headers/link"
+       }
+      }
+     }
+    },
+    "summary": "List commits on a pull request",
+    "tags": [
+     "pulls"
+    ],
+    "x-github": {
+     "category": "pulls",
+     "enabledForGitHubApps": true,
+     "githubCloudOnly": false,
+     "subcategory": "pulls"
+    }
+   }
+  },
   "/repos/{owner}/{repo}/statuses/{sha}": {
    "post": {
     "description": "Users with push access in a repository can create commit statuses for a given SHA.\n\nNote: there is a limit of 1000 statuses per `sha` and `context` within a repository. Attempts to create more than 1000 statuses will result in a validation error.",
@@ -10730,6 +11218,60 @@
      "enabledForGitHubApps": true,
      "githubCloudOnly": false,
      "subcategory": "statuses"
+    }
+   }
+  },
+  "/users/{username}": {
+   "get": {
+    "description": "Provides publicly available information about someone with a GitHub account.\n\nIf the specified user has a [private profile](https://docs.github.com/account-and-profile/concepts/personal-profile#private-profiles), the `followers` and `following` values are `0` unless the request is authenticated as that user. A request authenticated as the specified user returns the actual values even if the token has no OAuth scopes.\n\nThe `events_url` value is a URI template. Replace `{/privacy}` with `/public` to retrieve only public events. Omit it to retrieve public events and, when authenticated as the user, private events. For more information, see \"[List events for the authenticated user](https://docs.github.com/rest/activity/events#list-events-for-the-authenticated-user).\"\n\nIf you are requesting information about an [Enterprise Managed User](https://docs.github.com/enterprise-cloud@latest/admin/managing-iam/understanding-iam-for-enterprises/about-enterprise-managed-users), or a GitHub App bot that is installed in an organization that uses Enterprise Managed Users, your requests must be authenticated as a user or GitHub App that has access to the organization to view that account's information. If you are not authorized, the request will return a `404 Not Found` status.\n\nThe `email` key in the following response is the publicly visible email address from your GitHub [profile page](https://github.com/settings/profile). When setting up your profile, you can select a primary email address to be public which provides an email entry for this endpoint. If you do not set a public email address for `email`, then it will have a value of `null`. You only see publicly visible email addresses when authenticated with GitHub. For more information, see [Authentication](https://docs.github.com/rest/guides/getting-started-with-the-rest-api#authentication).\n\nThe Emails API enables you to list all of your email addresses, and toggle a primary email to be visible publicly. For more information, see [Emails API](https://docs.github.com/rest/users/emails).",
+    "externalDocs": {
+     "description": "API method documentation",
+     "url": "https://docs.github.com/rest/users/users#get-a-user"
+    },
+    "operationId": "users/get-by-username",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/username"
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "discriminator": {
+          "mapping": {
+           "private": "#/components/schemas/private-user",
+           "public": "#/components/schemas/public-user"
+          },
+          "propertyName": "user_view_type"
+         },
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/private-user"
+          },
+          {
+           "$ref": "#/components/schemas/public-user"
+          }
+         ]
+        }
+       }
+      },
+      "description": "Response"
+     },
+     "404": {
+      "$ref": "#/components/responses/not_found"
+     }
+    },
+    "summary": "Get a user",
+    "tags": [
+     "users"
+    ],
+    "x-github": {
+     "category": "users",
+     "enabledForGitHubApps": true,
+     "githubCloudOnly": false,
+     "subcategory": "users"
     }
    }
   }

@@ -371,6 +371,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 request with a link to its commit. `merge_method = "merge"` puts one merge commit per pull
 request on main, with the same message, and GitHub marks each one merged.
 
+In both merge modes, GitHub and GitLab put the change's author on the commit and
+retain the queue's committer identity. Other commit authors appear in
+`Co-authored-by:` trailers alongside `mq-batch:`.
+
 Set `keep_tested = true` for queues where automation frequently pushes to labeled pull
 requests. A batch keeps the member heads it started with. If it lands, the newer head stays
 labeled and is eligible for the next batch once its own required checks pass. Only the tested

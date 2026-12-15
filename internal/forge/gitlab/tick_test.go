@@ -29,7 +29,7 @@ func tickProject(t *testing.T) *server {
 	for _, id := range []int{1, 2} {
 		path := mrPath(id)
 		p := object{"id": id, "sha": heads[id], "ref": fmt.Sprintf("refs/merge-requests/%d/head", id)}
-		h.set("GET "+path, readyMR(field("iid", id), field("sha", heads[id]), field("head_pipeline", p)))
+		h.set("GET "+path, readyMR(field("iid", id), field("author", object{"id": 10, "name": "a", "username": "author"}), field("sha", heads[id]), field("head_pipeline", p)))
 		h.set("GET "+path+"/resource_label_events", list{object{
 			"action": "add", "created_at": start.Add(time.Duration(id-3) * time.Minute), "label": object{"name": "queue"},
 		}})

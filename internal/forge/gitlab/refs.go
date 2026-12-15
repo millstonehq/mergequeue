@@ -332,10 +332,16 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 		if err != nil {
 			return machine.Build{}, fmt.Errorf("read !%d: %w", m.ID, err)
 		}
-		message := mergeMessage(m.ID, title, key) + "\n"
+		author, coauthors, description, err := f.authorship(ctx, m.ID, base, m.Head)
+		if err != nil {
+			return machine.Build{}, fmt.Errorf("resolve author of !%d: %w", m.ID, err)
+		}
+		memberGit := g
+		memberGit.env = append(slices.Clip(g.env), "GIT_AUTHOR_NAME="+author.name, "GIT_AUTHOR_EMAIL="+author.email)
+		message := addCoauthors(mergeMessage(m.ID, title, key), description, author, coauthors) + "\n"
 		var sha string
 		if len(existing) == len(members) {
-			match, err := g.matchesCommit(ctx, existing[i], tree, parents, message)
+			match, err := memberGit.matchesCommit(ctx, existing[i], tree, parents, message)
 			if err != nil {
 				return machine.Build{}, err
 			}
@@ -344,7 +350,7 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 			}
 		}
 		if sha == "" {
-			sha, err = g.commit(ctx, tree, parents, message)
+			sha, err = memberGit.commit(ctx, tree, parents, message)
 			if err != nil {
 				return machine.Build{}, err
 			}
@@ -363,7 +369,11 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 // matchesCommit compares the entire object. A log formatter can hide extra
 // headers or part of the message after a NUL.
 func (g *git) matchesCommit(ctx context.Context, sha, tree string, parents []string, message string) (bool, error) {
-	ident, err := g.run(ctx, nil, "var", "GIT_COMMITTER_IDENT")
+	author, err := g.run(ctx, nil, "var", "GIT_AUTHOR_IDENT")
+	if err != nil {
+		return false, err
+	}
+	committer, err := g.run(ctx, nil, "var", "GIT_COMMITTER_IDENT")
 	if err != nil {
 		return false, err
 	}
@@ -371,7 +381,7 @@ func (g *git) matchesCommit(ctx context.Context, sha, tree string, parents []str
 	if err != nil {
 		return false, err
 	}
-	want := "tree " + tree + "\nparent " + strings.Join(parents, "\nparent ") + "\nauthor " + ident + "committer " + ident + "\n" + message
+	want := "tree " + tree + "\nparent " + strings.Join(parents, "\nparent ") + "\nauthor " + author + "committer " + committer + "\n" + message
 	return raw == want, nil
 }
 

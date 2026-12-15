@@ -143,7 +143,7 @@ func newServer(t *testing.T) *server {
 	}
 	s := &server{t: t, dir: dir, fake: newFake(t)}
 	for iid := range heads {
-		s.fake.set("GET "+mrPath(iid), map[string]any{"iid": iid, "title": "change " + strconv.Itoa(iid)})
+		s.fake.set("GET "+mrPath(iid), object{"iid": iid, "title": "change " + strconv.Itoa(iid), "author": object{"id": 10, "name": "a", "username": "author"}})
 	}
 	return s
 }
@@ -396,7 +396,7 @@ func TestBuildRetryUsesBaseCommitterDate(t *testing.T) {
 				parent = sha
 			}
 			// Build independently in another clone, on a different ref and clock second.
-			s.fake.set("GET "+mrPath(1), object{"iid": 1, "title": "edited"})
+			s.fake.set("GET "+mrPath(1), object{"iid": 1, "title": "edited", "author": object{"id": 10, "name": "a", "username": "author"}})
 			time.Sleep(time.Second)
 			batch, err := s.forge().BuildBatch(ctx, key, baseSHA, ms, method)
 			if err != nil || batch.Head != first.Head || !slices.Equal(batch.Commits, first.Commits) {
@@ -554,6 +554,8 @@ func TestForeignBatchBranch(t *testing.T) {
 	tree := func(commit string) string { return s.git("rev-parse", commit+"^{tree}") }
 	message := mergeMessage(1, "change 1", key)
 	const queue = "Merge Queue <mq@example.com> 1700000000 +0000"
+	// #2725 gives the batch commit the MR author's identity and the base date.
+	const author = "a <a@example.com> 1700000000 +0000"
 	// object writes a commit byte for byte, NUL and all.
 	object := func(author, committer, extra, tree, message string, parents ...string) string {
 		raw := "tree " + tree + "\n"
@@ -570,7 +572,7 @@ func TestForeignBatchBranch(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	forged := func(tree, message string, parents ...string) string {
-		return object(queue, queue, "", tree, message, parents...)
+		return object(author, queue, "", tree, message, parents...)
 	}
 	other := forged(tree(heads[2]), "earlier", baseSHA, heads[2])
 	merge := func(a, b string) string { return s.git("merge-tree", "--write-tree", a, b) }
@@ -582,10 +584,11 @@ func TestForeignBatchBranch(t *testing.T) {
 		"base":    forged(merge(other, heads[1]), message, other, heads[1]),
 		"parents": forged(tree(build.Head), message, baseSHA),
 		// git log shows only what precedes the NUL.
-		"after NUL": forged(tree(build.Head), message+"\n\x00\n[ci skip]", baseSHA, heads[1]),
-		"author":    object("x <x@example.com> 1 +0000", queue, "", tree(build.Head), message, baseSHA, heads[1]),
-		"committer": object(queue, "x <x@example.com> 1 +0000", "", tree(build.Head), message, baseSHA, heads[1]),
-		"header":    object(queue, queue, "encoding latin1\n", tree(build.Head), message, baseSHA, heads[1]),
+		"after NUL":    forged(tree(build.Head), message+"\n\x00\n[ci skip]", baseSHA, heads[1]),
+		"author":       object("x <x@example.com> 1 +0000", queue, "", tree(build.Head), message, baseSHA, heads[1]),
+		"committer":    object(author, "x <x@example.com> 1 +0000", "", tree(build.Head), message, baseSHA, heads[1]),
+		"queue author": object(queue, queue, "", tree(build.Head), message, baseSHA, heads[1]),
+		"header":       object(author, queue, "encoding latin1\n", tree(build.Head), message, baseSHA, heads[1]),
 	} {
 		s.git("update-ref", branch, commit)
 		got, err := f.BuildBatch(ctx, key, baseSHA, members(1), forge.Merge)
@@ -593,7 +596,7 @@ func TestForeignBatchBranch(t *testing.T) {
 			t.Errorf("%s: adopted or not rebuilt: %+v, %v", name, got, err)
 		}
 	}
-	// The same commit written again with the queue's identity is its build.
+	// The same commit written again with the expected identities is its build.
 	same := forged(tree(build.Head), message, baseSHA, heads[1])
 	s.git("update-ref", branch, same)
 	if got, err := f.BuildBatch(ctx, key, baseSHA, members(1), forge.Merge); err != nil || got.Head != same {
@@ -705,5 +708,47 @@ func TestLockedRefIsReadAgain(t *testing.T) {
 	}
 	if err := f.FastForward(ctx, baseSHA, build.Head); !errors.Is(err, forge.ErrNotFastForward) {
 		t.Errorf("after %d reads: %v", reads, err)
+	}
+}
+
+func TestBuildCommitAuthorship(t *testing.T) {
+	for _, method := range []forge.MergeMethod{forge.Merge, forge.Squash} {
+		t.Run(string(method), func(t *testing.T) {
+			s := newServer(t)
+			s.fake.set("GET "+mrPath(2), object{
+				"iid": 2, "author": object{"id": 20, "name": "MR Owner", "username": "owner"},
+				"description": "Co-authored-by: X <X@example.com>",
+			})
+			ms := members(1, 2)
+			// Two commits from the same additional author count once.
+			tree := s.git("rev-parse", heads[2]+"^{tree}")
+			extra := s.git("commit-tree", tree, "-p", heads[2], "-m", "extra authorship")
+			ms[1].Head = s.git("commit-tree", tree, "-p", extra, "-m", "finish change")
+			built, err := s.forge().BuildBatch(t.Context(), key, baseSHA, ms, method)
+			if err != nil || len(built.Commits) != len(ms) {
+				t.Fatalf("build: %+v %v", built, err)
+			}
+			retry, err := s.forge().BuildCandidate(t.Context(), key, baseSHA, ms, method)
+			if err != nil || !slices.Equal(retry.Commits, built.Commits) || retry.Head != built.Head {
+				t.Fatalf("independent rebuild: %+v %v, want %+v", retry, err, built)
+			}
+			for i, sha := range built.Commits {
+				wantAuthor := "a <a@example.com>"
+				if i == 1 {
+					wantAuthor = "MR Owner <20-owner@users.noreply.127.0.0.1>"
+				}
+				if ident := s.git("show", "-s", "--format=%an <%ae>|%cn <%ce>", sha); ident != wantAuthor+"|Merge Queue <mq@example.com>" {
+					t.Errorf("commit %d identity %q", i, ident)
+				}
+				want := "mq-batch: " + key
+				if i == 1 {
+					want += "\nCo-authored-by: X <X@example.com>\nCo-authored-by: a <a@example.com>"
+				}
+				message := s.git("show", "-s", "--format=%B", sha)
+				if _, trailers, _ := strings.Cut(message, "\n\n"); trailers != want {
+					t.Errorf("commit %d message %q, want trailer block %q", i, message, want)
+				}
+			}
+		})
 	}
 }

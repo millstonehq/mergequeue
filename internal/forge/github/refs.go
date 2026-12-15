@@ -68,7 +68,7 @@ func (f *Forge) WriteRecord(ctx context.Context, data []byte, prev, message stri
 	if prev != "" {
 		parents = []string{prev}
 	}
-	commit, err := f.commit(ctx, tree.GetSHA(), parents, message)
+	commit, err := f.commit(ctx, tree.GetSHA(), parents, message, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -86,8 +86,8 @@ func (f *Forge) WriteRecord(ctx context.Context, data []byte, prev, message stri
 	return commit, err
 }
 
-func (f *Forge) commit(ctx context.Context, tree string, parents []string, message string) (string, error) {
-	c := gh.Commit{Message: gh.Ptr(message), Tree: &gh.Tree{SHA: gh.Ptr(tree)}}
+func (f *Forge) commit(ctx context.Context, tree string, parents []string, message string, author, committer *gh.CommitAuthor) (string, error) {
+	c := gh.Commit{Author: author, Committer: committer, Message: gh.Ptr(message), Tree: &gh.Tree{SHA: gh.Ptr(tree)}}
 	for _, p := range parents {
 		c.Parents = append(c.Parents, &gh.Commit{SHA: gh.Ptr(p)})
 	}
@@ -221,6 +221,7 @@ func (f *Forge) buildOn(ctx context.Context, tmp, key, base string, members []ma
 		return machine.Build{}, err
 	}
 	tipTree := first.GetTree().GetSHA()
+	var committer *gh.CommitAuthor
 	var commits []string
 	for _, m := range members {
 		merged, resp, err := f.push.Repositories.Merge(ctx, f.owner, f.repo, gh.RepositoryMergeRequest{Base: tmp, Head: m.Head})
@@ -249,7 +250,18 @@ func (f *Forge) buildOn(ctx context.Context, tmp, key, base string, members []ma
 		// Every commit carries the key, so a build under a new key never reproduces an
 		// earlier build's commits, and results keyed on a commit cannot carry over.
 		message, parents := commitFor(method, m, pr, tip)
-		sha, err := f.commit(ctx, tree, parents, withTrailer(message, keyTrailer+key))
+		if committer == nil {
+			committer, err = f.queueIdentity(ctx, first)
+			if err != nil {
+				return machine.Build{}, err
+			}
+		}
+		author, sourceCommits, err := f.authorship(ctx, pr, base, m.Head, committer.Date)
+		if err != nil {
+			return machine.Build{}, fmt.Errorf("resolve author of #%d: %w", m.ID, err)
+		}
+		message = addCoauthors(message, pr.GetUser().GetID(), author, sourceCommits)
+		sha, err := f.commit(ctx, tree, parents, withTrailer(message, keyTrailer+key), author, committer)
 		if err != nil {
 			return machine.Build{}, err
 		}

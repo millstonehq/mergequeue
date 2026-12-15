@@ -337,6 +337,13 @@ and runs every minute while the record is not idle. An error is logged and retri
 minute; the loop never exits while the record is not idle. Two minutes before the job timeout
 it dispatches the tick workflow again and exits.
 
+Both forge adapters set the landed commit's author from the PR or MR account
+and use the queue identity as committer. They use the base commit's committer
+date for both timestamps. Other commit authors are credited once by email in
+`Co-authored-by:` trailers. The forge tests named `TestBuildCommitAuthorship`
+check both identities, trailer deduplication and independent rebuilds in both
+merge modes.
+
 ## GitLab
 
 With `forge = "gitlab"`, the CLI uses the GitLab REST API for merge requests, statuses and

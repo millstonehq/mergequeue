@@ -445,3 +445,50 @@ func TestTrailers(t *testing.T) {
 		t.Error("a key outside the last paragraph counted")
 	}
 }
+
+func TestBuildCommitAuthorship(t *testing.T) {
+	for _, method := range []forge.MergeMethod{forge.Merge, forge.Squash} {
+		t.Run(string(method), func(t *testing.T) {
+			b := newBatchRepo(t)
+			source := func(id int, name, email, sha string) any {
+				return map[string]any{"sha": sha, "author": map[string]any{"id": id},
+					"commit": map[string]any{"author": map[string]any{"name": name, "email": email}}}
+			}
+			writer := source(42, "Writer", "writer@example.com", "writer")
+			b.fake.pulls[1].Commits = []any{writer, source(43, "A", "A@example.com", "a"),
+				source(44, "B", "b@example.com", "b"), source(44, "B again", "b-alias@example.com", b.members[0].Head)}
+			// The second PR moved after the queue pinned its member head.
+			b.fake.pulls[2].Head = b.fake.commit("new head", "new tree", b.members[1].Head)
+			b.fake.pulls[2].Commits = []any{source(45, "New Author", "new@example.com", b.fake.pulls[2].Head)}
+			b.fake.comparisons = map[string][]any{b.base + "..." + b.members[1].Head: {
+				source(42, "Writer", "hidden@example.com", b.members[1].Head),
+				source(46, "Pinned Author", "pinned@example.com", "previous"),
+			}}
+			b.fake.pageSize = 2
+			first := b.build(t, method)
+			retry, err := b.f.BuildCandidate(t.Context(), b.key, b.base, b.members, method)
+			if err != nil || retry.Head != first.Head || !slices.Equal(retry.Commits, first.Commits) {
+				t.Fatalf("independent rebuild: %+v %v, want %+v", retry, err, first)
+			}
+			for i, sha := range first.Commits {
+				c := b.fake.get(sha)
+				wantEmail := []string{"writer@example.com", "42+writer@users.noreply.github.com"}[i]
+				if c.Author["name"] != "Change Writer" || c.Author["email"] != wantEmail || c.Author["date"] != fakeDate {
+					t.Errorf("commit %d author: %v", i, c.Author)
+				}
+				if c.Committer["name"] != "Queue Bot" || c.Committer["email"] != "queue@example.com" || c.Committer["date"] != fakeDate {
+					t.Errorf("commit %d committer: %v", i, c.Committer)
+				}
+				want := "mq-batch: " + b.key
+				if i == 0 {
+					want = "Add one (#1)\n\nWhy one.\n\nCo-authored-by: A <a@example.com>\nCo-authored-by: B <b@example.com>\n" + want
+				} else {
+					want = "Add two (#2)\n\nCo-authored-by: Pinned Author <pinned@example.com>\n" + want
+				}
+				if c.Message != want {
+					t.Errorf("commit %d message %q, want %q", i, c.Message, want)
+				}
+			}
+		})
+	}
+}

@@ -41,7 +41,7 @@ type Config struct {
 	// Dir holds the bare clone. It is kept between runs; empty means a temporary directory.
 	Dir         string
 	GitURL      string // default BaseURL/Project.git
-	AuthorName  string // of the queue's commits
+	AuthorName  string // queue identity for state commits and batch committers
 	AuthorEmail string
 	GitTimeout  time.Duration // per git command; default 5 minutes
 	HTTPClient  *http.Client  // only its Transport is used

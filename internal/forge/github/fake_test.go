@@ -29,33 +29,38 @@ type fakeGitHub struct {
 	api *openAPI
 	srv *httptest.Server
 
-	mu        sync.Mutex
-	refs      map[string]string // "heads/main" -> commit
-	commits   map[string]fakeCommit
-	blobs     map[string][]byte
-	trees     map[string]map[string]string // tree -> path -> blob
-	listings  map[string][]map[string]any  // tree -> recursive listing, for trees the tests describe in full
-	truncated map[string]bool              // trees whose listing GitHub cuts short
-	pulls     map[int]*fakePull
-	issues    map[int]*fakeIssue
-	checkRuns map[string][]map[string]any // head -> check runs
-	statuses  map[string][]map[string]any // head -> commit statuses, newest first
-	failReads map[string]bool             // heads whose check runs answer 500
-	conflicts map[string]bool             // heads that conflict when merged
-	applied   map[string]bool             // heads whose change the base already has: merging them keeps its tree
-	refuseFF  map[string]bool             // refs whose non-force updates are refused as not a fast-forward
-	pageSize  int                         // 0: honor per_page
-	requests  []fakeRequest
-	created   []map[string]any // commit statuses posted
+	mu          sync.Mutex
+	refs        map[string]string // "heads/main" -> commit
+	commits     map[string]fakeCommit
+	blobs       map[string][]byte
+	trees       map[string]map[string]string // tree -> path -> blob
+	listings    map[string][]map[string]any  // tree -> recursive listing, for trees the tests describe in full
+	truncated   map[string]bool              // trees whose listing GitHub cuts short
+	comparisons map[string][]any             // base...head -> source commits
+	pulls       map[int]*fakePull
+	issues      map[int]*fakeIssue
+	checkRuns   map[string][]map[string]any // head -> check runs
+	statuses    map[string][]map[string]any // head -> commit statuses, newest first
+	failReads   map[string]bool             // heads whose check runs answer 500
+	conflicts   map[string]bool             // heads that conflict when merged
+	applied     map[string]bool             // heads whose change the base already has: merging them keeps its tree
+	refuseFF    map[string]bool             // refs whose non-force updates are refused as not a fast-forward
+	pageSize    int                         // 0: honor per_page
+	requests    []fakeRequest
+	created     []map[string]any // commit statuses posted
 }
 
+const fakeDate = "2024-01-02T03:04:05Z"
+
 type fakeCommit struct {
-	Message string
-	Tree    string
-	Parents []string
+	Author, Committer map[string]any
+	Message           string
+	Tree              string
+	Parents           []string
 }
 
 type fakePull struct {
+	Commits  []any
 	Number   int
 	Title    string
 	Body     string
@@ -210,7 +215,11 @@ func commitJSON(sha string, c fakeCommit) map[string]any {
 	for _, p := range c.Parents {
 		parents = append(parents, map[string]any{"sha": p})
 	}
-	return map[string]any{"sha": sha, "message": c.Message, "tree": map[string]any{"sha": c.Tree}, "parents": parents}
+	if c.Committer == nil {
+		c.Committer = map[string]any{"name": "Base Committer", "email": "base@example.com", "date": fakeDate}
+	}
+	return map[string]any{"sha": sha, "message": c.Message, "tree": map[string]any{"sha": c.Tree}, "parents": parents,
+		"author": c.Author, "committer": c.Committer}
 }
 
 func refJSON(name, sha string) map[string]any {
@@ -223,7 +232,7 @@ func pullJSON(p *fakePull) map[string]any {
 		labels = append(labels, map[string]any{"name": l})
 	}
 	return map[string]any{"number": p.Number, "title": p.Title, "body": p.Body, "state": p.State,
-		"head": map[string]any{"sha": p.Head}, "base": map[string]any{"ref": p.Base}, "labels": labels}
+		"user": map[string]any{"id": 42, "login": "writer"}, "head": map[string]any{"sha": p.Head}, "base": map[string]any{"ref": p.Base}, "labels": labels}
 }
 
 func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
@@ -321,14 +330,23 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		case f.isAncestor(head, base):
 			status = "behind"
 		}
-		reply(w, http.StatusOK, map[string]any{"status": status, "commits": []any{}, "files": []any{}})
+		reply(w, http.StatusOK, map[string]any{"status": status, "commits": append([]any{}, f.page(w, r, f.comparisons[params["basehead"]])...), "files": []any{}})
 	case "POST /git/commits":
 		c := fakeCommit{Message: str("message"), Tree: str("tree")}
 		parents, _ := body["parents"].([]any)
 		for _, p := range parents {
 			c.Parents = append(c.Parents, p.(string))
 		}
-		sha := f.id(c.Message, c.Tree, strings.Join(c.Parents, ","))
+		c.Author, _ = body["author"].(map[string]any)
+		if c.Author == nil {
+			c.Author = map[string]any{"name": "Queue Bot", "email": "queue@example.com", "date": fakeDate}
+		}
+		c.Committer, _ = body["committer"].(map[string]any)
+		if c.Committer == nil {
+			c.Committer = c.Author
+		}
+		identities, _ := json.Marshal([]any{c.Author, c.Committer})
+		sha := f.id(c.Message, c.Tree, strings.Join(c.Parents, ","), string(identities))
 		f.commits[sha] = c
 		reply(w, http.StatusCreated, commitJSON(sha, c))
 	case "POST /git/blobs":
@@ -408,6 +426,11 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			items = append(items, pullJSON(f.pulls[n]))
 		}
 		reply(w, http.StatusOK, append([]any{}, f.page(w, r, items)...))
+	case "GET /users/{username}":
+		reply(w, http.StatusOK, map[string]any{"id": 42, "login": "writer", "name": "Change Writer", "email": "writer@example.com"})
+	case "GET /pulls/{pull_number}/commits":
+		p := f.pulls[number("pull_number")]
+		reply(w, http.StatusOK, append([]any{}, f.page(w, r, p.Commits)...))
 	case "GET /pulls/{pull_number}":
 		p, ok := f.pulls[number("pull_number")]
 		if !ok {
