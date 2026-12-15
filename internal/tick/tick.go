@@ -135,8 +135,8 @@ type logLine struct {
 }
 
 // Tick runs one turn. It returns an error when the record cannot be read or written, or
-// main and the labeled PRs cannot be read. A failed CI read, effect or report is logged; the
-// next tick retries it and the phase deadline bounds how long.
+// a required input cannot be read. A failed input read still allows a deadline exit.
+// The next tick retries failed CI reads, effects and reports until the phase deadline.
 func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	line := logLine{Version: q.Version}
 	defer func() { _ = json.NewEncoder(q.Log).Encode(line) }()
@@ -160,44 +160,20 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	line.From = rec.Phase
 
 	obs := machine.Observation{Now: now}
-	if obs.Main, err = q.Forge.Main(ctx); err != nil {
-		note("read main", err)
-		return Result{Phase: rec.Phase}, err
-	}
-	changes, err := q.Forge.Changes(ctx)
-	if err != nil {
-		note("read pull requests", err)
-		return Result{Phase: rec.Phase}, err
-	}
-	for _, change := range changes {
-		obs.Changes = append(obs.Changes, change.Change)
-	}
-	// A main that moved on top of the head being published means the fast-forward landed.
-	// Not knowing must not read as "main moved": that would batch the published PRs again.
-	pubBase, pubHead := rec.Base, rec.Head
-	if rec.Candidate != nil {
-		pubBase, pubHead = rec.Candidate.Base, rec.Candidate.Head
-	}
-	if rec.Phase == machine.Publishing && !q.Config.LandViaAPI && obs.Main != pubHead {
-		if obs.Landed, err = q.Forge.Contains(ctx, pubHead, obs.Main); err != nil {
-			note("compare main with the published head", err)
-			return Result{Phase: rec.Phase}, err
-		}
-	}
-	if !q.Ignore.Empty() && !obs.Landed && obs.Main != pubBase && obs.Main != pubHead &&
-		(rec.Phase == machine.Testing || rec.Phase == machine.Replaying || (rec.Phase == machine.Publishing && !q.Config.LandViaAPI)) {
-		line.Ignored = q.readMainMove(ctx, rec, pubBase, &obs, note)
-	}
-	// Phase-specific reads that fail leave their field empty; the phase deadline still runs.
+	changes, readErr := q.readInputs(ctx, rec, &obs, &line, note)
+	// A failed prerequisite invalidates the whole observation. Phase-specific
+	// reads that fail leave their field empty so the deadline still runs.
 	var runs ci.Runs
-	switch rec.Phase {
-	case machine.Publishing:
+	switch {
+	case readErr != nil:
+		obs = machine.Observation{Now: now, ReadFailed: true}
+	case rec.Phase == machine.Publishing:
 		if q.Config.LandViaAPI && now.After(rec.Deadline) {
 			// A crash after the last merge can leave an expired record.
 			obs.Landing, err = q.land(ctx, rec.Head, rec.Members, true)
 			note("verify expired API landing", err)
 		}
-	case machine.Testing:
+	case rec.Phase == machine.Testing:
 		runs, err = q.CI.Runs(ctx, rec.Head)
 		note("read runs", err)
 		obs.Runs = runs.State
@@ -208,7 +184,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 				obs.Runs = machine.RunUnknown
 			}
 		}
-	case machine.Replaying:
+	case rec.Phase == machine.Replaying:
 		replay, err := q.CI.Replay(ctx, rec.Key, rec.ReplayID())
 		note("read replay", err)
 		obs.Replay = replay.State
@@ -227,10 +203,14 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 
 	prev := rec
 	next, effect, reason := machine.Step(rec, obs, q.Config)
+	if readErr != nil && next.Phase == prev.Phase {
+		line.To, line.Reason = next.Phase, reason
+		return Result{Phase: next.Phase, Reason: reason}, readErr
+	}
 	if resetReason != "" {
 		reason = resetReason + "; " + reason
 	}
-	if commit, err = q.write(ctx, prev, next, commit, reason, resetReason != ""); err != nil {
+	if commit, err = q.write(ctx, prev, next, commit, reason, resetReason != "" || effect.Kind != machine.None); err != nil {
 		note("write record", err)
 		if errors.Is(err, forge.ErrNotFastForward) {
 			line.Reason = "another tick moved the record first"
@@ -246,7 +226,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		if err == nil {
 			obs.Candidate = &result
 			rebuilt, after, why := machine.Step(next, obs, q.Config)
-			if commit, err = q.write(ctx, next, rebuilt, commit, why, false); err != nil {
+			if commit, err = q.write(ctx, next, rebuilt, commit, why, after.Kind != machine.None); err != nil {
 				note("write record", err)
 				if !errors.Is(err, forge.ErrNotFastForward) {
 					return Result{Phase: next.Phase}, err
@@ -272,7 +252,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		if err == nil {
 			obs.Build = &build
 			built, after, why := machine.Step(next, obs, q.Config)
-			if commit, err = q.write(ctx, next, built, commit, why, false); err != nil {
+			if commit, err = q.write(ctx, next, built, commit, why, after.Kind != machine.None); err != nil {
 				note("write record", err)
 				if !errors.Is(err, forge.ErrNotFastForward) {
 					return Result{Phase: next.Phase}, err
@@ -327,7 +307,9 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 	for _, m := range next.Members {
 		line.Members = append(line.Members, m.ID)
 	}
-	report(ctx, q, changes, prev, next, &runs, reason, note)
+	if readErr == nil {
+		report(ctx, q, changes, prev, next, &runs, reason, note)
+	}
 	for id, ex := range next.Excluded {
 		if _, was := prev.Excluded[id]; !was {
 			if line.Excluded == nil {
@@ -336,36 +318,75 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 			line.Excluded[id] = ex.Reason
 		}
 	}
-	return Result{Phase: next.Phase, Reason: reason, Idle: next.Phase == machine.Idle && reason == "idle"}, nil
+	return Result{Phase: next.Phase, Reason: reason, Idle: next.Phase == machine.Idle && reason == "idle"}, readErr
+}
+
+// readInputs collects the observations required before any normal transition.
+func (q Queue) readInputs(ctx context.Context, rec machine.Record, obs *machine.Observation, line *logLine, note func(string, error)) ([]forge.Change, error) {
+	var err error
+	if obs.Main, err = q.Forge.Main(ctx); err != nil {
+		note("read main", err)
+		return nil, err
+	}
+	changes, err := q.Forge.Changes(ctx)
+	if err != nil {
+		note("read pull requests", err)
+		return nil, err
+	}
+	for _, change := range changes {
+		obs.Changes = append(obs.Changes, change.Change)
+	}
+	// A main that moved on top of the head being published means the fast-forward landed.
+	// Not knowing must not read as "main moved": that would batch the published PRs again.
+	pubBase, pubHead := rec.Base, rec.Head
+	if rec.Candidate != nil {
+		pubBase, pubHead = rec.Candidate.Base, rec.Candidate.Head
+	}
+	if rec.Phase == machine.Publishing && !q.Config.LandViaAPI && obs.Main != pubHead {
+		if obs.Landed, err = q.Forge.Contains(ctx, pubHead, obs.Main); err != nil {
+			note("compare main with the published head", err)
+			return nil, err
+		}
+	}
+	if !q.Ignore.Empty() && !obs.Landed && obs.Main != pubBase && obs.Main != pubHead &&
+		(rec.Phase == machine.Testing || rec.Phase == machine.Replaying || (rec.Phase == machine.Publishing && !q.Config.LandViaAPI)) {
+		line.Ignored, err = q.readMainMove(ctx, rec, pubBase, obs, note)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return changes, nil
 }
 
 // readMainMove fills MainBehind and MainIgnorable for a main that is not the base being
-// published from. It returns the ignored paths main changed since the batch's base. A failed
-// read leaves both false, so the batch is dropped as for any move of main.
-func (q Queue) readMainMove(ctx context.Context, rec machine.Record, pubBase string, obs *machine.Observation, note func(string, error)) []string {
+// published from. It returns the ignored paths main changed since the batch's base.
+func (q Queue) readMainMove(ctx context.Context, rec machine.Record, pubBase string, obs *machine.Observation, note func(string, error)) ([]string, error) {
 	if rec.Phase == machine.Publishing {
 		behind, err := q.Forge.Contains(ctx, obs.Main, pubBase)
 		note("compare main with the base being published from", err)
-		if obs.MainBehind = err == nil && behind; obs.MainBehind {
-			return nil
+		if obs.MainBehind = behind; err != nil || behind {
+			return nil, err
 		}
 	}
 	descends, err := q.Forge.Contains(ctx, rec.Base, obs.Main)
 	note("compare main with the batch's base", err)
 	if err != nil || !descends {
-		return nil
+		return nil, err
 	}
 	diffs, err := q.diff(ctx, rec.Base, obs.Main)
 	note("compare main's tree with the batch base's", err)
+	if errors.Is(err, forge.ErrIncomplete) {
+		return nil, nil
+	}
 	if err != nil || !forge.OnlyIgnored(diffs, q.Ignore) {
-		return nil
+		return nil, err
 	}
 	obs.MainIgnorable = true
 	var paths []string
 	for _, d := range diffs {
 		paths = append(paths, d.Path)
 	}
-	return paths
+	return paths, nil
 }
 
 // candidate rebuilds the batch on effect.Base and checks that its tree differs from the
@@ -410,7 +431,7 @@ func (q Queue) diff(ctx context.Context, a, b string) ([]forge.Difference, error
 	return forge.Diff(left, right), nil
 }
 
-// write commits next as the record unless nothing in it changed.
+// write commits next as the record unless neither a record change nor an effect needs a write.
 func (q Queue) write(ctx context.Context, prev, next machine.Record, commit, reason string, force bool) (string, error) {
 	if !force && commit != "" && equal(prev, next) {
 		return commit, nil

@@ -752,3 +752,34 @@ func TestBuildCommitAuthorship(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryAfterDescriptionEdit(t *testing.T) {
+	s := newServer(t)
+	for _, candidate := range []bool{false, true} {
+		var first machine.Build
+		for i, desc := range []string{"Co-authored-by: @X <x@example.com>", "Co-authored-by: Y <y@example.com>", ""} {
+			f := s.forge()
+			if i > 0 {
+				f.git.trace = func(args []string) {
+					if args[0] == "push" || args[0] == "commit-tree" {
+						t.Errorf("retry ran git %s", args[0])
+					}
+				}
+			}
+			build := f.BuildBatch
+			if candidate {
+				build = f.BuildCandidate
+			}
+			s.fake.set("GET "+mrPath(1), object{"iid": 1, "author": object{"id": 10, "name": "a", "username": "author"}, "description": desc})
+			got, err := build(ctx, key, baseSHA, members(1, 2), forge.Squash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				first = got
+			} else if !slices.Equal(got.Commits, first.Commits) {
+				t.Fatalf("candidate=%v: retry %+v, want %+v", candidate, got, first)
+			}
+		}
+	}
+}

@@ -449,3 +449,79 @@ func TestKeepTestedCulpritDoesNotRemoveNewHead(t *testing.T) {
 		t.Fatalf("newer head was not rebuilt: %+v", res)
 	}
 }
+
+func TestReplayRetryLosesRecordRace(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failed["m0+1+2"] = true
+	q := queue(h, nil, nil)
+	if res := run(t, q, &now, 2); res.Phase != machine.Replaying {
+		t.Fatal(res)
+	}
+	data, commit, _ := h.ReadRecord(t.Context())
+	h.calls = nil
+	for range 2 {
+		clear(h.replays) // both readers saw no replay
+		if _, err := queue(h, staleRead{h, data, commit}, nil).Tick(t.Context(), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(strings.Join(h.calls, "\n"), "StartReplay "); n != 1 {
+		t.Fatalf("started replay %d times", n)
+	}
+}
+
+type failedRead struct {
+	*fakeHub
+	op string
+}
+
+func (f failedRead) Main(ctx context.Context) (string, error) {
+	if f.op == "main" {
+		return "", errors.New("main unavailable")
+	}
+	return f.fakeHub.Main(ctx)
+}
+
+func (f failedRead) Changes(ctx context.Context) ([]forge.Change, error) {
+	if f.op == "changes" {
+		return nil, errors.New("changes unavailable")
+	}
+	return f.fakeHub.Changes(ctx)
+}
+
+func (f failedRead) Contains(context.Context, string, string) (bool, error) {
+	return false, errors.New("ancestry unavailable")
+}
+
+func TestDeadlineOnFailedRead(t *testing.T) {
+	for _, op := range []string{"main", "changes", "ancestry"} {
+		t.Run(op, func(t *testing.T) {
+			h := twoPRs()
+			rec := machine.Record{Version: machine.Version, Phase: machine.Publishing, Base: h.main,
+				Head: "batch", Key: "k", Commits: []string{"batch"}, Members: []machine.Member{{ID: 1, Head: "a"}},
+				Deadline: t0, Excluded: map[int]machine.Exclusion{2: {Head: "b", At: t0, Reason: "prior"}}}
+			data, err := encode(rec, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := h.WriteRecord(t.Context(), data, "", "publishing")
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := queue(h, failedRead{h, op}, nil)
+			if _, err := q.Tick(t.Context(), t0); err == nil {
+				t.Fatal("missing read error")
+			}
+			if h.state != parent || h.main != rec.Base {
+				t.Fatal("acted before deadline")
+			}
+			if res, err := q.Tick(t.Context(), t0.Add(time.Minute)); err == nil || res.Phase != machine.Idle {
+				t.Fatalf("deadline: %+v, %v", res, err)
+			}
+			got, _, err := decode(h.records[h.state])
+			if err != nil || got.Phase != machine.Idle || got.Excluded[1].Head != "a" || got.Excluded[2].Reason != "prior" || h.main != rec.Base {
+				t.Fatalf("after deadline: %+v, %v", got, err)
+			}
+		})
+	}
+}

@@ -134,6 +134,7 @@ type ReplayJob struct {
 
 // Observation is what the tick read this time. Fields for other phases are ignored.
 type Observation struct {
+	ReadFailed bool        // Main, changes or ancestry unavailable. Only a deadline can fire.
 	ReplayJobs []ReplayJob // Testing: failed jobs in replay order
 	Now        time.Time
 	Main       string
@@ -194,6 +195,19 @@ type Config struct {
 
 // Step returns the next record and the effect to carry out. Reason says why, for logs.
 func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, reason string) {
+	if obs.ReadFailed {
+		if rec.Phase == Idle || !obs.Now.After(rec.Deadline) {
+			return rec, Effect{}, "read failed"
+		}
+		// Without a change list only the recorded heads are known. The next
+		// successful observation lifts exclusions for changed or relabeled PRs.
+		rec = clone(rec)
+		const why = "deadline expired while reading the queue"
+		for _, m := range rec.Members {
+			rec.Excluded[m.ID] = Exclusion{Head: m.Head, At: obs.Now, Reason: why}
+		}
+		return idle(rec), Effect{}, why
+	}
 	rec = clone(rec)
 	rec.Version = Version
 	prune(&rec, obs)

@@ -13,11 +13,11 @@ tests in the same commit as the code it checks is refused in review.
 | # | Guarantee | Enforced by |
 |---|---|---|
 | 1 | only a batch that passed required CI or cleared replay can publish. Push landing advances main to the tested tree outside ignored paths. API landing merges tested member heads in order and checks the final tree | `TestForgeHasNoMergeCall` pins the push capability. `TestEveryPathEndsIdle` checks Publishing entry and every push target. `TestRenamedIgnoredFileDrops` checks the rebuilt tree. `TestEveryPathEndsIdleAPI`, `TestAPILanding` and the API `merged` e2e check API ordering, recovery and the resulting tree |
-| 2 | each batch ends and the queue becomes quiescent after external events stop | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check that the reachable state graph has no cycle and every end state is idle |
+| 2 | each batch ends and the queue becomes quiescent after external events stop | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check that the reachable state graph has no cycle and every end state is idle. `TestDeadlineOnFailedRead` checks expiry during a read outage |
 | 3 | no GitHub write is needed for the queue to leave any phase | removal is an exclusion in the record; deadline exits only change the record (`TestScenarios`, "GitHub refuses ...") |
 | 4 | reporting never stops progress | the reporter returns no error; `TestReportingFailuresDoNotStopTheQueue` runs a batch to merged with every reporting call failing |
 | 5 | the same record history always produces the same decisions | `Step` is pure (`TestMachineImportsOnlyStdlib`); every record is a commit on `mq/state`, so the history can be replayed through `Step` |
-| 6 | only one tick can advance a particular record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`) |
+| 6 | only one tick can advance a particular record | the record moves by non-force update of `mq/state`; the loser gets `ErrNotFastForward` and ends its tick (`TestConcurrentTicks`, `TestReplayRetryLosesRecordRace`, `TestIdenticalRecordRace`) |
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken" |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
@@ -66,6 +66,11 @@ batch commit carries `mq-batch: <key>`. So a batch tried again gets new commits 
 and is never judged by an earlier attempt's results. A result that names no member of the
 batch is undecided.
 
+Within one attempt, a retry reuses the commits already on the batch or candidate branch.
+Editing a title, body or co-author list after the push cannot change that result
+(`TestRetryAfterDescriptionEdit` on both forges). GitHub checks the key trailer on
+each commit and follows the first parents back to the requested base.
+
 With `keep_tested = true`, a culprit verdict records the head from the batch. Reporting acts
 on that exclusion only while the PR is observed at that head. If the PR has already moved,
 the next tick prunes the exclusion and considers the newer head for admission. Merging uses
@@ -100,18 +105,24 @@ phases and the outcome.
 | replay is undecided with a push pending and `keep_tested` | only members still at their tested heads are excluded |
 
 The explorer walks three PRs in batches of at most two, with every modeled build, CI,
-replay and publication result, including results that never arrive. Enabled walks allow a push
+replay and publication result, including results that never arrive. A required read can fail
+in every phase. Failed reads in Idle that change nothing are omitted from path lengths,
+since admission requires a successful read. Active batches must end even if every
+subsequent read of main, changes or ancestry fails. Enabled walks allow a push
 in every phase, a push that leaves the head unchanged, culprit verdicts after a push and
 undecided results with a newer head pending.
 
 | `keep_tested` | External events | States | Quiescent end states | Longest path (ticks) |
 |---|---|---:|---:|---:|
-| off | one push, unlabel, relabel and main move | 1,536,219 | 47,278 | 71 |
-| off | one push, main move and ignored-path commit | 211,865 | 25,422 | 66 |
-| on | up to one head change per PR, three push events total | 434,340 | 45,039 | 69 |
-| on | two pushes, including two from the same PR | 191,813 | 38,175 | 56 |
-| on | one push, unlabel, relabel and main move | 1,742,205 | 52,379 | 71 |
-| on | one push, main move and ignored-path commit | 224,008 | 26,736 | 66 |
+| off | one push, unlabel, relabel and main move | 3,076,247 | 83,919 | 71 |
+| off | one push, main move and ignored-path commit | 320,375 | 49,010 | 66 |
+| off | same events in merge mode | 138,994 | 12,648 | 68 |
+| on | up to one head change per PR, three push events total | 625,892 | 74,265 | 69 |
+| on | two pushes, including two from the same PR | 268,584 | 60,861 | 56 |
+| on | one push, unlabel, relabel and main move | 3,336,251 | 92,797 | 71 |
+| on | one push, main move and ignored-path commit | 333,488 | 50,952 | 66 |
+| on | same events in merge mode | 170,271 | 17,742 | 68 |
+| off | API landing with one push, refusal, main move and ignored-path commit | 243,052 | 20,666 | 57 |
 
 The ignored-path walks include accepted, rejected, malformed, stale and missing rebuild
 results. Run all walks with `go test -v ./internal/machine/ -run TestEveryPathEndsIdle -timeout 3h`.
@@ -146,9 +157,15 @@ main therefore merges, and nothing waits for a person.
 2. Observe main, the labeled PRs, and, for the current phase only, the batch build, the
    required runs or the replay. When the replay has finished, read the slot results from the
    store and compute the verdict with `machine.Judge`.
-3. `Step`.
+3. Call `Step`. If main, the change list or ancestry could not be read, it ignores partial
+   observations. Only an expired active phase can change the record. It ends undecided
+   and excludes the recorded member heads, preserving prior exclusions. The next
+   successful read prunes stale exclusions. The tick returns the read error and skips
+   reporting. `TestDeadlineOnFailedRead` covers all three reads.
 4. Write the next record as a commit on `mq/state` whose parent is the commit read in step 1.
-   If `mq/state` moved, another tick acted; end this tick.
+   Every effect requires this write, even when the record is unchanged. A nonce in
+   each update message distinguishes simultaneous writers with identical inputs.
+   If `mq/state` moved, another tick acted, so end this tick.
 5. Carry out the effect. Each is safe to repeat, and a crash before or after it is recovered by
    the next tick repeating it. `BuildBatch` returns the build, and `BuildCandidate` the
    rebuild. These results and terminal API landing results go to `Step` at once.
@@ -160,7 +177,8 @@ this list; adding to it changes this section and that test together.
 
 ## Reporting
 
-After every tick, from the record and the observation. Errors are logged and ignored.
+The tick reports from the record and observation when required inputs are available.
+Reporting errors are logged and ignored.
 
 - a `merge queue` commit status on every labeled PR's head: its position, testing (with the run
   link), excluded and why;
@@ -287,7 +305,7 @@ and ends the batch. The queue never force-pushes a change branch.
 ## Record
 
 JSON with explicit field names and `"version": 1`, in the file `record.json` on `mq/state`. Each
-commit message is the tick's reason and the binary's version. A record with an unknown version
+commit message includes the tick's reason and the binary's version. A record with an unknown version
 is not read; the tick reports it and does nothing.
 
 ## Configuration
@@ -339,9 +357,9 @@ App token here as well.
 - A ruleset restricts updates to main to the queue's App. A bot that commits to main, such as an
   image updater writing pins, is on the ruleset's bypass list too. With `[ignore] paths` listing
   the files it writes, its commits do not restart the batch under test.
-- The App may push `mq/*` branches; nothing else does. Every tick commits to `mq/state`, and
-  each build moves a scratch `mq/tmp-*` branch, so no workflow may run on pushes to those
-  branches: filter every `on: push` by branch.
+- Only the App may push `mq/*` branches. Record changes and effects commit to `mq/state`.
+  Builds use scratch `mq/tmp-*` branches. Filter every `on: push` by branch so no workflow
+  runs on state or scratch pushes.
 - Every required workflow runs on a push to `mq/batch-*` branches, and every required job runs
   `mq report`.
 
@@ -372,9 +390,10 @@ and S3 layout are the same as on GitHub. A missing label-add event leaves the me
 listed with no label time and `Ready` false.
 
 The forge builds one commit per member. Its subject comes from the immutable member head and
-both dates come from the base commit's committer date. A retry checks the exact commit objects
-and skips a push when the ref already points at the result. An unchanged tree counts as already
-merged only in squash mode. Pushing `mq/batch-<key prefix>` starts batch CI. The queue
+both dates come from the base commit's committer date. A retry verifies the raw headers, tree, parents,
+subject and batch key. It accepts the original co-author trailers if the builder can
+reproduce them with the pinned authors, and skips the push when the ref matches.
+An unchanged tree counts as already merged only in squash mode. Pushing `mq/batch-<key prefix>` starts batch CI. The queue
 skips CI for `mq/state` and scratch branches. It checks ancestry and the expected old ref
 before advancing the base branch.
 

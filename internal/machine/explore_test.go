@@ -2,7 +2,9 @@ package machine
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +16,8 @@ import (
 // any verdict (including a culprit outside the batch), fast-forwards that are refused,
 // authors and humans who push, unlabel, relabel or move main mid-batch, and bots that commit
 // to main at ignored paths, after which the batch is rebuilt on main and that rebuild is
-// accepted, rejected, malformed, stale or never returned. Time advances one minute per tick
-// or jumps past every deadline.
+// accepted, rejected, malformed, stale or never returned. Reads can fail in every phase.
+// Time advances one minute per tick or jumps past every deadline.
 //
 // It checks, on every transition:
 //   - main only moves to a batch head, by fast-forward from the batch's base, after the
@@ -28,8 +30,8 @@ import (
 //     fast-forward before the queue sees it land;
 //   - every non-idle record has members, a key and a deadline in the future;
 // and on the whole graph:
-//   - it has no cycle, so every path ends; the only state that repeats is an idle queue
-//     with nothing to batch;
+//   - it has no cycle, so every path ends; idle ticks with no work or a failed read
+//     that leave the world unchanged are omitted;
 //   - every state with no external event left reaches that idle state.
 
 // Two-minute limits keep the graph small: a phase can be observed at 2, 1 and 0 minutes
@@ -74,25 +76,57 @@ func (w world) changes() []Change {
 
 // key is the state identity: everything Step can tell apart, with times reduced to what
 // Step compares.
-func (w world) key() string {
+func (w *world) key() string {
+	// This runs for every edge, including duplicate successors. Avoid
+	// formatting whole structs and arrays through reflection.
 	var b strings.Builder
-	r := w.rec
-	remaining := "-"
-	if r.Phase != Idle {
-		remaining = fmt.Sprint(max(-1, int(r.Deadline.Sub(w.now)/time.Minute)))
+	b.Grow(192)
+	field := func(s string) {
+		b.WriteString(s)
+		b.WriteByte('|')
 	}
-	fmt.Fprintf(&b, "%s|%s|%v|%s|%s|%s|%v|%v|%v|%v|", r.Phase, r.Base, r.Members, r.Head, remaining, w.main, w.heads, w.labeled, w.merged, w.published)
+	number := func(n int) { field(strconv.Itoa(n)) }
+	member := func(m Member) {
+		number(m.ID)
+		field(m.Head)
+	}
+	r := &w.rec
+	field(string(r.Phase))
+	field(r.Base)
+	number(len(r.Members))
+	for _, m := range r.Members {
+		member(m)
+	}
+	field(r.Head)
+	if r.Phase != Idle {
+		number(max(-1, int(r.Deadline.Sub(w.now)/time.Minute)))
+	}
+	field(w.main)
 	if c := r.Candidate; c != nil {
-		fmt.Fprintf(&b, "c%s>%s|", c.Base, c.Head)
+		field("candidate")
+		field(c.Base)
+		field(c.Head)
 	}
 	for i := range prs {
+		field(w.heads[i])
+		field(strconv.FormatBool(w.labeled[i]))
+		field(strconv.FormatBool(w.merged[i]))
+		field(w.published[i])
 		if ex, ok := r.Excluded[i+1]; ok {
-			fmt.Fprintf(&b, "x%d:%s:%s:%v,", i+1, ex.Head, ex.Reason, w.labeledAt[i].After(ex.At))
+			field("excluded")
+			field(ex.Head)
+			field(ex.Reason)
+			field(strconv.FormatBool(w.labeledAt[i].After(ex.At)))
 		}
 	}
-	fmt.Fprintf(&b, "|%d%d%d%d%d", w.pushes, w.unlabels, w.relabels, w.mainMoves, w.pins)
+	number(w.pushes)
+	number(w.unlabels)
+	number(w.relabels)
+	number(w.mainMoves)
+	number(w.pins)
 	if w.api {
-		fmt.Fprintf(&b, "|refusals:%d:%v", w.refusals, w.refused)
+		number(w.refusals)
+		member(w.refused)
 	}
 	return b.String()
 }
@@ -106,7 +140,7 @@ func observations(w world) []Observation {
 	if rest, ok := strings.CutPrefix(w.main, w.rec.Base); w.rec.Base != "" && ok && rest != "" {
 		base.MainIgnorable = strings.ReplaceAll(rest, "+pin", "") == ""
 	}
-	var out []Observation
+	out := []Observation{{Now: w.now, ReadFailed: true}}
 	switch w.rec.Phase {
 	case Building:
 		out = append(out, base)
@@ -196,8 +230,8 @@ func observations(w world) []Observation {
 }
 
 // externals lists every event outside the queue that may happen before the next tick.
-func externals(w world, keepTested bool) []world {
-	out := []world{w}
+func externals(out []world, w world, keepTested bool) []world {
+	out = append(out[:0], w)
 	for i := range prs {
 		if w.pushes > 0 && w.labeled[i] {
 			n := w
@@ -240,31 +274,33 @@ func externals(w world, keepTested bool) []world {
 
 type graph struct {
 	ids         map[string]int32
-	states      []world
+	states      []*world
 	keys        []string
 	edges       [][]int32
 	apiOutcomes map[string]int
 }
 
-func (g *graph) id(w world) (int32, bool) {
+func (g *graph) id(w *world) (int32, bool) {
 	k := w.key()
 	if id, ok := g.ids[k]; ok {
 		return id, false
 	}
 	id := int32(len(g.states))
+	copyOfWorld := *w
 	g.ids[k] = id
-	g.states, g.keys, g.edges = append(g.states, w), append(g.keys, k), append(g.edges, nil)
+	g.states, g.keys, g.edges = append(g.states, &copyOfWorld), append(g.keys, k), append(g.edges, nil)
 	return id, true
 }
 
 func explore(t *testing.T, start world, config Config) *graph {
 	g := &graph{ids: map[string]int32{}, apiOutcomes: map[string]int{}}
-	first, _ := g.id(start)
+	first, _ := g.id(&start)
 	queue := []int32{first}
+	var events []world
 	for len(queue) > 0 {
 		from := queue[0]
 		queue = queue[1:]
-		w := g.states[from]
+		w := *g.states[from]
 		seen := map[int32]bool{}
 		for _, obs := range observations(w) {
 			next, eff, reason := Step(w.rec, obs, config)
@@ -294,10 +330,11 @@ func explore(t *testing.T, start world, config Config) *graph {
 						variants = apiOutcomes(t, n, obs, eff, config, g.apiOutcomes)
 					}
 					for _, variant := range variants {
-						for _, e := range externals(variant, config.KeepTested) {
-							to, isNew := g.id(e)
-							if to == from && w.rec.Phase == Idle && reason == "idle" {
-								continue // the quiescent idle state
+						events = externals(events, variant, config.KeepTested)
+						for i := range events {
+							to, isNew := g.id(&events[i])
+							if to == from && w.rec.Phase == Idle && (reason == "idle" || obs.ReadFailed) {
+								continue // idle with no work or no observation cannot advance time toward a deadline
 							}
 							if isNew {
 								queue = append(queue, to)
@@ -310,6 +347,11 @@ func explore(t *testing.T, start world, config Config) *graph {
 					}
 				}
 			}
+		}
+		// Cycle detection needs only keys and edges. Only terminal worlds
+		// are inspected again after breadth-first expansion.
+		if len(g.edges[from]) > 0 {
+			g.states[from] = nil
 		}
 	}
 	return g
@@ -382,6 +424,34 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 			fail("rebuild requested while main is the base being published from, or moved outside ignored paths")
 		}
 	}
+	if obs.ReadFailed {
+		if eff.Kind != None {
+			fail("effect after a failed read")
+		}
+		if w.rec.Phase == Idle || !obs.Now.After(w.rec.Deadline) {
+			if !reflect.DeepEqual(w.rec, next) {
+				fail("record changed without a deadline")
+			}
+			return
+		}
+		if next.Phase != Idle {
+			fail("failed read blocked deadline")
+		}
+		for _, m := range w.rec.Members {
+			if next.Excluded[m.ID].Head != m.Head {
+				fail("deadline did not exclude recorded head")
+			}
+		}
+		for id, ex := range w.rec.Excluded {
+			if next.Excluded[id] != ex {
+				fail("failed read changed prior exclusion")
+			}
+		}
+		if len(next.Excluded) != len(w.rec.Excluded)+len(w.rec.Members) {
+			fail("unexpected deadline exclusions")
+		}
+		return
+	}
 	for id, ex := range next.Excluded {
 		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == ex.Head }) {
 			culprit := keepTested && w.rec.Phase == Replaying && obs.Verdict != nil &&
@@ -437,9 +507,7 @@ func TestEveryPathEndsIdle(t *testing.T) {
 		budget world // external events left of each kind
 		want   int   // states; 0 skips the count
 	}{
-		// Without commits at ignored paths the graph is the one explored before [ignore]
-		// paths existed.
-		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 1536219},
+		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 3076247},
 		// Unlabeling and relabeling only lift exclusions, and a rejected rebuild excludes
 		// nothing. Without them this walk takes seconds; with relabel it takes minutes.
 		{"one commit at ignored paths", world{pushes: 1, mainMoves: 1, pins: 1}, 0},
@@ -492,22 +560,23 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 
 	quiet := 0
 	for k, w := range g.states {
+		if len(g.edges[k]) != 0 {
+			continue
+		}
 		if !config.KeepTested && w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins > 0 {
 			continue
 		}
-		if len(g.edges[k]) == 0 {
-			if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, config)) != 0 {
-				t.Fatalf("stuck in %s", g.keys[k])
-			}
-			if config.KeepTested {
-				for _, c := range w.changes() {
-					if w.published[c.ID-1] != c.Head && w.rec.Excluded[c.ID].Head != c.Head {
-						t.Fatalf("PR %d at %s neither landed nor was excluded at that head: %s", c.ID, c.Head, w.key())
-					}
+		if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, config)) != 0 {
+			t.Fatalf("stuck in %s", g.keys[k])
+		}
+		if config.KeepTested {
+			for _, c := range w.changes() {
+				if w.published[c.ID-1] != c.Head && w.rec.Excluded[c.ID].Head != c.Head {
+					t.Fatalf("PR %d at %s neither landed nor was excluded at that head: %s", c.ID, c.Head, w.key())
 				}
 			}
-			quiet++
 		}
+		quiet++
 	}
 	t.Logf("%d states, %d end states with nothing left to batch, longest path %d ticks", len(g.states), quiet, most)
 }

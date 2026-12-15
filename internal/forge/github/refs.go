@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -67,6 +68,9 @@ func (f *Forge) WriteRecord(ctx context.Context, data []byte, prev, message stri
 	var parents []string
 	if prev != "" {
 		parents = []string{prev}
+		// Identical updates in one second could produce the same commit.
+		// Updating a ref to its current SHA succeeds for both writers.
+		message += "\n\nmq-nonce: " + rand.Text()
 	}
 	commit, err := f.commit(ctx, tree.GetSHA(), parents, message, nil, nil)
 	if err != nil {
@@ -205,7 +209,11 @@ func (f *Forge) BuildCandidate(ctx context.Context, key, base string, members []
 	}
 	// The scratch branch stays until DeleteBranches, so the candidate's commits are reachable
 	// when the fast-forward to them runs.
-	return f.buildOn(ctx, tmpPrefix+key[:16], key, base, members, method)
+	tmp := tmpPrefix + key[:16]
+	if existing, ok, err := f.existingBuild(ctx, tmp, key, base, len(members)); err != nil || ok {
+		return existing, err
+	}
+	return f.buildOn(ctx, tmp, key, base, members, method)
 }
 
 // buildOn makes base plus one commit per member on the scratch branch tmp. Each member is

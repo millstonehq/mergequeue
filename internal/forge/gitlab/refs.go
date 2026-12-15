@@ -338,10 +338,10 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 		}
 		memberGit := g
 		memberGit.env = append(slices.Clip(g.env), "GIT_AUTHOR_NAME="+author.name, "GIT_AUTHOR_EMAIL="+author.email)
-		message := addCoauthors(mergeMessage(m.ID, title, key), description, author, coauthors) + "\n"
+		subjectAndKey := mergeMessage(m.ID, title, key)
 		var sha string
 		if len(existing) == len(members) {
-			match, err := memberGit.matchesCommit(ctx, existing[i], tree, parents, message)
+			match, err := memberGit.matchesCommit(ctx, existing[i], tree, parents, subjectAndKey, author, coauthors)
 			if err != nil {
 				return machine.Build{}, err
 			}
@@ -350,6 +350,7 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 			}
 		}
 		if sha == "" {
+			message := addCoauthors(subjectAndKey, description, author, coauthors) + "\n"
 			sha, err = memberGit.commit(ctx, tree, parents, message)
 			if err != nil {
 				return machine.Build{}, err
@@ -366,9 +367,9 @@ func (f *Forge) build(ctx context.Context, key, base string, members []machine.M
 	return machine.Build{Head: tip, Commits: commits}, nil
 }
 
-// matchesCommit compares the entire object. A log formatter can hide extra
-// headers or part of the message after a NUL.
-func (g *git) matchesCommit(ctx context.Context, sha, tree string, parents []string, message string) (bool, error) {
+// matchesCommit validates the raw object, including headers and the pinned
+// subject and key. The original description may have supplied different trailers.
+func (g *git) matchesCommit(ctx context.Context, sha, tree string, parents []string, subjectAndKey string, owner commitAuthor, authors []commitAuthor) (bool, error) {
 	author, err := g.run(ctx, nil, "var", "GIT_AUTHOR_IDENT")
 	if err != nil {
 		return false, err
@@ -381,8 +382,15 @@ func (g *git) matchesCommit(ctx context.Context, sha, tree string, parents []str
 	if err != nil {
 		return false, err
 	}
-	want := "tree " + tree + "\nparent " + strings.Join(parents, "\nparent ") + "\nauthor " + author + "committer " + committer + "\n" + message
-	return raw == want, nil
+	headers := "tree " + tree + "\nparent " + strings.Join(parents, "\nparent ") + "\nauthor " + author + "committer " + committer + "\n"
+	trailers, ok := strings.CutPrefix(raw, headers+subjectAndKey+"\n")
+	if !ok {
+		return false, nil
+	}
+	// Only accept trailers the builder can emit, including all pinned authors.
+	// Undo the mention escape before passing names through commitTitle again.
+	description := strings.ReplaceAll(trailers, "@"+wordJoiner, "@")
+	return raw == headers+addCoauthors(subjectAndKey, description, owner, authors)+"\n", nil
 }
 
 // mergeMessage is the message of a member's merge commit. Every one carries the key, so a

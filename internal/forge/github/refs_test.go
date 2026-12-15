@@ -492,3 +492,42 @@ func TestBuildCommitAuthorship(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryAfterDescriptionEdit(t *testing.T) {
+	for _, candidate := range []bool{false, true} {
+		b := newBatchRepo(t)
+		build := b.f.BuildBatch
+		if candidate {
+			build = b.f.BuildCandidate
+		}
+		first, err := build(t.Context(), b.key, b.base, b.members, forge.Squash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writes := len(b.fake.writes())
+		b.fake.pulls[1].Title = "Edited"
+		b.fake.pulls[1].Body = "Edited body"
+		again, err := build(t.Context(), b.key, b.base, b.members, forge.Squash)
+		if err != nil || !slices.Equal(first.Commits, again.Commits) || len(b.fake.writes()) != writes {
+			t.Fatalf("candidate=%v: retry %+v, %v, want %+v without writes", candidate, again, err, first)
+		}
+	}
+}
+
+func TestIdenticalRecordRace(t *testing.T) {
+	f := newFake(t).forge(t)
+	parent, err := f.WriteRecord(t.Context(), []byte("{}"), "", "init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func() error {
+		_, err := f.WriteRecord(t.Context(), []byte("{}"), parent, "starting replay")
+		return err
+	}
+	if err := write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(); !errors.Is(err, forge.ErrNotFastForward) {
+		t.Fatalf("second write: %v", err)
+	}
+}
