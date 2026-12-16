@@ -180,19 +180,24 @@ func (f *Forge) BuildBatch(ctx context.Context, key, base string, members []mach
 		return machine.Build{}, fmt.Errorf("unknown merge method %q", method)
 	}
 	branch := machine.BatchBranch(key)
-	if existing, ok, err := f.existingBuild(ctx, branch, key, base, len(members)); err != nil || ok {
-		return existing, err
+	existing, err := f.buildPrefix(ctx, branch, key, base, len(members))
+	if err != nil || existing.complete(len(members)) {
+		return existing.build(), err
 	}
 	tmp := tmpPrefix + key[:16]
+	build, err := f.buildOn(ctx, tmp, key, base, members, method)
+	if err != nil {
+		// Leave completed members on tmp for the next tick.
+		return build, err
+	}
 	// A scratch branch left behind by a failed delete is removed by DeleteBranches.
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		f.deleteBranch(cleanup, tmp)
 	}()
-	build, err := f.buildOn(ctx, tmp, key, base, members, method)
-	if err != nil || build.Head == "" {
-		return build, err
+	if build.Head == "" {
+		return build, nil
 	}
 	if err := f.setBranch(ctx, branch, build.Head); err != nil {
 		return machine.Build{}, err
@@ -210,9 +215,6 @@ func (f *Forge) BuildCandidate(ctx context.Context, key, base string, members []
 	// The scratch branch stays until DeleteBranches, so the candidate's commits are reachable
 	// when the fast-forward to them runs.
 	tmp := tmpPrefix + key[:16]
-	if existing, ok, err := f.existingBuild(ctx, tmp, key, base, len(members)); err != nil || ok {
-		return existing, err
-	}
 	return f.buildOn(ctx, tmp, key, base, members, method)
 }
 
@@ -220,18 +222,29 @@ func (f *Forge) BuildCandidate(ctx context.Context, key, base string, members []
 // merged there only to have GitHub compute the merged tree; the commit is then made from
 // that tree, so its message and parents are the queue's own.
 func (f *Forge) buildOn(ctx context.Context, tmp, key, base string, members []machine.Member, method forge.MergeMethod) (machine.Build, error) {
-	if err := f.setBranch(ctx, tmp, base); err != nil {
+	prefix, err := f.buildPrefix(ctx, tmp, key, base, len(members))
+	if err != nil || prefix.complete(len(members)) {
+		return prefix.build(), err
+	}
+	commits := prefix.commits
+	tip := base
+	if len(commits) > 0 {
+		tip = commits[len(commits)-1]
+	}
+	// Drop any merge that GitHub made before the tick could replace it.
+	if err := f.setBranch(ctx, tmp, tip); err != nil {
 		return machine.Build{}, err
 	}
-	tip := base
 	first, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, base)
 	if err != nil {
 		return machine.Build{}, err
 	}
-	tipTree := first.GetTree().GetSHA()
+	tipTree := prefix.tree
+	if len(commits) == 0 {
+		tipTree = first.GetTree().GetSHA()
+	}
 	var committer *gh.CommitAuthor
-	var commits []string
-	for _, m := range members {
+	for _, m := range members[len(commits):] {
 		merged, resp, err := f.push.Repositories.Merge(ctx, f.owner, f.repo, gh.RepositoryMergeRequest{Base: tmp, Head: m.Head})
 		if status(resp) == http.StatusConflict {
 			return machine.Build{Conflict: m.ID}, nil
@@ -347,30 +360,53 @@ func hasTrailer(message, trailer string) bool {
 	return slices.Contains(strings.Split(paragraphs[len(paragraphs)-1], "\n"), trailer)
 }
 
-// existingBuild returns the build on branch when its first-parent chain reaches base after
-// exactly n commits that each carry key's trailer. Any other branch is foreign and is
-// rebuilt.
-func (f *Forge) existingBuild(ctx context.Context, branch, key, base string, n int) (machine.Build, bool, error) {
+type buildPrefix struct {
+	head    string
+	commits []string
+	tree    string
+}
+
+func (p buildPrefix) complete(n int) bool {
+	return len(p.commits) == n && p.head == p.commits[n-1]
+}
+
+func (p buildPrefix) build() machine.Build {
+	return machine.Build{Head: p.head, Commits: p.commits}
+}
+
+// buildPrefix finds consecutive member commits directly above base, oldest first.
+// One extra read allows for a GitHub merge at the tip of an interrupted build.
+func (f *Forge) buildPrefix(ctx context.Context, branch, key, base string, n int) (buildPrefix, error) {
 	head, err := f.head(ctx, branch)
 	if err != nil || head == "" {
-		return machine.Build{}, false, err
+		return buildPrefix{}, err
 	}
-	commits := make([]string, 0, n)
+	p := buildPrefix{head: head}
 	sha := head
-	for range n {
+	for range n + 1 {
+		if sha == base {
+			break
+		}
 		c, _, err := f.api.Git.GetCommit(ctx, f.owner, f.repo, sha)
 		if err != nil {
-			return machine.Build{}, false, err
+			return buildPrefix{}, err
 		}
-		if !hasTrailer(c.GetMessage(), keyTrailer+key) || len(c.Parents) == 0 {
-			return machine.Build{}, false, nil
+		if len(c.Parents) == 0 {
+			return buildPrefix{}, nil
 		}
-		commits = append(commits, sha)
+		if hasTrailer(c.GetMessage(), keyTrailer+key) {
+			if len(p.commits) == 0 {
+				p.tree = c.GetTree().GetSHA()
+			}
+			p.commits = append(p.commits, sha)
+		} else {
+			p.commits = nil
+		}
 		sha = c.Parents[0].GetSHA()
 	}
-	if sha != base {
-		return machine.Build{}, false, nil
+	if sha != base || len(p.commits) > n {
+		return buildPrefix{}, nil
 	}
-	slices.Reverse(commits)
-	return machine.Build{Head: head, Commits: commits}, true, nil
+	slices.Reverse(p.commits)
+	return p, nil
 }

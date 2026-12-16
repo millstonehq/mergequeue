@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -529,5 +530,134 @@ func TestIdenticalRecordRace(t *testing.T) {
 	}
 	if err := write(); !errors.Is(err, forge.ErrNotFastForward) {
 		t.Fatalf("second write: %v", err)
+	}
+}
+
+// deadlineTransport interrupts the third merge or the read immediately after it.
+type deadlineTransport struct {
+	http.RoundTripper
+	merges     int
+	afterMerge bool
+}
+
+func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/merges") {
+		d.merges++
+		if d.merges == 3 && !d.afterMerge {
+			r.Body.Close()
+			return nil, context.DeadlineExceeded
+		}
+	}
+	if d.afterMerge && d.merges == 3 && strings.HasSuffix(r.URL.Path, "/pulls/3") {
+		return nil, context.DeadlineExceeded
+	}
+	return d.RoundTripper.RoundTrip(r)
+}
+
+func TestBuildBatchResumesAfterDeadline(t *testing.T) {
+	testBatchResume(t, false)
+}
+
+func TestBuildBatchResumeDropsInterruptedMerge(t *testing.T) {
+	testBatchResume(t, true)
+}
+
+func testBatchResume(t *testing.T, afterMerge bool) {
+	t.Helper()
+	b := newBatchRepo(t)
+	for _, id := range []int{3, 4} {
+		title := fmt.Sprintf("Add %d", id)
+		head := b.fake.commit(title, fmt.Sprintf("t%d", id+1), b.base)
+		b.fake.pulls[id] = &fakePull{Number: id, Title: title, Head: head, Base: "main", State: "open"}
+		b.members = append(b.members, machine.Member{ID: id, Head: head})
+	}
+	b.key = machine.BatchKey(b.base, b.members, attempt1)
+	cfg := b.f.cfg
+	cfg.HTTPClient = &http.Client{Transport: &deadlineTransport{RoundTripper: cfg.HTTPClient.Transport, afterMerge: afterMerge}}
+	first, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = first.BuildBatch(t.Context(), b.key, b.base, b.members, forge.Squash)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first build error %v, want deadline exceeded", err)
+	}
+	second := b.fake.ref("heads/mq/tmp-" + b.key[:16])
+	if second == "" {
+		t.Fatal("deadline deleted the scratch branch")
+	}
+	if afterMerge {
+		merge := b.fake.get(second)
+		if len(merge.Parents) != 2 || merge.Parents[1] != b.members[2].Head {
+			t.Fatalf("expected interrupted merge of member 3, got %+v", merge)
+		}
+		second = merge.Parents[0]
+	}
+	prefix := []string{b.fake.get(second).Parents[0], second}
+	writes := len(b.fake.writes())
+	build := b.build(t, forge.Squash)
+	b.checkBuilt(t, build)
+	if !slices.Equal(build.Commits[:2], prefix) {
+		t.Fatalf("resumed commits %v, want prefix %v", build.Commits, prefix)
+	}
+	var heads []string
+	for _, w := range b.fake.writes()[writes:] {
+		if strings.HasSuffix(w.Path, "/merges") {
+			heads = append(heads, w.Body["head"].(string))
+		}
+	}
+	if want := []string{b.members[2].Head, b.members[3].Head}; !slices.Equal(heads, want) {
+		t.Fatalf("resumed merges %v, want %v", heads, want)
+	}
+}
+
+func TestBuildBatchRebuildsForeignScratch(t *testing.T) {
+	b := newBatchRepo(t)
+	other := machine.BatchKey(b.base, b.members, attempt1.Add(time.Minute))
+	foreign := b.fake.commit("one\n\nmq-batch: "+other, "tx", b.base)
+	b.fake.setRef("heads/mq/tmp-"+b.key[:16], foreign)
+	build := b.build(t, forge.Squash)
+	b.checkBuilt(t, build)
+	if !hasTrailer(b.fake.get(build.Commits[0]).Message, keyTrailer+b.key) {
+		t.Fatal("reused a commit from another batch")
+	}
+}
+
+func TestBuildBatchRejectsInvalidPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wrongBase bool
+		count     int
+	}{
+		{"wrong base", true, 1},
+		{"too many members", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBatchRepo(t)
+			tip := b.base
+			if tc.wrongBase {
+				tip = b.fake.commit("another base", "other")
+			}
+			for range tc.count {
+				tip = b.fake.commit("member\n\nmq-batch: "+b.key, "tx", tip)
+			}
+			b.fake.setRef("heads/mq/tmp-"+b.key[:16], tip)
+			build := b.build(t, forge.Squash)
+			b.checkBuilt(t, build)
+			if b.fake.get(build.Commits[0]).Tree == "tx" {
+				t.Fatal("reused an invalid prefix")
+			}
+		})
+	}
+}
+
+func TestBuildBatchResumeChecksSquashAgainstPrefixTree(t *testing.T) {
+	b := newBatchRepo(t)
+	first := b.fake.commit("one\n\nmq-batch: "+b.key, "first tree", b.base)
+	b.fake.setRef("heads/mq/tmp-"+b.key[:16], first)
+	b.fake.applied[b.members[1].Head] = true
+	build := b.build(t, forge.Squash)
+	if build.AlreadyMerged != 2 || build.Head != "" {
+		t.Fatalf("build %+v, want #2 already merged", build)
 	}
 }
