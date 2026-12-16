@@ -81,6 +81,35 @@ func checkMerged(t *testing.T, h *fakeHub, heads ...string) {
 	}
 }
 
+// The published batch renames the queue label, so the tick after the fast-forward lists
+// neither PR. Both are still commented and, in squash mode, closed (#2692).
+func TestMergedAfterLabelChange(t *testing.T) {
+	h, now := twoPRs(), t0
+	q := queue(h, nil, nil)
+	for range 20 {
+		if h.main != "m0" {
+			break
+		}
+		now = now.Add(time.Minute)
+		if _, err := q.Tick(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.mu.Lock()
+	h.changes = nil
+	h.mu.Unlock()
+	run(t, q, &now, 5)
+	if h.main != "m0+1+2" {
+		t.Fatalf("main %s, want the batch m0+1+2", h.main)
+	}
+	checkMerged(t, h, "a", "b")
+	for _, id := range []int{1, 2} {
+		if !strings.Contains(h.comments[id], "Merged by the merge queue in m0+1+2.") || !h.closed[id] {
+			t.Errorf("PR %d: comment %q, closed %v", id, h.comments[id], h.closed[id])
+		}
+	}
+}
+
 // A bot commits on top of the fast-forward before the next tick reads main. The batch is
 // merged and nothing is built or published again.
 func TestLandedAfterBotCommit(t *testing.T) {

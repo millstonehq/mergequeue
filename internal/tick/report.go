@@ -22,30 +22,32 @@ func reportStopped(ctx context.Context, q Queue, reason string, note func(string
 // note and never reaches the queue's progress (DESIGN.md guarantee 4).
 func report(ctx context.Context, q Queue, changes []forge.Change, prev, next machine.Record, merged []machine.Member, runs *ci.Runs, reason string, note func(string, error)) {
 	changed := !equal(prev, next)
+	// merged comes from the landing itself, not from the labelled changes: a PR the forge
+	// already shows as merged, or one whose label the batch renamed, is still told and closed.
+	published := prev.Head
+	if prev.Candidate != nil {
+		published = prev.Candidate.Head
+	}
 	for _, m := range merged {
 		note("status", q.Forge.SetStatus(ctx, m.Head, forge.Status{State: forge.StatusSuccess, Description: "Merged by the merge queue"}))
+		if q.Config.LandViaAPI {
+			continue
+		}
+		marker := fmt.Sprintf("<!-- mq merged %s -->", m.Head)
+		note("comment", q.Forge.Comment(ctx, m.ID, marker, fmt.Sprintf("%s\nMerged by the merge queue in %s.", marker, published)))
+		if q.Method == forge.Squash {
+			note("close", q.Forge.Close(ctx, m.ID))
+		}
 	}
 	for _, c := range changes {
 		ex, out := next.Excluded[c.ID]
 		if !out || ex.Head != c.Head {
 			continue
 		}
-		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
 		if ex.Reason == "merged" {
-			if _, before := prev.Excluded[c.ID]; !changed || before || q.Config.LandViaAPI {
-				continue
-			}
-			published := prev.Head
-			if prev.Candidate != nil {
-				published = prev.Candidate.Head
-			}
-			body := fmt.Sprintf("%s\nMerged by the merge queue in %s.", marker, published)
-			note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
-			if q.Method == forge.Squash {
-				note("close", q.Forge.Close(ctx, c.ID))
-			}
 			continue
 		}
+		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
 		// changes holds only labelled PRs, so a removal is reported on every tick until its
 		// label is gone, including one recorded on a tick whose reads or reports failed. With
 		// the label time unknown, prune cannot see a relabel, and the label may be the author's.

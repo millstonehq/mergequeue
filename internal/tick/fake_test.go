@@ -41,6 +41,7 @@ type fakeHub struct {
 	candidateFiles map[int]map[string]string
 	pushOnFF       []string                // a bot pushes each of these to pins/a.txt as a fast-forward is attempted
 	comments       map[int]string          // the last comment on each change
+	closed         map[int]bool            // changes the queue closed
 	statuses       map[string]forge.Status // the last "merge queue" status on each head
 	pushed         map[string]bool         // commits put on main by someone other than the queue
 }
@@ -53,7 +54,7 @@ func newHub(changes ...machine.Change) *fakeHub {
 	return &fakeHub{main: "m0", mainLog: []string{"m0"}, parents: map[string]string{}, records: map[string][]byte{},
 		changes: changes, runs: map[string]machine.RunState{}, failed: map[string]bool{}, replays: map[string]bool{},
 		files: map[string]map[string]string{"m0": {"src/base.go": "0", "pins/a.txt": "0"}}, memberFiles: map[int]map[string]string{},
-		candidateFiles: map[int]map[string]string{}, comments: map[int]string{}, statuses: map[string]forge.Status{}, pushed: map[string]bool{}}
+		candidateFiles: map[int]map[string]string{}, comments: map[int]string{}, closed: map[int]bool{}, statuses: map[string]forge.Status{}, pushed: map[string]bool{}}
 }
 
 func (h *fakeHub) Main(context.Context) (string, error) {
@@ -255,7 +256,15 @@ func (h *fakeHub) Comment(_ context.Context, id int, _, body string) error {
 	h.comments[id] = body
 	return nil
 }
-func (h *fakeHub) Close(context.Context, int) error { return h.reporting() }
+func (h *fakeHub) Close(_ context.Context, id int) error {
+	if err := h.reporting(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed[id] = true
+	return nil
+}
 func (h *fakeHub) UpsertIssue(_ context.Context, _ string, body string, _ bool) error {
 	if err := h.reporting(); err != nil {
 		return err
