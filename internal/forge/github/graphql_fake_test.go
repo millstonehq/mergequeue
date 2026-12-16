@@ -55,6 +55,10 @@ func (f *fakeGitHub) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 	pulls := op.SelectionSet[0].(*ast.Field).SelectionSet[0].(*ast.Field)
 	args := pulls.ArgumentMap(vars)
+	if f.refuseAbove > 0 && intArg(args["first"]) > f.refuseAbove {
+		reply(w, 200, map[string]any{"errors": []any{map[string]string{"type": "RESOURCE_LIMITS_EXCEEDED", "message": "Resource limits for this query exceeded."}}})
+		return
+	}
 	order := args["orderBy"].(map[string]any)
 	if order["field"] != "CREATED_AT" || order["direction"] != "DESC" {
 		f.t.Errorf("unexpected order %v", order)
@@ -71,7 +75,7 @@ func (f *fakeGitHub) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	slices.Reverse(ids) // fake PR numbers increase with creation time
 	after, _ := args["after"].(string)
 	start, _ := strconv.Atoi(after)
-	size := int(args["first"].(int64))
+	size := intArg(args["first"])
 	if f.pageSize > 0 {
 		size = min(size, f.pageSize)
 	}
@@ -83,6 +87,14 @@ func (f *fakeGitHub) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	}
 	page := map[string]any{"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": end < len(ids), "endCursor": strconv.Itoa(end)}}
 	reply(w, 200, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequests": page}}})
+}
+
+// intArg reads an Int argument: int64 when literal, float64 when it came from a JSON variable.
+func intArg(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return int(v.(int64))
 }
 
 func child(parent *ast.Field, name string) *ast.Field {
@@ -135,7 +147,7 @@ func (f *fakeGitHub) graphqlPull(p *fakePull, fields *ast.Field, vars map[string
 					conclusion, _ := run["conclusion"].(string)
 					runs = append(runs, map[string]any{"databaseId": run["id"], "name": name, "status": strings.ToUpper(run["status"].(string)), "conclusion": strings.ToUpper(conclusion)})
 				}
-				first := int(args["first"].(int64))
+				first := intArg(args["first"])
 				suite[field.Alias] = map[string]any{"nodes": runs[:min(len(runs), first)], "pageInfo": map[string]bool{"hasNextPage": len(runs) > first}}
 			}
 			nodes = append(nodes, suite)

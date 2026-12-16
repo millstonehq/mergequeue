@@ -50,7 +50,7 @@ func TestChangesPages(t *testing.T) {
 }
 
 func TestChangesTruncation(t *testing.T) {
-	fake := queuedPulls(t, 4)
+	fake := queuedPulls(t, 5)
 	for _, p := range fake.pulls {
 		fake.checkRuns[p.Head] = []map[string]any{passing("lint", 1)}
 	}
@@ -58,15 +58,17 @@ func TestChangesTruncation(t *testing.T) {
 	for i := range runsPerName {
 		fake.checkRuns["head2"] = append(fake.checkRuns["head2"], passing("lint", i+2))
 	}
+	// PR 3's queue label is older than every label event read; PR 5's newest one is read.
 	for i := range labelEventsSeen {
-		fake.pulls[3].Events = append(fake.pulls[3].Events, labeled("queue", time.Unix(int64(i+4), 0)))
+		fake.pulls[3].Events = append(fake.pulls[3].Events, labeled("other", time.Unix(int64(i+4), 0)))
+		fake.pulls[5].Events = append(fake.pulls[5].Events, labeled("queue", time.Unix(int64(i+6), 0)))
 	}
 	changes, err := fake.forge(t, "lint").Changes(t.Context())
-	if err != nil || len(changes) != 4 {
+	if err != nil || len(changes) != 5 {
 		t.Fatalf("changes = %+v, %v", changes, err)
 	}
 	for _, c := range changes {
-		if c.Ready != (c.ID == 4) || c.FailedCheck != "" {
+		if c.Ready != (c.ID == 4 || c.ID == 5) || c.FailedCheck != "" {
 			t.Errorf("unexpected readiness %+v", c)
 		}
 	}
@@ -95,6 +97,30 @@ func TestChangesChecksAndStatuses(t *testing.T) {
 	want := forge.Status{State: "pending", Description: "testing", URL: "https://example.org/build"}
 	if c := changes[1]; c.Ready || c.FailedCheck != "lint: failure" || c.QueueStatus != want {
 		t.Errorf("status: %+v", c)
+	}
+}
+
+// GitHub refuses a query that would use too many resources, at a size it does not publish.
+// A refused page is read again at half the size.
+func TestChangesHalvesARefusedPage(t *testing.T) {
+	n := pullsPerPage + 3
+	fake := queuedPulls(t, n)
+	fake.refuseAbove = 7
+	changes, err := fake.forge(t).Changes(t.Context())
+	if err != nil || len(changes) != n {
+		t.Fatalf("got %d changes, %v", len(changes), err)
+	}
+	for i, c := range changes {
+		if c.ID != n-i || !c.Ready {
+			t.Fatalf("change %d = %+v", i, c)
+		}
+	}
+	var sizes []any
+	for _, r := range fake.requests {
+		sizes = append(sizes, r.Body["variables"].(map[string]any)["first"])
+	}
+	if fmt.Sprint(sizes) != "[50 25 12 6 6 6 6 6 6 6 6 6]" {
+		t.Fatalf("page sizes %v", sizes)
 	}
 }
 

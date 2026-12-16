@@ -43,6 +43,7 @@ type fakeGitHub struct {
 	statuses    map[string][]map[string]any // head -> commit statuses, newest first
 	failReads   map[string]bool             // heads whose check suites are unavailable
 	queryError  string
+	refuseAbove int // GraphQL refuses a page of more pull requests than this; 0: never
 	suiteCount  map[string]int
 	conflicts   map[string]bool // heads that conflict when merged
 	applied     map[string]bool // heads whose change the base already has: merging them keeps its tree

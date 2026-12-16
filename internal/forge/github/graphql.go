@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,15 +15,21 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// Page sizes. GitHub refused a page of 25 pull requests with 20 suites and 10 runs per
-// required name on a queue of 26 ("Resource limits for this query exceeded"); a page of
-// 10 took 3.5 s. A connection longer than its page makes that pull request not ready.
+// Connection sizes. GitHub prices a query by the most nodes it could return and refuses one
+// that would use too many resources, at a threshold it does not publish. On a client
+// repository a queued head carried at most 7 check suites, each with at most 1 run of a
+// required name, and a pull request up to 79 label events. A suite or run connection longer
+// than its page makes that pull request not ready. A refused page is read again at half the
+// size, down to one pull request.
 const (
-	pullsPerPage    = 10
+	pullsPerPage    = 50
 	suitesPerHead   = 20
-	runsPerName     = 10
+	runsPerName     = 2
 	labelEventsSeen = 25
 )
+
+// errRefused marks a page GitHub refused or timed out on; a smaller page may succeed.
+var errRefused = errors.New("GitHub GraphQL refused the page")
 
 func graphqlURL(base string) string {
 	base = strings.TrimRight(base, "/")
@@ -38,7 +45,7 @@ type changesQuery struct {
 }
 
 func (f *Forge) changesQuery() changesQuery {
-	vars := map[string]any{"owner": f.owner, "repo": f.repo, "base": f.cfg.BaseBranch, "label": f.cfg.Label}
+	vars := map[string]any{"owner": f.owner, "repo": f.repo, "base": f.cfg.BaseBranch, "label": f.cfg.Label, "first": pullsPerPage}
 	var params, runs strings.Builder
 	for i, name := range f.cfg.RequiredChecks {
 		vars[fmt.Sprintf("n%d", i)] = name
@@ -58,9 +65,9 @@ func (f *Forge) changesQuery() changesQuery {
               }
             }`
 	}
-	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $after: String` + params.String() + `) {
+	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $first: Int!, $after: String` + params.String() + `) {
   repository(owner: $owner, name: $repo) {
-    pullRequests(first: ` + fmt.Sprint(pullsPerPage) + `, after: $after, states: [OPEN], baseRefName: $base,
+    pullRequests(first: $first, after: $after, states: [OPEN], baseRefName: $base,
                  labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
@@ -138,6 +145,9 @@ func (f *Forge) fetchChanges(ctx context.Context, q changesQuery) (*pullPage, er
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+		return nil, fmt.Errorf("%w: %s", errRefused, resp.Status)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub GraphQL: %s", resp.Status)
 	}
@@ -151,7 +161,7 @@ func (f *Forge) fetchChanges(ctx context.Context, q changesQuery) (*pullPage, er
 		return nil, err
 	}
 	if len(result.Errors) > 0 {
-		return nil, fmt.Errorf("GitHub GraphQL: %s", result.Errors[0].Message)
+		return nil, fmt.Errorf("%w: %s", errRefused, result.Errors[0].Message)
 	}
 	if result.Data.Repository.PullRequests == nil {
 		return nil, fmt.Errorf("GitHub GraphQL: missing pull requests")
@@ -162,8 +172,14 @@ func (f *Forge) fetchChanges(ctx context.Context, q changesQuery) (*pullPage, er
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	q := f.changesQuery()
 	var changes []forge.Change
-	for {
+	for size := pullsPerPage; ; {
+		q.Variables["first"] = size
 		page, err := f.fetchChanges(ctx, q)
+		if errors.Is(err, errRefused) && size > 1 {
+			log.Printf("mq: reading %d pull requests per query: %v; trying %d", size, err, size/2)
+			size /= 2
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -186,13 +202,14 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 }
 
 func (pr queuedPull) readiness(change *forge.Change, cfg ForgeConfig) error {
-	if pr.TimelineItems.PageInfo.HasPreviousPage {
-		return fmt.Errorf("truncated labeled events")
-	}
+	// The newest events are read, so the newest one for the label among them is its label time.
 	for _, event := range pr.TimelineItems.Nodes {
 		if event.Label.Name == cfg.Label && event.CreatedAt.After(change.LabeledAt) {
 			change.LabeledAt = event.CreatedAt
 		}
+	}
+	if change.LabeledAt.IsZero() && pr.TimelineItems.PageInfo.HasPreviousPage {
+		return fmt.Errorf("no labeled event for %q among the newest %d", cfg.Label, labelEventsSeen)
 	}
 	if change.LabeledAt.IsZero() {
 		return fmt.Errorf("no labeled event for %q", cfg.Label)
