@@ -21,7 +21,7 @@ tests in the same commit as the code it checks is refused in review.
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken", and `TestReplayJobs` |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
-| 10 | a PR pushed after the queue recorded its label is excluded on the first successful read that shows the push, and is never batched again until its label is added again, including when label removal fails or the push lands between a read and an API merge | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check it on every transition, with the reporter removing labels, failing once, or failing always. `TestPushMidBatchRemovesThePR` checks the comment, the label removal and that the other member lands |
+| 10 | a PR pushed after the queue recorded its label is excluded on the first successful read that shows the push, and is never batched again until its label is added again, including when label removal fails or the push lands between a read and an API merge, but not across a record reset | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check it on every transition, with the reporter removing labels, failing once, or failing always. `TestPushMidBatchRemovesThePR` checks the comment, the label removal and that the other member lands |
 
 ## CI lint
 
@@ -334,8 +334,9 @@ and ends the batch. The queue never force-pushes a change branch.
 ## Record
 
 JSON with explicit field names and `"version": 1`, in the file `record.json` on `mq/state`. Each
-commit message includes the tick's reason and the binary's version. A record with an unknown version
-is not read; the tick reports it and does nothing.
+commit message includes the tick's reason and the binary's version. A record at any other version,
+newer or older, resets the queue: a batch in progress is rebuilt and its CI runs again. The version
+changes only when a stored field changes meaning; an added field keeps it.
 
 ## Configuration
 

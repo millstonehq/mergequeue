@@ -16,8 +16,7 @@ type ticker interface {
 	Tick(ctx context.Context, now time.Time) (tick.Result, error)
 }
 
-// runTicks runs one tick, or with --loop ticks once a minute until the queue is idle or
-// stopped. An error never ends the loop while a batch is open: it is logged and the next
+// runTicks runs one tick, or with --loop ticks once a minute until the queue is idle. An error never ends the loop while a batch is open: it is logged and the next
 // minute retries, and the phase deadlines bound how long a phase can wait. Two minutes
 // before the job timeout the loop dispatches the tick workflow again and exits.
 func runTicks(ctx context.Context, args []string, stderr io.Writer, q ticker, redispatch func(context.Context) error,
@@ -39,9 +38,6 @@ func runTicks(ctx context.Context, args []string, stderr io.Writer, q ticker, re
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "tick failed, retrying in a minute: %v\n", err)
-		}
-		if res.Stopped {
-			return fmt.Errorf("queue stopped: %s", res.Reason)
 		}
 		if err == nil && res.Idle {
 			return nil

@@ -51,10 +51,3 @@ func TestLoopHandsOffBeforeTheJobTimeout(t *testing.T) {
 		t.Fatalf("calls %d dispatched %v err %v", calls, dispatched, err)
 	}
 }
-
-func TestLoopExitsWhenStopped(t *testing.T) {
-	s := &script{results: []tick.Result{{Stopped: true, Reason: "newer record"}}, errs: []error{nil}}
-	if _, dispatched, err := loopWith(t, s, "12m"); err == nil || dispatched {
-		t.Fatalf("dispatched %v err %v", dispatched, err)
-	}
-}

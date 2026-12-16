@@ -330,44 +330,28 @@ func TestCrashAtEveryPoint(t *testing.T) {
 	t.Logf("recovered from a crash at each of %d points", covered)
 }
 
-func TestNewerRecordStops(t *testing.T) {
-	h, now := twoPRs(), t0
-	if _, err := h.WriteRecord(context.Background(), []byte(`{"version": 99, "phase": "testing"}`), "", "x"); err != nil {
-		t.Fatal(err)
-	}
-	res, err := queue(h, nil, nil).Tick(context.Background(), now)
-	if err != nil || !res.Stopped || h.builds != 0 || h.state != "r1" {
-		t.Fatalf("result %+v err %v builds %d state %s", res, err, h.builds, h.state)
+// A record written at another record version, newer or older, resets the queue: the next tick
+// builds a batch from the labeled pull requests, and the reason is in the queue issue.
+func TestOtherVersionRecordResets(t *testing.T) {
+	for _, version := range []string{"0", "99"} {
+		h := twoPRs()
+		if _, err := h.WriteRecord(context.Background(), []byte(`{"version": `+version+`, "phase": "testing"}`), "", "x"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := queue(h, nil, nil).Tick(context.Background(), t0)
+		if err != nil || res.Phase != machine.Testing || h.builds != 1 || !strings.Contains(h.issue, "was reset") {
+			t.Fatalf("version %s: result %+v err %v builds %d issue %q", version, res, err, h.builds, h.issue)
+		}
 	}
 }
 
 // A version 1 record, written before admissions existed, keeps its batch and exclusions. The
 // labeled heads read on the next tick are admitted.
 func TestVersionOneRecordLoads(t *testing.T) {
-	rec, note, err := decode([]byte(`{"version": 1, "phase": "testing", "base": "m0", "members": [{"id": 1, "head": "a"}],
+	rec, note := decode([]byte(`{"version": 1, "phase": "testing", "base": "m0", "members": [{"id": 1, "head": "a"}],
 		"head": "m0+1", "commits": ["m0+1"], "excluded": {"2": {"head": "b", "at": "2026-01-01T00:00:00Z", "reason": "broke [t]"}}}`))
-	if err != nil || note != "" || rec.Phase != machine.Testing || len(rec.Members) != 1 || rec.Excluded[2].Reason != "broke [t]" || rec.Admitted != nil {
-		t.Fatalf("record %+v, note %q, err %v", rec, note, err)
-	}
-}
-
-// A queue with no labeled pull requests is idle: its ticks never post the stopped report, which
-// is only for a record this binary cannot read.
-func TestEmptyQueueIsNotStopped(t *testing.T) {
-	h := newHub()
-	res, err := queue(h, nil, nil).Tick(context.Background(), t0)
-	if err != nil || res.Stopped || strings.Contains(h.issue, "stopped") {
-		t.Fatalf("result %+v err %v issue %q", res, err, h.issue)
-	}
-}
-
-func TestNewerRecordReportsStopped(t *testing.T) {
-	h := twoPRs()
-	if _, err := h.WriteRecord(context.Background(), []byte(`{"version": 99, "phase": "testing"}`), "", "x"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := queue(h, nil, nil).Tick(context.Background(), t0); err != nil || !strings.Contains(h.issue, "stopped") {
-		t.Fatalf("err %v issue %q", err, h.issue)
+	if note != "" || rec.Phase != machine.Testing || len(rec.Members) != 1 || rec.Excluded[2].Reason != "broke [t]" || rec.Admitted != nil {
+		t.Fatalf("record %+v, note %q", rec, note)
 	}
 }
 
@@ -611,9 +595,9 @@ func TestDeadlineOnFailedRead(t *testing.T) {
 			if res, err := q.Tick(t.Context(), t0.Add(time.Minute)); err == nil || res.Phase != machine.Idle {
 				t.Fatalf("deadline: %+v, %v", res, err)
 			}
-			got, _, err := decode(h.records[h.state])
-			if err != nil || got.Phase != machine.Idle || got.Excluded[1].Head != "a" || got.Excluded[2].Reason != "prior" || h.main != rec.Base {
-				t.Fatalf("after deadline: %+v, %v", got, err)
+			got, note := decode(h.records[h.state])
+			if note != "" || got.Phase != machine.Idle || got.Excluded[1].Head != "a" || got.Excluded[2].Reason != "prior" || h.main != rec.Base {
+				t.Fatalf("after deadline: %+v, %q", got, note)
 			}
 		})
 	}

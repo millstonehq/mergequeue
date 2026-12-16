@@ -108,9 +108,9 @@ func TestAPILanding(t *testing.T) {
 				if !slices.Equal(writes, []int{1}) || len(h.changes) != 1 || h.changes[0].ID != 3 || !slices.Equal(calls, []int{1, 2}) {
 					t.Fatalf("writes %v, queued %v", writes, h.changes)
 				}
-				rec, _, err := decode(h.records[h.state])
-				if err != nil || len(rec.Excluded) != 2 || rec.Excluded[1].Reason != "merged" || rec.Excluded[2].Head != "b" || rec.Excluded[2].Reason != res.Reason {
-					t.Fatalf("exclusions %v, error %v", rec.Excluded, err)
+				rec, note := decode(h.records[h.state])
+				if note != "" || len(rec.Excluded) != 2 || rec.Excluded[1].Reason != "merged" || rec.Excluded[2].Head != "b" || rec.Excluded[2].Reason != res.Reason {
+					t.Fatalf("exclusions %v, note %q", rec.Excluded, note)
 				}
 				if len(h.comments) != 1 || !strings.Contains(h.comments[2], res.Reason) {
 					t.Fatalf("refusal comments: %v", h.comments)
@@ -118,9 +118,9 @@ func TestAPILanding(t *testing.T) {
 				if res := run(t, q, &now, 1); res.Phase != machine.Testing {
 					t.Fatalf("later member did not join a new batch: %+v", res)
 				}
-				rec, _, err = decode(h.records[h.state])
-				if err != nil || !slices.Equal(rec.Members, []machine.Member{{ID: 3, Head: "c"}}) {
-					t.Fatalf("next batch %v, error %v", rec.Members, err)
+				rec, note = decode(h.records[h.state])
+				if note != "" || !slices.Equal(rec.Members, []machine.Member{{ID: 3, Head: "c"}}) {
+					t.Fatalf("next batch %v, note %q", rec.Members, note)
 				}
 				checkMerged(t, h, "a")
 			} else if !slices.Equal(calls, []int{1, 2, 1, 2}) || !slices.Equal(writes, []int{1, 2}) {

@@ -35,10 +35,9 @@ type Queue struct {
 
 // Result says what one tick did.
 type Result struct {
-	Phase   machine.Phase
-	Reason  string
-	Idle    bool // the queue has nothing to do until something changes outside it
-	Stopped bool // the record cannot be read by this binary; the loop should exit
+	Phase  machine.Phase
+	Reason string
+	Idle   bool // the queue has nothing to do until something changes outside it
 }
 
 // record is the stored form of machine.Record.
@@ -83,29 +82,25 @@ func encode(r machine.Record, writer string) ([]byte, error) {
 	return json.MarshalIndent(out, "", "  ")
 }
 
-var errNewerRecord = errors.New("the record was written by a newer mq")
-
-// decode returns an idle record for a missing or unreadable record: the state machine then
-// starts over, and the unreadable one stays in the branch history.
-func decode(data []byte) (machine.Record, string, error) {
+// decode returns an idle record for a missing or unreadable record, or one written at another
+// record version: the state machine then starts over, rebuilding and retesting any batch, and the
+// old record stays in the branch history.
+func decode(data []byte) (machine.Record, string) {
 	if data == nil {
-		return machine.Record{Phase: machine.Idle}, "", nil
+		return machine.Record{Phase: machine.Idle}, ""
 	}
 	var in record
 	if err := json.Unmarshal(data, &in); err != nil {
-		return machine.Record{Phase: machine.Idle}, "the record could not be read and was reset", nil
+		return machine.Record{Phase: machine.Idle}, "the record could not be read and was reset"
 	}
-	if in.Version > machine.Version {
-		return machine.Record{}, "", errNewerRecord
-	}
-	if in.Version < 1 {
-		return machine.Record{Phase: machine.Idle}, "the record had no version and was reset", nil
+	if in.Version != machine.Version {
+		return machine.Record{Phase: machine.Idle}, fmt.Sprintf("the record had version %d, not %d, and was reset", in.Version, machine.Version)
 	}
 	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
 		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded, Admitted: in.Admitted}
 	if in.ReplayRetry < 0 || in.ReplayRetry >= machine.MaxReplayAttempts ||
 		(in.ReplayRetry > 0 && len(in.ReplayJobs) == 0) {
-		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay retry count and was reset", nil
+		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay retry count and was reset"
 	}
 	out.ReplayJobs, out.ReplayRetry = in.ReplayJobs, in.ReplayRetry
 	if c := in.Candidate; c != nil {
@@ -114,7 +109,7 @@ func decode(data []byte) (machine.Record, string, error) {
 	for _, m := range in.Members {
 		out.Members = append(out.Members, machine.Member{ID: m.ID, Head: m.Head})
 	}
-	return out, "", nil
+	return out, ""
 }
 
 // logLine is the one JSON line each tick writes.
@@ -148,12 +143,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		note("read record", err)
 		return Result{}, err
 	}
-	rec, resetReason, err := decode(data)
-	if errors.Is(err, errNewerRecord) {
-		line.Reason = err.Error()
-		reportStopped(ctx, q, err.Error(), note)
-		return Result{Reason: err.Error(), Stopped: true}, nil
-	}
+	rec, resetReason := decode(data)
 	line.From = rec.Phase
 
 	obs := machine.Observation{Now: now}
