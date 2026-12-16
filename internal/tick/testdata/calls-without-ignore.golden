@@ -19,7 +19,17 @@ WriteRecord
     }
   ],
   "key": "key#1",
-  "deadline": "2026-01-01T00:06:00Z"
+  "deadline": "2026-01-01T00:06:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 BuildBatch m0 [{1 a} {2 b}]
 WriteRecord r1
@@ -44,7 +54,17 @@ WriteRecord r1
     "m0+1",
     "m0+1+2"
   ],
-  "deadline": "2026-01-01T00:31:00Z"
+  "deadline": "2026-01-01T00:31:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 report
 report
@@ -75,7 +95,17 @@ WriteRecord r2
     "m0+1",
     "m0+1+2"
   ],
-  "deadline": "2026-01-01T00:07:00Z"
+  "deadline": "2026-01-01T00:07:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 FastForward m0 m0+1+2
 report
@@ -99,6 +129,16 @@ WriteRecord r3
       "head": "b",
       "at": "2026-01-01T00:03:00Z",
       "reason": "merged"
+    }
+  },
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   }
 }
@@ -134,7 +174,17 @@ WriteRecord
     }
   ],
   "key": "key#1",
-  "deadline": "2026-01-01T00:06:00Z"
+  "deadline": "2026-01-01T00:06:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 BuildBatch m0 [{1 a} {2 b}]
 WriteRecord r1
@@ -159,7 +209,17 @@ WriteRecord r1
     "m0+1",
     "m0+1+2"
   ],
-  "deadline": "2026-01-01T00:31:00Z"
+  "deadline": "2026-01-01T00:31:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 report
 report
@@ -190,7 +250,17 @@ WriteRecord r2
     "m0+1",
     "m0+1+2"
   ],
-  "deadline": "2026-01-01T00:32:00Z"
+  "deadline": "2026-01-01T00:32:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 StartReplay m0+1+2 [m0 m0+1 m0+1+2]
 report
@@ -211,6 +281,16 @@ WriteRecord r3
       "head": "b",
       "at": "2026-01-01T00:03:00Z",
       "reason": "broke [t]"
+    }
+  },
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   }
 }
@@ -237,7 +317,13 @@ WriteRecord r4
     }
   ],
   "key": "key#2",
-  "deadline": "2026-01-01T00:09:00Z"
+  "deadline": "2026-01-01T00:09:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    }
+  }
 }
 BuildBatch m0 [{1 a}]
 WriteRecord r5
@@ -257,7 +343,13 @@ WriteRecord r5
   "commits": [
     "m0+1"
   ],
-  "deadline": "2026-01-01T00:34:00Z"
+  "deadline": "2026-01-01T00:34:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    }
+  }
 }
 report
 report
@@ -282,7 +374,13 @@ WriteRecord r6
   "commits": [
     "m0+1"
   ],
-  "deadline": "2026-01-01T00:10:00Z"
+  "deadline": "2026-01-01T00:10:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    }
+  }
 }
 FastForward m0 m0+1
 report
@@ -300,6 +398,12 @@ WriteRecord r7
       "head": "a",
       "at": "2026-01-01T00:06:00Z",
       "reason": "merged"
+    }
+  },
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
     }
   }
 }
@@ -332,7 +436,17 @@ WriteRecord
     }
   ],
   "key": "key#1",
-  "deadline": "2026-01-01T00:06:00Z"
+  "deadline": "2026-01-01T00:06:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 BuildBatch m0 [{1 a} {2 b}]
 WriteRecord r1
@@ -357,7 +471,17 @@ WriteRecord r1
     "m0+1",
     "m0+1+2"
   ],
-  "deadline": "2026-01-01T00:31:00Z"
+  "deadline": "2026-01-01T00:31:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 report
 report
@@ -370,7 +494,17 @@ WriteRecord r2
 {
   "version": 1,
   "writer": "test",
-  "phase": "idle"
+  "phase": "idle",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 report
 report
@@ -397,7 +531,17 @@ WriteRecord r3
     }
   ],
   "key": "key#2",
-  "deadline": "2026-01-01T00:08:00Z"
+  "deadline": "2026-01-01T00:08:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 BuildBatch person [{1 a} {2 b}]
 WriteRecord r4
@@ -422,7 +566,17 @@ WriteRecord r4
     "person+1",
     "person+1+2"
   ],
-  "deadline": "2026-01-01T00:33:00Z"
+  "deadline": "2026-01-01T00:33:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 report
 report
@@ -453,7 +607,17 @@ WriteRecord r5
     "person+1",
     "person+1+2"
   ],
-  "deadline": "2026-01-01T00:09:00Z"
+  "deadline": "2026-01-01T00:09:00Z",
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
+    }
+  }
 }
 FastForward person person+1+2
 report
@@ -477,6 +641,16 @@ WriteRecord r6
       "head": "b",
       "at": "2026-01-01T00:05:00Z",
       "reason": "merged"
+    }
+  },
+  "admitted": {
+    "1": {
+      "head": "a",
+      "labeled_at": "2025-12-31T23:58:00Z"
+    },
+    "2": {
+      "head": "b",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   }
 }

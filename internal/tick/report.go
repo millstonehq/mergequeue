@@ -52,7 +52,7 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 		if c.LabeledAt.IsZero() {
 			continue
 		}
-		body := fmt.Sprintf("%s\nRemoved from the merge queue: %s.\n\nPush a fix or add the label again to retry.", marker, ex.Reason)
+		body := fmt.Sprintf("%s\nRemoved from the merge queue: %s.\n\nAdd the label again when it is ready to merge.", marker, ex.Reason)
 		note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
 		note("remove label", q.Forge.RemoveLabel(ctx, c.ID))
 	}
@@ -60,7 +60,7 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 	position := 0
 	for _, c := range changes {
 		status := forge.Status{State: forge.StatusPending}
-		inBatch := slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && (!q.Config.KeepTested || m.Head == c.Head) })
+		inBatch := slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && m.Head == c.Head })
 		switch ex, out := next.Excluded[c.ID]; {
 		case out && ex.Head == c.Head && ex.Reason == "merged":
 			continue

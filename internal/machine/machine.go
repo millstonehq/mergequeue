@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -36,11 +37,19 @@ type Member struct {
 }
 
 // Exclusion keeps a PR out of batches until its head changes, its label is added again,
-// or it leaves the labeled set (merged, closed or unlabeled).
+// or it leaves the labeled set (merged, closed or unlabeled). A changed head is then
+// excluded by admit unless the label was added again.
 type Exclusion struct {
 	Head   string    `json:"head"`
 	At     time.Time `json:"at"`
 	Reason string    `json:"reason"`
+}
+
+// Admission is the head a PR had when the queue first saw its current label. The label marks
+// that head ready; a push after it means the PR is no longer ready.
+type Admission struct {
+	Head      string    `json:"head"`
+	LabeledAt time.Time `json:"labeled_at"`
 }
 
 type Record struct {
@@ -59,6 +68,8 @@ type Record struct {
 	// is set only in Publishing, and is what main is fast-forwarded to. Base, Head, Commits
 	// and Key stay the tested values.
 	Candidate *Candidate
+	// Admitted holds an entry for every labeled PR in the last successful observation.
+	Admitted map[int]Admission
 }
 
 // Candidate is the batch's commits rebuilt on Base, without CI.
@@ -184,7 +195,6 @@ type Effect struct {
 type Config struct {
 	MaxBatch     int
 	LandViaAPI   bool
-	KeepTested   bool          // allow labeled members to change head during a batch
 	StartLimit   time.Duration // Building, and Testing while no required run exists
 	BatchTimeout time.Duration // Testing
 	ReplayLimit  time.Duration // Replaying
@@ -202,19 +212,26 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		rec = clone(rec)
 		const why = "deadline expired while reading the queue"
 		for _, m := range rec.Members {
-			rec.Excluded[m.ID] = Exclusion{Head: m.Head, At: obs.Now, Reason: why}
+			if _, out := rec.Excluded[m.ID]; !out {
+				rec.Excluded[m.ID] = Exclusion{Head: m.Head, At: obs.Now, Reason: why}
+			}
 		}
 		return idle(rec), Effect{}, why
 	}
 	rec = clone(rec)
 	rec.Version = Version
 	prune(&rec, obs)
+	admit(&rec, obs)
 	if rec.Phase == "" {
 		rec.Phase = Idle
 	}
 
 	if rec.Phase != Idle && !(cfg.LandViaAPI && rec.Phase == Publishing) {
-		if why := moved(rec, obs, cfg.KeepTested); why != "" {
+		if why := moved(rec, obs); why != "" {
+			// A culprit verdict is kept whatever ended the batch.
+			if v := obs.Verdict; rec.Phase == Replaying && v != nil && v.Kind == VerdictCulprit && isMember(rec, v.Culprit) {
+				exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
+			}
 			return idle(rec), Effect{}, why
 		}
 	}
@@ -226,7 +243,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			return rec, Effect{}, "idle"
 		}
 		rec = Record{Version: Version, Phase: Building, Base: obs.Main, Members: members,
-			Key: BatchKey(obs.Main, members, obs.Now), Deadline: obs.Now.Add(cfg.StartLimit), Excluded: rec.Excluded}
+			Key: BatchKey(obs.Main, members, obs.Now), Deadline: obs.Now.Add(cfg.StartLimit), Excluded: rec.Excluded, Admitted: rec.Admitted}
 		return rec, build(rec), "build"
 
 	case Building:
@@ -235,13 +252,13 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			if !isMember(rec, obs.Build.Conflict) {
 				return undecided(rec, obs, "the build reported a conflict outside the batch")
 			}
-			exclude(&rec, obs, false, "conflicts with main or an earlier change in the batch", obs.Build.Conflict)
+			exclude(&rec, obs, "conflicts with main or an earlier change in the batch", obs.Build.Conflict)
 			return idle(rec), Effect{}, "conflict"
 		case obs.Build != nil && obs.Build.AlreadyMerged != 0:
 			if !isMember(rec, obs.Build.AlreadyMerged) {
 				return undecided(rec, obs, "the build reported a change outside the batch as already on main")
 			}
-			exclude(&rec, obs, false, "already on main", obs.Build.AlreadyMerged)
+			exclude(&rec, obs, "already on main", obs.Build.AlreadyMerged)
 			return idle(rec), Effect{}, "already on main"
 		case obs.Build != nil && obs.Build.Head != "" && len(obs.Build.Commits) == len(rec.Members) &&
 			obs.Build.Commits[len(obs.Build.Commits)-1] == obs.Build.Head:
@@ -276,7 +293,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 	case Replaying:
 		if v := obs.Verdict; v != nil {
 			if v.Kind == VerdictCulprit && isMember(rec, v.Culprit) {
-				exclude(&rec, obs, cfg.KeepTested, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
+				exclude(&rec, obs, fmt.Sprintf("broke %v", v.Tests), v.Culprit)
 				return idle(rec), Effect{}, "culprit"
 			}
 			if v.Kind == VerdictMerge {
@@ -301,9 +318,9 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		if cfg.LandViaAPI {
 			if result := obs.Landing; result != nil {
 				landed := Landed(rec, obs, cfg)
-				exclude(&rec, obs, false, "merged", ids(landed)...)
+				exclude(&rec, obs, "merged", ids(landed)...)
 				if len(landed) < len(rec.Members) {
-					exclude(&rec, obs, false, result.Reason, rec.Members[len(landed)].ID)
+					exclude(&rec, obs, result.Reason, rec.Members[len(landed)].ID)
 				}
 				return idle(rec), Effect{}, result.Reason
 			}
@@ -314,7 +331,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		}
 		base, head := target(rec)
 		if landed := Landed(rec, obs, cfg); len(landed) > 0 {
-			exclude(&rec, obs, false, "merged", ids(landed)...)
+			exclude(&rec, obs, "merged", ids(landed)...)
 			return idle(rec), Effect{}, "merged"
 		}
 		if obs.Now.After(rec.Deadline) {
@@ -343,7 +360,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 }
 
 // moved reports why a batch can no longer be published as tested.
-func moved(rec Record, obs Observation, keepTested bool) string {
+func moved(rec Record, obs Observation) string {
 	base, head := target(rec)
 	if rec.Phase == Publishing && (obs.Main == head || obs.Landed || obs.MainBehind) {
 		return ""
@@ -352,7 +369,7 @@ func moved(rec Record, obs Observation, keepTested bool) string {
 		return "main moved"
 	}
 	for _, m := range rec.Members {
-		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == m.ID && (keepTested || c.Head == m.Head) }) {
+		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == m.ID && c.Head == m.Head }) {
 			return "a member changed"
 		}
 	}
@@ -385,7 +402,7 @@ func Landed(rec Record, obs Observation, cfg Config) []Member {
 
 // undecided excludes every member that is still at its tested head.
 func undecided(rec Record, obs Observation, why string) (Record, Effect, string) {
-	exclude(&rec, obs, false, why, ids(rec.Members)...)
+	exclude(&rec, obs, why, ids(rec.Members)...)
 	return idle(rec), Effect{}, why
 }
 
@@ -420,7 +437,7 @@ func candidate(rec Record, obs Observation) Effect {
 }
 
 func idle(rec Record) Record {
-	return Record{Version: Version, Phase: Idle, Excluded: rec.Excluded}
+	return Record{Version: Version, Phase: Idle, Excluded: rec.Excluded, Admitted: rec.Admitted}
 }
 
 // MaxReplayAttempts bounds the initial dispatch and retries for the entire replay.
@@ -445,13 +462,13 @@ func build(rec Record) Effect {
 
 // exclude records the batch member's head. A culprit verdict can apply to a head
 // the author has already replaced; prune lifts that exclusion before the next batch.
-func exclude(rec *Record, obs Observation, keepTested bool, reason string, idsToExclude ...int) {
+func exclude(rec *Record, obs Observation, reason string, idsToExclude ...int) {
 	if rec.Excluded == nil {
 		rec.Excluded = map[int]Exclusion{}
 	}
 	for _, id := range idsToExclude {
 		for _, m := range rec.Members {
-			if m.ID == id && slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && (keepTested || c.Head == m.Head) }) {
+			if m.ID == id && slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == m.Head }) {
 				rec.Excluded[id] = Exclusion{Head: m.Head, At: obs.Now, Reason: reason}
 			}
 		}
@@ -468,10 +485,34 @@ func prune(rec *Record, obs Observation) {
 	}
 }
 
+// admit records the head of each newly labeled or relabeled PR, and excludes a PR whose head
+// changed since: a push means it is no longer ready. Only a label time later than the admitted one
+// admits a new head; an unknown (zero) or older one keeps the previous admission.
+func admit(rec *Record, obs Observation) {
+	admitted := make(map[int]Admission, len(obs.Changes))
+	for _, c := range obs.Changes {
+		a, ok := rec.Admitted[c.ID]
+		if !ok && !c.LabeledAt.IsZero() || ok && c.LabeledAt.After(a.LabeledAt) {
+			admitted[c.ID] = Admission{Head: c.Head, LabeledAt: c.LabeledAt}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		admitted[c.ID] = a
+		if _, out := rec.Excluded[c.ID]; !out && a.Head != c.Head {
+			rec.Excluded[c.ID] = Exclusion{Head: c.Head, At: obs.Now, Reason: "pushed after it was labeled"}
+		}
+	}
+	rec.Admitted = admitted
+}
+
 func candidates(rec Record, obs Observation, cfg Config) []Member {
 	var ready []Change
 	for _, c := range obs.Changes {
-		if _, out := rec.Excluded[c.ID]; c.Ready && !out {
+		// A PR is batched only at the head the queue recorded for its label.
+		a, admitted := rec.Admitted[c.ID]
+		if _, out := rec.Excluded[c.ID]; c.Ready && !out && admitted && a.Head == c.Head {
 			ready = append(ready, c)
 		}
 	}
@@ -512,6 +553,7 @@ func clone(rec Record) Record {
 		excluded[k] = v
 	}
 	rec.Excluded = excluded
+	rec.Admitted = maps.Clone(rec.Admitted)
 	return rec
 }
 

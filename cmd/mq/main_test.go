@@ -184,7 +184,7 @@ func TestGitLabQueueFromConfig(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	text := "forge = \"gitlab\"\nbase_url = \"" + server.URL + "\"\nkeep_tested = true\n" + configText
+	text := "forge = \"gitlab\"\nbase_url = \"" + server.URL + "\"\n" + configText
 	text = strings.NewReplacer("example/project", "group/subgroup/app", ".github/workflows/mq-replay.yml", "mq replay",
 		".github/workflows/mq-tick.yml", "tick-main").Replace(text)
 	if err := os.WriteFile("mergequeue.toml", []byte(text), 0o600); err != nil {
@@ -195,9 +195,6 @@ func TestGitLabQueueFromConfig(t *testing.T) {
 	q, err := openQueue(cfg, s, func(k string) string { return env[k] }, io.Discard, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !q.Config.KeepTested {
-		t.Fatal("GitLab queue lost keep_tested")
 	}
 	if changes, err := q.Forge.Changes(ctx); err != nil || len(changes) != 0 {
 		t.Fatalf("Changes = %v, %v", changes, err)

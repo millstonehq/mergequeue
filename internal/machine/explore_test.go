@@ -14,7 +14,9 @@ import (
 // at most two, and an adversary that picks every observation each tick: builds that never
 // land or conflict, runs that never start or never finish, replays that crash or return
 // any verdict (including a culprit outside the batch), fast-forwards that are refused,
-// authors and humans who push, unlabel, relabel or move main mid-batch, and bots that commit
+// authors and humans who push, unlabel, relabel or move main mid-batch, a reporter that
+// removes the label of an excluded PR or fails to, a push that lands between the queue's
+// read and an API merge, a label time that reads as unknown for one tick, and bots that commit
 // to main at ignored paths, after which the batch is rebuilt on main and that rebuild is
 // accepted, rejected, malformed, stale or never returned. Reads can fail in every phase.
 // Time advances one minute per tick or jumps past every deadline.
@@ -29,6 +31,8 @@ import (
 //   - no PR is published twice at the same head, even when main moves on top of a
 //     fast-forward before the queue sees it land;
 //   - every non-idle record has members, a key and a deadline in the future;
+//   - a PR pushed after the queue recorded its label is excluded once a read shows the
+//     push, and is never put in a new batch;
 // and on the whole graph:
 //   - it has no cycle, so every path ends; idle ticks with no work or a failed read
 //     that leave the world unchanged are omitted;
@@ -52,7 +56,8 @@ type world struct {
 	labeledAt [prs]time.Time
 	merged    [prs]bool   // squash mode keeps merged PRs open and labeled: the worst case
 	published [prs]string // the head each PR was last published at
-	pushLimit int         // per PR limit for keep-tested walks; zero uses only the shared budget
+	pushed    [prs]bool   // pushed after the queue recorded its current label
+	pushLimit int         // per PR limit on pushes; zero uses only the shared budget
 	pushes    int         // external events left of each kind
 	unlabels  int
 	relabels  int
@@ -62,13 +67,23 @@ type world struct {
 	api       bool
 	refusals  int
 	refused   Member // the API walk permits one permanent refusal
+	// reportFails is how many times the reporter may fail to remove an excluded PR's label.
+	reportFails  int
+	reporterDown bool // the reporter never removes a label
+	// labelUnknown makes a PR's label time read as unknown on the next tick.
+	labelUnknown   [prs]bool
+	labelReadFails int
 }
 
 func (w world) changes() []Change {
 	var out []Change
 	for i := range prs {
 		if w.labeled[i] {
-			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabeledAt: w.labeledAt[i], Ready: true})
+			at := w.labeledAt[i]
+			if w.labelUnknown[i] {
+				at = time.Time{}
+			}
+			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabeledAt: at, Ready: true})
 		}
 	}
 	return out
@@ -118,12 +133,21 @@ func (w *world) key() string {
 			field(ex.Reason)
 			field(strconv.FormatBool(w.labeledAt[i].After(ex.At)))
 		}
+		if a, ok := r.Admitted[i+1]; ok {
+			field("admitted")
+			field(a.Head)
+			field(strconv.FormatBool(a.LabeledAt.Equal(w.labeledAt[i])))
+		}
+		field(strconv.FormatBool(w.pushed[i]))
+		field(strconv.FormatBool(w.labelUnknown[i]))
 	}
 	number(w.pushes)
 	number(w.unlabels)
 	number(w.relabels)
 	number(w.mainMoves)
 	number(w.pins)
+	number(w.reportFails)
+	number(w.labelReadFails)
 	if w.api {
 		number(w.refusals)
 		member(w.refused)
@@ -229,20 +253,55 @@ func observations(w world) []Observation {
 	return out
 }
 
+// admitted reports whether the queue has recorded PR i's current label. A push before that
+// is taken as the labeled head: the queue cannot tell it from one made before the label.
+func admitted(w world, i int) bool {
+	a, ok := w.rec.Admitted[i+1]
+	return ok && a.LabeledAt.Equal(w.labeledAt[i])
+}
+
+// reported models the reporter after a tick with a successful read: it removes the label of
+// every labeled PR with an exclusion other than merged, unless it fails.
+func reported(variants []world) []world {
+	var out []world
+	for _, w := range variants {
+		if w.reporterDown {
+			out = append(out, w)
+			continue
+		}
+		removed := w
+		for i := range prs {
+			if ex, ok := w.rec.Excluded[i+1]; ok && w.labeled[i] && ex.Reason != "merged" {
+				removed.labeled[i] = false
+			}
+		}
+		out = append(out, removed)
+		if removed.labeled != w.labeled && w.reportFails > 0 {
+			w.reportFails--
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // externals lists every event outside the queue that may happen before the next tick.
-func externals(out []world, w world, keepTested bool) []world {
+func externals(out []world, w world) []world {
 	out = append(out[:0], w)
 	for i := range prs {
 		if w.pushes > 0 && w.labeled[i] {
 			n := w
 			n.pushes--
-			if keepTested {
-				out = append(out, n) // the push leaves the head unchanged
-			}
 			if w.pushLimit == 0 || strings.Count(n.heads[i], "'") < w.pushLimit {
 				n.heads[i] += "'"
+				n.pushed[i] = n.pushed[i] || admitted(w, i)
 				out = append(out, n)
 			}
+		}
+		if w.labelReadFails > 0 && w.labeled[i] {
+			n := w
+			n.labelReadFails--
+			n.labelUnknown[i] = true
+			out = append(out, n)
 		}
 		if w.unlabels > 0 && w.labeled[i] {
 			n := w
@@ -253,7 +312,7 @@ func externals(out []world, w world, keepTested bool) []world {
 		if w.relabels > 0 && !w.merged[i] {
 			n := w
 			n.relabels--
-			n.labeled[i], n.labeledAt[i] = true, w.now
+			n.labeled[i], n.labeledAt[i], n.pushed[i] = true, w.now, false
 			out = append(out, n)
 		}
 	}
@@ -304,7 +363,7 @@ func explore(t *testing.T, start world, config Config) *graph {
 		seen := map[int32]bool{}
 		for _, obs := range observations(w) {
 			next, eff, reason := Step(w.rec, obs, config)
-			checkRecord(t, w, obs, next, eff, reason, config.KeepTested)
+			checkRecord(t, w, obs, next, eff, reason)
 			for _, jump := range []time.Duration{time.Minute, time.Hour} {
 				landings := []bool{false}
 				if eff.Kind == FastForward && w.main == eff.Base {
@@ -313,6 +372,7 @@ func explore(t *testing.T, start world, config Config) *graph {
 				for _, lands := range landings {
 					n := w
 					n.rec, n.now = next, w.now.Add(jump)
+					n.labelUnknown = [prs]bool{}
 					if lands {
 						n.main = eff.Head
 						for _, m := range next.Members {
@@ -329,8 +389,11 @@ func explore(t *testing.T, start world, config Config) *graph {
 					if eff.Kind == LandMembers {
 						variants = apiOutcomes(t, n, obs, eff, config, g.apiOutcomes)
 					}
+					if !obs.ReadFailed {
+						variants = reported(variants)
+					}
 					for _, variant := range variants {
-						events = externals(events, variant, config.KeepTested)
+						events = externals(events, variant)
 						for i := range events {
 							to, isNew := g.id(&events[i])
 							if to == from && w.rec.Phase == Idle && (reason == "idle" || obs.ReadFailed) {
@@ -357,7 +420,7 @@ func explore(t *testing.T, start world, config Config) *graph {
 	return g
 }
 
-func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect, reason string, keepTested bool) {
+func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect, reason string) {
 	t.Helper()
 	fail := func(msg string) {
 		t.Fatalf("%s\nfrom %s\nobs runs=%q replay=%q verdict=%+v build=%+v\nnext %+v\neffect %+v (%s)",
@@ -437,7 +500,12 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 		if next.Phase != Idle {
 			fail("failed read blocked deadline")
 		}
+		want := len(w.rec.Excluded)
 		for _, m := range w.rec.Members {
+			if _, before := w.rec.Excluded[m.ID]; before {
+				continue
+			}
+			want++
 			if next.Excluded[m.ID].Head != m.Head {
 				fail("deadline did not exclude recorded head")
 			}
@@ -447,19 +515,26 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 				fail("failed read changed prior exclusion")
 			}
 		}
-		if len(next.Excluded) != len(w.rec.Excluded)+len(w.rec.Members) {
+		if len(next.Excluded) != want {
 			fail("unexpected deadline exclusions")
 		}
 		return
 	}
 	for id, ex := range next.Excluded {
 		if !slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == ex.Head }) {
-			culprit := keepTested && w.rec.Phase == Replaying && obs.Verdict != nil &&
-				obs.Verdict.Kind == VerdictCulprit && obs.Verdict.Culprit == id &&
-				slices.Contains(w.rec.Members, Member{ID: id, Head: ex.Head}) &&
-				slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id })
-			if !culprit {
-				fail(fmt.Sprintf("exclusion of %d for a head that is not labeled", id))
+			fail(fmt.Sprintf("exclusion of %d for a head that is not labeled", id))
+		}
+	}
+	// A PR pushed since its label was added is out of the queue once a read shows the push.
+	for _, c := range obs.Changes {
+		if _, out := next.Excluded[c.ID]; w.pushed[c.ID-1] && c.Head == w.heads[c.ID-1] && !out {
+			fail(fmt.Sprintf("PR %d pushed after its label is not excluded", c.ID))
+		}
+	}
+	if w.rec.Phase == Idle && next.Phase == Building {
+		for _, m := range next.Members {
+			if w.pushed[m.ID-1] {
+				fail(fmt.Sprintf("PR %d batched after a push without a new label", m.ID))
 			}
 		}
 	}
@@ -507,11 +582,17 @@ func TestEveryPathEndsIdle(t *testing.T) {
 		budget world // external events left of each kind
 		want   int   // states; 0 skips the count
 	}{
-		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 3076247},
+		{"no ignored paths", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}, 137274},
+		{"no ignored paths with every label removal failing", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1, reporterDown: true}, 0},
 		// Unlabeling and relabeling only lift exclusions, and a rejected rebuild excludes
 		// nothing. Without them this walk takes seconds; with relabel it takes minutes.
 		{"one commit at ignored paths", world{pushes: 1, mainMoves: 1, pins: 1}, 0},
 		{"one commit at ignored paths in merge mode", world{pushes: 1, mainMoves: 1, pins: 1, mergeMode: true}, 0},
+		// A pushed member leaves the queue; a relabel brings it back at its new head.
+		{"one push per PR and a relabel", world{pushes: prs, pushLimit: 1, relabels: 1}, 0},
+		{"two pushes from the same PR and a relabel", world{pushes: 2, relabels: 1}, 0},
+		{"two pushes and a failed label removal", world{pushes: 2, reportFails: 1}, 0},
+		{"a push around an unknown label time", world{pushes: 2, labelReadFails: 2, relabels: 1}, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -520,36 +601,18 @@ func TestEveryPathEndsIdle(t *testing.T) {
 	}
 }
 
-func TestEveryPathEndsIdleKeepTested(t *testing.T) {
-	config := cfg
-	config.KeepTested = true
-	for _, c := range []struct {
-		name   string
-		budget world
-	}{
-		{"one push per PR", world{pushes: prs, pushLimit: 1}},
-		{"two pushes including the same PR", world{pushes: 2}},
-		{"one push with label and main changes", world{pushes: 1, unlabels: 1, relabels: 1, mainMoves: 1}},
-		{"one push with an ignored main change", world{pushes: 1, mainMoves: 1, pins: 1}},
-		{"one push with an ignored main change in merge mode", world{pushes: 1, mainMoves: 1, pins: 1, mergeMode: true}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			everyPathEndsIdle(t, c.budget, 0, config)
-		})
-	}
-}
-
 func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
 		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
-		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode, api: config.LandViaAPI, refusals: budget.refusals}
+		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode, api: config.LandViaAPI, refusals: budget.refusals,
+		reportFails: budget.reportFails, reporterDown: budget.reporterDown, labelReadFails: budget.labelReadFails}
 	g := explore(t, start, config)
 	if want != 0 && len(g.states) != want {
 		t.Errorf("%d states, want %d", len(g.states), want)
 	}
 	if config.LandViaAPI {
-		for _, event := range []string{"crash after a prefix", "refusal after a prefix", "ignored move between merges", "other move between merges"} {
+		for _, event := range []string{"crash after a prefix", "refusal after a prefix", "ignored move between merges", "other move between merges", "push before a merge"} {
 			if g.apiOutcomes[event] == 0 {
 				t.Errorf("API explorer did not exercise %s", event)
 			}
@@ -563,18 +626,11 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 		if len(g.edges[k]) != 0 {
 			continue
 		}
-		if !config.KeepTested && w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins > 0 {
+		if w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins+w.reportFails+w.labelReadFails > 0 {
 			continue
 		}
 		if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, config)) != 0 {
 			t.Fatalf("stuck in %s", g.keys[k])
-		}
-		if config.KeepTested {
-			for _, c := range w.changes() {
-				if w.published[c.ID-1] != c.Head && w.rec.Excluded[c.ID].Head != c.Head {
-					t.Fatalf("PR %d at %s neither landed nor was excluded at that head: %s", c.ID, c.Head, w.key())
-				}
-			}
 		}
 		quiet++
 	}
@@ -589,7 +645,7 @@ func apiOutcomes(t *testing.T, w world, obs Observation, effect Effect, config C
 	finish := func(n world, result LandingResult) world {
 		obs.Landing = &result
 		next, after, why := Step(n.rec, obs, config)
-		checkRecord(t, n, obs, next, after, why, config.KeepTested)
+		checkRecord(t, n, obs, next, after, why)
 		if next.Phase != Idle || after.Kind != None || why != result.Reason {
 			t.Fatalf("terminal API result did not end the batch: %+v, %q", next, why)
 		}
@@ -615,6 +671,15 @@ func apiOutcomes(t *testing.T, w world, obs Observation, effect Effect, config C
 		}
 		if !w.labeled[member.ID-1] || w.heads[member.ID-1] != member.Head {
 			return append(outcomes, finish(w, LandingResult{RefusedID: member.ID, Reason: "member changed"}))
+		}
+		if w.pushes > 0 {
+			// The author pushes after the tick read the queue; the forge refuses the stale head.
+			coverage["push before a merge"]++
+			n := w
+			n.pushes--
+			n.heads[member.ID-1] += "'"
+			n.pushed[member.ID-1] = n.pushed[member.ID-1] || admitted(w, member.ID-1)
+			outcomes = append(outcomes, finish(n, LandingResult{RefusedID: member.ID, Reason: "head branch was modified"}))
 		}
 		for _, earlier := range effect.Members[:i] {
 			if w.published[earlier.ID-1] != earlier.Head {

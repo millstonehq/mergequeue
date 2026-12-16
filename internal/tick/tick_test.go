@@ -312,6 +312,16 @@ func TestNewerRecordStops(t *testing.T) {
 	}
 }
 
+// A version 1 record, written before admissions existed, keeps its batch and exclusions. The
+// labeled heads read on the next tick are admitted.
+func TestVersionOneRecordLoads(t *testing.T) {
+	rec, note, err := decode([]byte(`{"version": 1, "phase": "testing", "base": "m0", "members": [{"id": 1, "head": "a"}],
+		"head": "m0+1", "commits": ["m0+1"], "excluded": {"2": {"head": "b", "at": "2026-01-01T00:00:00Z", "reason": "broke [t]"}}}`))
+	if err != nil || note != "" || rec.Phase != machine.Testing || len(rec.Members) != 1 || rec.Excluded[2].Reason != "broke [t]" || rec.Admitted != nil {
+		t.Fatalf("record %+v, note %q, err %v", rec, note, err)
+	}
+}
+
 // A queue with no labeled pull requests is idle: its ticks never post the stopped report, which
 // is only for a record this binary cannot read.
 func TestEmptyQueueIsNotStopped(t *testing.T) {
@@ -478,62 +488,30 @@ func TestInFlightReplayRound(t *testing.T) {
 	}
 }
 
-// A push before the pass leaves the old content on main until the next batch passes.
-func TestKeepTestedPublishesThenBatchesNewHead(t *testing.T) {
+// A push to a member mid-batch removes that PR and its label; the other member is batched again.
+func TestPushMidBatchRemovesThePR(t *testing.T) {
 	h, now := twoPRs(), t0
 	q := queue(h, nil, nil)
-	q.Config.KeepTested = true
 	if res := run(t, q, &now, 1); res.Phase != machine.Testing {
 		t.Fatalf("initial batch: %+v", res)
 	}
 	h.changes[0].Head = "a-new"
-	h.runs["m0+1+2"] = machine.RunPassed
-	if res := run(t, q, &now, 2); res.Phase != machine.Idle || h.main != "m0+1+2" {
-		t.Fatalf("tested batch did not land: main %s, result %+v", h.main, res)
+	if res := run(t, q, &now, 1); res.Phase != machine.Idle || h.main != "m0" {
+		t.Fatalf("pushed batch did not end: main %s, result %+v", h.main, res)
 	}
-	if got := h.files["m0+1"]["src/1.go"]; got != "a" {
-		t.Fatalf("landed content %q, want a", got)
+	if slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 1 }) {
+		t.Fatalf("change 1 still labeled after a push mid-batch: %v", h.changes)
 	}
-	if res := run(t, q, &now, 1); res.Phase != machine.Testing {
-		t.Fatalf("new head did not start testing: %+v", res)
+	if !strings.Contains(h.comments[1], "Removed from the merge queue: pushed after it was labeled") {
+		t.Fatalf("comment on change 1: %q", h.comments[1])
 	}
-	if got := h.files["m0+1+2+1"]["src/1.go"]; got != "a-new" {
-		t.Fatalf("next batch content %q, want a-new", got)
+	if !slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+		t.Fatal("change 2 lost its label")
 	}
-	if h.main != "m0+1+2" || h.builds != 2 {
-		t.Fatalf("main %s after %d builds", h.main, h.builds)
-	}
-	if res := run(t, q, &now, 20); !res.Idle || h.main != "m0+1+2+1" {
-		t.Fatalf("new head did not land: main %s, result %+v", h.main, res)
+	if res := run(t, q, &now, 20); !res.Idle || h.main != "m0+2" {
+		t.Fatalf("change 2 did not land alone: main %s, result %+v", h.main, res)
 	}
 	checkMain(t, h)
-}
-
-func TestKeepTestedCulpritDoesNotRemoveNewHead(t *testing.T) {
-	h, now := twoPRs(), t0
-	q := queue(h, nil, nil)
-	q.Config.KeepTested = true
-	h.failed["m0+1+2"] = true
-	h.verdict = func(string) ([]string, []map[string]machine.TestResult) {
-		return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}
-	}
-	if res := run(t, q, &now, 2); res.Phase != machine.Replaying {
-		t.Fatalf("initial batch did not start replay: %+v", res)
-	}
-	h.changes[1].Head = "b-new"
-	if res := run(t, q, &now, 1); res.Phase != machine.Idle {
-		t.Fatalf("culprit verdict did not end the batch: %+v", res)
-	}
-	rec, _, err := decode(h.records[h.state])
-	if err != nil || rec.Excluded[2].Head != "b" {
-		t.Fatalf("exclusions %v, decode error %v, want PR 2 excluded at b", rec.Excluded, err)
-	}
-	if !slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 && c.Head == "b-new" }) {
-		t.Fatal("the newer head lost its queue label")
-	}
-	if res := run(t, q, &now, 1); res.Phase != machine.Testing || h.files["m0+1+2"]["src/2.go"] != "b-new" {
-		t.Fatalf("newer head was not rebuilt: %+v", res)
-	}
 }
 
 func TestReplayRetryLosesRecordRace(t *testing.T) {

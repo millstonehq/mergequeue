@@ -12,20 +12,24 @@ import (
 // and how it ends. The table in DESIGN.md is this file.
 
 type tick struct {
-	build    *Build
-	runs     RunState
-	replay   RunState
-	verdict  *Verdict
-	wait     time.Duration // added before this tick; default one minute
-	lands    bool          // the previous fast-forward moved main
-	unlabel  int           // this PR loses the queue label before this tick
-	push     int           // this PR pushed a new head before this tick
-	mainMove bool          // a person pushed to main before this tick
-	botAfter bool          // a bot committed on top of the landed fast-forward before this tick
-	pin      bool          // a commit touching only ignored paths landed on main before this tick
-	cand     *CandidateResult
-	behind   bool // main reads as the tested base, an ancestor of the candidate's base
-	noEffect bool // this tick must return no effect
+	build      *Build
+	runs       RunState
+	replay     RunState
+	verdict    *Verdict
+	wait       time.Duration // added before this tick; default one minute
+	lands      bool          // the previous fast-forward moved main
+	unlabel    int           // this PR loses the queue label before this tick
+	push       int           // this PR pushed a new head before this tick
+	relabel    int           // this PR's label was removed and added again before this tick
+	readFailed bool          // this tick's reads of the queue fail
+	unknownAt  int           // this PR's label time reads as unknown on this tick
+	staleAt    int           // this PR's label time reads an hour earlier on this tick
+	mainMove   bool          // a person pushed to main before this tick
+	botAfter   bool          // a bot committed on top of the landed fast-forward before this tick
+	pin        bool          // a commit touching only ignored paths landed on main before this tick
+	cand       *CandidateResult
+	behind     bool // main reads as the tested base, an ancestor of the candidate's base
+	noEffect   bool // this tick must return no effect
 }
 
 type scenario struct {
@@ -35,9 +39,8 @@ type scenario struct {
 	merged bool
 	out    map[int]string // excluded PRs and the start of the reason
 
-	keepTested bool
-	members    []Member       // expected members at the final tick, when specified
-	outHeads   map[int]string // expected heads of specific exclusions
+	members  []Member       // expected members at the final tick, when specified
+	outHeads map[int]string // expected heads of specific exclusions
 }
 
 var passed, failed = RunPassed, RunFailed
@@ -85,7 +88,44 @@ var scenarios = []scenario{
 	{name: "a person pushes to main mid-batch", phases: "building testing idle building",
 		ticks: []tick{{}, {build: built()}, {mainMove: true}, {}}},
 	{name: "an author pushes mid-batch", phases: "building testing idle building",
-		ticks: []tick{{}, {build: built()}, {push: 1}, {}}},
+		out: map[int]string{1: "pushed after it was labeled"}, outHeads: map[int]string{1: "a'"},
+		members: []Member{{2, "b"}, {3, "c"}},
+		ticks:   []tick{{}, {build: built()}, {push: 1}, {}}},
+	{name: "an author pushes while the batch is built", phases: "building idle building",
+		out: map[int]string{2: "pushed after it was labeled"}, outHeads: map[int]string{2: "b'"},
+		ticks: []tick{{}, {push: 2}, {}}},
+	{name: "an author pushes during replay", phases: "building testing replaying idle",
+		out: map[int]string{2: "pushed after it was labeled"}, outHeads: map[int]string{2: "b'"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {push: 2, verdict: &Verdict{Kind: VerdictCulprit, Culprit: 2}}}},
+	{name: "an author pushes before the fast-forward", phases: "building testing publishing idle",
+		out: map[int]string{1: "pushed after it was labeled"}, outHeads: map[int]string{1: "a'"},
+		ticks: []tick{{}, {build: built()}, {runs: passed}, {push: 1}}},
+	{name: "an unlabeled member is not excluded", phases: "building testing idle",
+		ticks: []tick{{}, {build: built()}, {unlabel: 1}}},
+	{name: "a push to a PR waiting for a batch", phases: "building testing testing",
+		out: map[int]string{3: "pushed after it was labeled"}, outHeads: map[int]string{3: "c'"},
+		ticks: []tick{{}, {build: built()}, {push: 3, runs: RunRunning}}},
+	{name: "a second push does not bring a pushed PR back", phases: "building testing idle building",
+		out: map[int]string{1: "pushed after it was labeled"}, members: []Member{{2, "b"}, {3, "c"}},
+		ticks: []tick{{}, {build: built()}, {push: 1}, {push: 1}}},
+	{name: "a relabel after a push admits the new head at the back of the queue", phases: "building idle building",
+		members: []Member{{2, "b"}, {3, "c"}},
+		ticks:   []tick{{}, {push: 1, relabel: 1}, {}}},
+	{name: "a PR pushed during failed reads stays out after the deadline", phases: "building testing idle building",
+		out: map[int]string{1: "pushed after it was labeled", 2: "deadline expired"}, members: []Member{{3, "c"}},
+		ticks: []tick{{}, {build: built()}, {push: 1, wait: time.Hour, readFailed: true}, {}}},
+	{name: "an unknown label time does not admit a pushed head", phases: "building testing idle building",
+		out: map[int]string{1: "pushed after it was labeled"}, members: []Member{{2, "b"}, {3, "c"}},
+		ticks: []tick{{}, {build: built()}, {push: 1, unknownAt: 1}, {}}},
+	{name: "an older label time does not admit a pushed head", phases: "building testing idle building",
+		out: map[int]string{1: "pushed after it was labeled"}, members: []Member{{2, "b"}, {3, "c"}},
+		ticks: []tick{{}, {build: built()}, {push: 1, staleAt: 1}, {}}},
+	{name: "a PR whose label time was never read is not batched", phases: "building building",
+		members: []Member{{2, "b"}, {3, "c"}},
+		ticks:   []tick{{unknownAt: 1}, {unknownAt: 1}}},
+	{name: "a culprit verdict holds when another member was pushed", phases: "building testing replaying idle",
+		out:   map[int]string{1: "pushed after it was labeled", 2: "broke"},
+		ticks: []tick{{}, {build: built()}, {runs: failed}, {push: 1, verdict: &Verdict{Kind: VerdictCulprit, Culprit: 2}}}},
 	{name: "fast-forward refused, main unmoved", phases: "building testing publishing publishing idle",
 		out:   map[int]string{1: "main could not", 2: "main could not"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {}, {wait: time.Hour}}},
@@ -93,30 +133,8 @@ var scenarios = []scenario{
 		merged: true, out: map[int]string{1: "merged", 2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, botAfter: true}}},
 	{name: "author pushes as the fast-forward lands", phases: "building testing publishing idle building",
-		merged: true, out: map[int]string{2: "merged"},
+		merged: true, out: map[int]string{1: "pushed after it was labeled", 2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: passed}, {lands: true, push: 1}, {}}},
-
-	{name: "keep tested heads through every phase", keepTested: true,
-		phases: "building testing replaying replaying publishing publishing",
-		ticks: []tick{{}, {push: 1, build: built()}, {push: 1, runs: failed},
-			{push: 2, replay: RunRunning}, {verdict: &Verdict{Kind: VerdictMerge}}, {push: 2}},
-		members: []Member{{1, "a"}, {2, "b"}}},
-	{name: "keep tested still drops an unlabeled member", keepTested: true, phases: "building testing idle",
-		ticks: []tick{{}, {build: built()}, {push: 1, unlabel: 2}}},
-	{name: "keep tested still drops when main moves", keepTested: true, phases: "building testing idle",
-		ticks: []tick{{}, {build: built()}, {push: 1, mainMove: true}}},
-	{name: "keep tested lands the batch and starts a batch for the newer head", keepTested: true,
-		phases: "building testing publishing idle building", merged: true,
-		out: map[int]string{2: "merged"}, members: []Member{{1, "a'"}, {3, "c"}},
-		ticks: []tick{{}, {build: built()}, {push: 1, runs: passed}, {lands: true}, {}}},
-	{name: "keep tested records a culprit at the tested head", keepTested: true,
-		phases: "building testing replaying idle", out: map[int]string{2: "broke"},
-		outHeads: map[int]string{2: "b"},
-		ticks:    []tick{{}, {build: built()}, {runs: failed}, {push: 2, verdict: &Verdict{Kind: VerdictCulprit, Culprit: 2}}}},
-	{name: "keep tested excludes only current tested heads on an undecided verdict", keepTested: true,
-		phases: "building testing replaying idle building", out: map[int]string{2: "the replay"},
-		outHeads: map[int]string{2: "b"}, members: []Member{{1, "a'"}, {3, "c"}},
-		ticks: []tick{{}, {build: built()}, {runs: failed}, {push: 1, verdict: &Verdict{Kind: VerdictUndecided}}, {}}},
 
 	// [ignore] paths
 	{name: "ignored-path commit on main during testing keeps the batch", phases: "building testing testing testing",
@@ -171,12 +189,26 @@ func TestScenarios(t *testing.T) {
 				if tk.push != 0 {
 					changes[tk.push-1].Head += "'"
 				}
+				if tk.relabel != 0 {
+					changes[tk.relabel-1].LabeledAt = now.Add(-time.Second)
+				}
 				if tk.unlabel != 0 {
 					changes = slices.DeleteFunc(changes, func(c Change) bool { return c.ID == tk.unlabel })
 				}
 				obs := Observation{Now: now, Main: main, Changes: changes, Build: tk.build, Runs: tk.runs, Replay: tk.replay, Verdict: tk.verdict}
 				if tk.verdict != nil {
 					obs.Replay = RunPassed
+				}
+				if tk.unknownAt != 0 {
+					obs.Changes = slices.Clone(changes)
+					obs.Changes[tk.unknownAt-1].LabeledAt = time.Time{}
+				}
+				if tk.staleAt != 0 {
+					obs.Changes = slices.Clone(changes)
+					obs.Changes[tk.staleAt-1].LabeledAt = changes[tk.staleAt-1].LabeledAt.Add(-time.Hour)
+				}
+				if tk.readFailed {
+					obs = Observation{Now: now, ReadFailed: true}
 				}
 				_, head := target(rec)
 				obs.Landed = rec.Phase == Publishing && strings.HasPrefix(main, head+"+")
@@ -190,7 +222,7 @@ func TestScenarios(t *testing.T) {
 					c.Base = main
 					obs.Candidate = c
 				}
-				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, KeepTested: sc.keepTested, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
+				rec, last, _ = Step(rec, obs, Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeout: 30 * time.Minute, ReplayLimit: 30 * time.Minute, PublishLimit: 5 * time.Minute})
 				phases = append(phases, string(rec.Phase))
 				if tk.noEffect && last.Kind != None {
 					t.Fatalf("effect %s, want none", last.Kind)

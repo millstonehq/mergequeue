@@ -21,7 +21,7 @@ tests in the same commit as the code it checks is refused in review.
 | 7 | every failed required job is judged, not only one | `TestJudge`, "job A flaky, job B broken", and `TestReplayJobs` |
 | 8 | every request sent to GitHub is valid | forge tests validate each request against GitHub's published OpenAPI description |
 | 9 | a change is published to main at most once | `TestEveryPathEndsIdle` fails if a PR lands twice at one head; a main that moved on top of the published head counts as merged (`TestLandedAfterBotCommit`); a squash commit that would change nothing is refused (`TestSquashOfMergedChangeIsRefused`) |
-| 10 | with `keep_tested`, a push keeps the original member head in the batch. After bounded pushes stop, each still-labeled PR's newest head lands or is excluded at that head | `TestEveryPathEndsIdleKeepTested` checks immutable batch members and terminal heads. The tick tests check that landing an old head or judging it the culprit keeps a newer head queued |
+| 10 | a PR pushed after the queue recorded its label is excluded on the first successful read that shows the push, and is never batched again until its label is added again, including when label removal fails or the push lands between a read and an API merge | `TestEveryPathEndsIdle` and `TestEveryPathEndsIdleAPI` check it on every transition, with the reporter removing labels, failing once, or failing always. `TestPushMidBatchRemovesThePR` checks the comment, the label removal and that the other member lands |
 
 ## CI lint
 
@@ -43,8 +43,7 @@ returns the next record and at most one effect.
 ```
                 active phases before publishing, and push-mode Publishing:
                   main moved, or a member was unlabeled ─► Idle (rebuilt next tick)
-                  a member's head changed ─► Idle, unless keep_tested is enabled
-                  with keep_tested, a pushed member stays in the batch at its original head
+                  a member's head changed ─► Idle; that member is excluded at its new head
 
   Idle ── ready PRs not excluded ─► Building ── pushed ─► Testing ── passed ─► Publishing
    ▲  └─ none: stays Idle            │ conflict on k,        │ failed               │ main is, or contains,
@@ -60,8 +59,9 @@ returns the next record and at most one effect.
   undecided: exclude every member still at its tested head
 ```
 
-An exclusion keeps a PR out of batches until it is pushed, relabeled, or leaves the labeled
-set. Each attempt at a batch has its own key, which includes the time it started, and every
+An exclusion keeps a PR out of batches until it is relabeled or leaves the labeled set. A push
+lifts the exclusion only for the admission check below, which excludes the new head again.
+Each attempt at a batch has its own key, which includes the time it started, and every
 batch commit carries `mq-batch: <key>`. So a batch tried again gets new commits and new runs,
 and is never judged by an earlier attempt's results. A result that names no member of the
 batch is undecided.
@@ -71,11 +71,23 @@ Editing a title, body or co-author list after the push cannot change that result
 (`TestRetryAfterDescriptionEdit` on both forges). GitHub checks the key trailer on
 each commit and follows the first parents back to the requested base.
 
-With `keep_tested = true`, a culprit verdict records the head from the batch. Reporting acts
-on that exclusion only while the PR is observed at that head. If the PR has already moved,
-the next tick prunes the exclusion and considers the newer head for admission. Merging uses
-the same path as a push racing the fast-forward: the newer head stays labeled and eligible
-for a subsequent batch. An undecided result excludes only members still at their tested heads.
+The label marks the head it was added to as ready. The record keeps, for each labeled PR, the
+head and label time the queue first saw (`Admitted`). On every successful read, a PR whose head
+differs from its admitted head and whose label time is unchanged is excluded at its new head,
+and reporting removes its label. A new label time admits the current head. An unknown label
+time (a failed label read) keeps the previous admission, and a PR is batched only at its
+admitted head, so a PR whose label time was never read waits. This applies whether the PR is
+waiting or in a batch; a member's push also ends the batch.
+
+Two pushes are taken as the labeled head: one made before the queue first reads the label time, and
+one made while the PR is closed or targets another branch, since the PR leaves the labeled set
+and its admission with it.
+
+With push landing, a push that races the fast-forward leaves the tested head on main and the PR
+excluded at its new head. With API landing, the forge refuses to merge a member whose head
+moved, and the PR is excluded. A replay verdict against a member that was not pushed is kept
+when another member's push ends the batch. A deadline exit after failed reads keeps any
+exclusion a member already had.
 
 `internal/machine/scenarios_test.go` drives `Step` through each scenario below and asserts the
 phases and the outcome.
@@ -97,32 +109,37 @@ phases and the outcome.
 | the rebuild differs outside ignored paths | nothing excluded; rebuilt and tested |
 | main reads behind the rebuild's base | no effect that tick |
 | GitHub refuses the batch push or the fast-forward until the deadline | members excluded |
-| a person pushes to main, or an author pushes, mid-batch | nothing excluded; rebuilt |
-| an author pushes as the fast-forward lands | the tested change merged; the new commits batched again |
-| a member pushes during any active phase with `keep_tested` | batch continues with its original members and heads |
-| an author pushes before a pass with `keep_tested` | main gets the tested batch; the newer head stays queued |
-| replay blames a pushed member with `keep_tested` | exclusion records the tested head; its newer head stays queued |
-| replay is undecided with a push pending and `keep_tested` | only members still at their tested heads are excluded |
+| a person pushes to main mid-batch | nothing excluded; rebuilt |
+| an author pushes mid-batch, in any active phase | that PR excluded at its new head and its label removed; the rest rebuilt |
+| an author pushes to a PR waiting for a batch | that PR excluded at its new head and its label removed |
+| an author pushes again after a failed label removal | the PR stays excluded |
+| the label is added again after a push | the new head is admitted at the back of the queue |
+| the label time reads as unknown on the tick that shows a push | the PR is excluded at its new head |
+| a PR's label time has never been read | it is not batched |
+| replay names a culprit while another member is pushed | both excluded; the verdict is kept |
+| a member is unlabeled mid-batch | nothing excluded; the rest rebuilt |
+| an author pushes as the fast-forward lands | the tested change merged; the PR excluded at its new head |
 
 The explorer walks three PRs in batches of at most two, with every modeled build, CI,
 replay and publication result, including results that never arrive. A required read can fail
 in every phase. Failed reads in Idle that change nothing are omitted from path lengths,
 since admission requires a successful read. Active batches must end even if every
-subsequent read of main, changes or ancestry fails. Enabled walks allow a push
-in every phase, a push that leaves the head unchanged, culprit verdicts after a push and
-undecided results with a newer head pending.
+subsequent read of main, changes or ancestry fails. Push walks allow a push in every phase,
+several pushes from one PR, and a relabel that brings a removed PR back. After each successful
+read the reporter removes the label of every PR excluded for a reason other than merged; walks
+let it fail once, or always.
 
-| `keep_tested` | External events | States | Quiescent end states | Longest path (ticks) |
-|---|---|---:|---:|---:|
-| off | one push, unlabel, relabel and main move | 3,076,247 | 83,919 | 71 |
-| off | one push, main move and ignored-path commit | 320,375 | 49,010 | 66 |
-| off | same events in merge mode | 138,994 | 12,648 | 68 |
-| on | up to one head change per PR, three push events total | 625,892 | 74,265 | 69 |
-| on | two pushes, including two from the same PR | 268,584 | 60,861 | 56 |
-| on | one push, unlabel, relabel and main move | 3,336,251 | 92,797 | 71 |
-| on | one push, main move and ignored-path commit | 333,488 | 50,952 | 66 |
-| on | same events in merge mode | 170,271 | 17,742 | 68 |
-| off | API landing with one push, refusal, main move and ignored-path commit | 243,052 | 20,666 | 57 |
+| External events | States | Quiescent end states | Longest path (ticks) |
+|---|---:|---:|---:|
+| one push, unlabel, relabel and main move | 137,274 | 996 | 65 |
+| the same, with every label removal failing | 1,631,919 | 31,324 | 61 |
+| one push, main move and ignored-path commit | 24,169 | 960 | 58 |
+| same events in merge mode | 13,002 | 282 | 58 |
+| one push per PR and a relabel | 55,913 | 299 | 54 |
+| two pushes from the same PR and a relabel | 55,472 | 900 | 53 |
+| two pushes and one failed label removal | 21,947 | 295 | 39 |
+| two pushes, two unknown label-time reads and a relabel | 487,514 | 1,935 | 57 |
+| API landing with one push (also between a read and a merge), refusal, main move and ignored-path commit | 37,716 | 666 | 46 |
 
 The ignored-path walks include accepted, rejected, malformed, stale and missing rebuild
 results. Run all walks with `go test -v ./internal/machine/ -run TestEveryPathEndsIdle -timeout 3h`.
@@ -332,7 +349,6 @@ label = "merge-when-green"
 max_batch = 8
 merge_method = "squash"          # or "merge", or "rebase" with API landing
 land = "push"                    # or "api"
-keep_tested = false              # allow a batch to finish after a member is pushed
 
 [admission]
 required_checks = ["PR checks"]  # a PR is ready when these passed on its head

@@ -56,6 +56,7 @@ type record struct {
 	ReplayJobs  []ci.Job                  `json:"replay_jobs,omitempty"`
 	ReplayRetry int                       `json:"replay_retry,omitempty"`
 	Candidate   *candidate                `json:"candidate,omitempty"`
+	Admitted    map[int]machine.Admission `json:"admitted,omitempty"`
 }
 
 type candidate struct {
@@ -72,7 +73,7 @@ type member struct {
 func encode(r machine.Record, writer string) ([]byte, error) {
 	out := record{Version: machine.Version, Writer: writer, Phase: r.Phase, Base: r.Base, Key: r.Key,
 		Head: r.Head, Commits: r.Commits, Deadline: r.Deadline, Excluded: r.Excluded,
-		ReplayJobs: r.ReplayJobs, ReplayRetry: r.ReplayRetry}
+		ReplayJobs: r.ReplayJobs, ReplayRetry: r.ReplayRetry, Admitted: r.Admitted}
 	if c := r.Candidate; c != nil {
 		out.Candidate = &candidate{Base: c.Base, Head: c.Head, Commits: c.Commits}
 	}
@@ -101,7 +102,7 @@ func decode(data []byte) (machine.Record, string, error) {
 		return machine.Record{Phase: machine.Idle}, "the record had no version and was reset", nil
 	}
 	out := machine.Record{Version: in.Version, Phase: in.Phase, Base: in.Base, Key: in.Key, Head: in.Head,
-		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded}
+		Commits: in.Commits, Deadline: in.Deadline, Excluded: in.Excluded, Admitted: in.Admitted}
 	if in.ReplayRetry < 0 || in.ReplayRetry >= machine.MaxReplayAttempts ||
 		(in.ReplayRetry > 0 && len(in.ReplayJobs) == 0) {
 		return machine.Record{Phase: machine.Idle}, "the record held an invalid replay retry count and was reset", nil

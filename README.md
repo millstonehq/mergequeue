@@ -120,7 +120,11 @@ gitGraph
 | no result before the deadline | removes the batch |
 
 So a batch that fixes a broken main still merges. A removed pull request comes back when its
-author pushes to it or adds the label again. The pull request gets a comment that says why.
+author adds the label again. The pull request gets a comment that says why.
+
+The label marks the head it was added to as ready. A push after the label removes the pull
+request from the queue and removes its label, whether it is waiting or in a batch. A batch it
+was in is tested again without it. Add the label again when the new head is ready.
 
 ### Order
 
@@ -337,7 +341,6 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    max_batch = 8
    merge_method = "squash"          # or "merge", or "rebase" with API landing
    land = "push"                    # or "api"
-   keep_tested = false              # allow a batch to finish after a member is pushed
 
    [admission]
    required_checks = ["PR checks"]  # quick checks that must pass before a pull request is batched
@@ -393,14 +396,6 @@ ignored paths while the queue is publishing.
 With `land = "push"`, mq credits the change's author and uses the queue as committer
 for both squash and merge commits. Other commit authors appear in `Co-authored-by:`
 trailers alongside `mq-batch:`. With `land = "api"`, the forge sets the author and committer.
-
-Set `keep_tested = true` for queues where automation frequently pushes to labeled pull
-requests. A batch keeps the member heads it started with. If it lands, the newer head stays
-labeled and is eligible for the next batch once its own required checks pass. Only the tested
-head can be excluded for a culprit verdict. Unlabeling a member still drops the batch, and
-the existing rules for changes to main still apply. The default is `false`, which rebuilds
-the batch on a member push so a superseded head does not land. With API landing, the forge
-refuses a member whose head no longer matches the tested head, including with `keep_tested`.
 
 Tokens come from the environment (`MQ_FORGE_TOKEN`, `MQ_PUSH_TOKEN` and the standard AWS
 variables), never from the file. [DESIGN.md](DESIGN.md) has every setting and the test report
@@ -480,7 +475,6 @@ label = "merge-when-green"
 max_batch = 8
 merge_method = "merge"            # or "squash"
 land = "push"                    # or "api"
-keep_tested = false               # keep the tested head when a member is pushed
 
 [admission]
 required_checks = ["lint"]        # jobs on the merge request
