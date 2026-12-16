@@ -21,7 +21,7 @@ const (
 	pushToken  = "push-token"
 )
 
-// fakeGitHub is an in-memory repository behind GitHub's REST API. Every request it receives
+// fakeGitHub is an in-memory repository behind GitHub's REST and GraphQL APIs. Every request it receives
 // is first validated against GitHub's published description; an invalid one fails the test
 // and is answered 400, as GitHub would answer 422.
 type fakeGitHub struct {
@@ -41,11 +41,13 @@ type fakeGitHub struct {
 	issues      map[int]*fakeIssue
 	checkRuns   map[string][]map[string]any // head -> check runs
 	statuses    map[string][]map[string]any // head -> commit statuses, newest first
-	failReads   map[string]bool             // heads whose check runs answer 500
-	conflicts   map[string]bool             // heads that conflict when merged
-	applied     map[string]bool             // heads whose change the base already has: merging them keeps its tree
-	refuseFF    map[string]bool             // refs whose non-force updates are refused as not a fast-forward
-	pageSize    int                         // 0: honor per_page
+	failReads   map[string]bool             // heads whose check suites are unavailable
+	queryError  string
+	suiteCount  map[string]int
+	conflicts   map[string]bool // heads that conflict when merged
+	applied     map[string]bool // heads whose change the base already has: merging them keeps its tree
+	refuseFF    map[string]bool // refs whose non-force updates are refused as not a fast-forward
+	pageSize    int             // 0: honor per_page
 	requests    []fakeRequest
 	created     []map[string]any // commit statuses posted
 }
@@ -89,7 +91,8 @@ func newFake(t *testing.T) *fakeGitHub {
 	t.Helper()
 	f := &fakeGitHub{
 		t: t, api: loadOpenAPI(t),
-		refs: map[string]string{}, commits: map[string]fakeCommit{}, blobs: map[string][]byte{},
+		suiteCount: map[string]int{},
+		refs:       map[string]string{}, commits: map[string]fakeCommit{}, blobs: map[string][]byte{},
 		trees: map[string]map[string]string{}, listings: map[string][]map[string]any{}, truncated: map[string]bool{}, pulls: map[int]*fakePull{}, issues: map[int]*fakeIssue{},
 		checkRuns: map[string][]map[string]any{}, statuses: map[string][]map[string]any{},
 		failReads: map[string]bool{}, conflicts: map[string]bool{}, applied: map[string]bool{}, refuseFF: map[string]bool{},
@@ -237,6 +240,10 @@ func pullJSON(p *fakePull) map[string]any {
 }
 
 func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "POST" && r.URL.Path == "/graphql" {
+		f.serveGraphQL(w, r)
+		return
+	}
 	template, params, err := f.api.validate(r)
 	if err != nil {
 		f.t.Errorf("invalid request: %v", err)

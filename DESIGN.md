@@ -359,10 +359,8 @@ Credentials come from the environment: `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN` (bot
 the standard AWS chain. On GitHub, the push token creates the batch commits and moves branches, and its
 pushes must start workflows, so it is a GitHub App token with contents and workflows write. The
 forge token reads pull requests and runs, reports, and dispatches the replay and tick workflows;
-the workflow's own token works, since GitHub starts `workflow_dispatch` runs for it. That token
-is limited to 1,000 requests an hour per repository, and a tick makes about 4 plus 3 for each
-labeled pull request, so a queue that often holds more than 4 labeled pull requests needs an
-App token here as well.
+the workflow's own token works, since GitHub starts `workflow_dispatch` runs for it. The queue
+reads readiness in one GraphQL request per 50 open labeled pull requests on the base branch.
 
 ## GitHub repository requirements
 

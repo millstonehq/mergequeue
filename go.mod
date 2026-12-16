@@ -18,10 +18,12 @@ require (
 
 require (
 	github.com/hashicorp/go-retryablehttp v0.7.8
+	github.com/vektah/gqlparser/v2 v2.5.64 // v2.5.65+ rejects GitHub's deprecated Project.id implementation of Node.id
 	gitlab.com/gitlab-org/api/client-go v1.46.0
 )
 
 require (
+	github.com/agnivade/levenshtein v1.2.2 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.11 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.13 // indirect

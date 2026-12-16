@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,7 +12,6 @@ import (
 	gh "github.com/google/go-github/v93/github"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
-	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
 // statusContext is the commit status the queue sets on every labeled PR's head.
@@ -154,33 +152,6 @@ func (f *Forge) Main(ctx context.Context) (string, error) {
 	return sha, err
 }
 
-func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
-	pulls, err := all(func(o gh.ListOptions) ([]*gh.PullRequest, *gh.Response, error) {
-		return f.api.PullRequests.List(ctx, f.owner, f.repo, &gh.PullRequestListOptions{State: "open", Base: f.cfg.BaseBranch, ListOptions: o})
-	})
-	if err != nil {
-		return nil, err
-	}
-	var changes []forge.Change
-	for _, pr := range pulls {
-		if !hasLabel(pr, f.cfg.Label) {
-			continue
-		}
-		change := forge.Change{Change: machine.Change{ID: pr.GetNumber(), Head: pr.GetHead().GetSHA()}}
-		at, err := f.labeledAt(ctx, change.ID)
-		if err == nil {
-			change.LabeledAt = at
-			err = f.readChecks(ctx, &change)
-		}
-		if err != nil {
-			change.Ready = false
-			log.Printf("mq: PR #%d is not ready: %v", change.ID, err)
-		}
-		changes = append(changes, change)
-	}
-	return changes, nil
-}
-
 func hasLabel(pr *gh.PullRequest, label string) bool {
 	for _, l := range pr.Labels {
 		if l.GetName() == label {
@@ -188,96 +159,6 @@ func hasLabel(pr *gh.PullRequest, label string) bool {
 		}
 	}
 	return false
-}
-
-// labeledAt is the time of the newest labeled event for the queue label.
-func (f *Forge) labeledAt(ctx context.Context, id int) (time.Time, error) {
-	events, err := all(func(o gh.ListOptions) ([]*gh.IssueEvent, *gh.Response, error) {
-		return f.api.Issues.ListIssueEvents(ctx, f.owner, f.repo, id, &o)
-	})
-	if err != nil {
-		return time.Time{}, err
-	}
-	var latest time.Time
-	for _, e := range events {
-		if e.GetEvent() == "labeled" && e.GetLabel().GetName() == f.cfg.Label && e.GetCreatedAt().After(latest) {
-			latest = e.GetCreatedAt().Time
-		}
-	}
-	if latest.IsZero() {
-		return latest, fmt.Errorf("no labeled event for %q", f.cfg.Label)
-	}
-	return latest, nil
-}
-
-// readChecks records whether every required check passed and the first terminal failure. The newest check run of a
-// name decides it, as in GitHub's required checks, and a skipped run passes. A name
-// reported both as a check run and as a commit status must pass in both.
-func (f *Forge) readChecks(ctx context.Context, change *forge.Change) error {
-	if len(f.cfg.RequiredChecks) == 0 {
-		change.Ready = true
-		return nil
-	}
-	head := change.Head
-	runs, err := all(func(o gh.ListOptions) ([]*gh.CheckRun, *gh.Response, error) {
-		res, resp, err := f.api.Checks.ListCheckRunsForRef(ctx, f.owner, f.repo, head, &gh.ListCheckRunsOptions{Filter: gh.Ptr("latest"), ListOptions: o})
-		return res.GetCheckRuns(), resp, err
-	})
-	if err != nil {
-		return err
-	}
-	statuses, err := all(func(o gh.ListOptions) ([]*gh.RepoStatus, *gh.Response, error) {
-		res, resp, err := f.api.Repositories.GetCombinedStatus(ctx, f.owner, f.repo, head, &o)
-		return res.GetStatuses(), resp, err
-	})
-	if err != nil {
-		return err
-	}
-
-	newest := map[string]*gh.CheckRun{}
-	for _, run := range runs {
-		if prior, seen := newest[run.GetName()]; !seen || run.GetID() > prior.GetID() {
-			newest[run.GetName()] = run
-		}
-	}
-	passed := map[string]bool{}
-	observe := func(name string, ok bool) {
-		prior, seen := passed[name]
-		passed[name] = ok && (!seen || prior)
-	}
-	failed := map[string]string{}
-	for name, run := range newest {
-		completed := run.GetStatus() == "completed"
-		conclusion := run.GetConclusion()
-		ok := completed && (conclusion == "success" || conclusion == "skipped")
-		observe(name, ok)
-		if completed && !ok && conclusion != "" {
-			failed[name] = conclusion
-		}
-	}
-	// The combined status holds the newest status of each context.
-	seen := map[string]bool{}
-	for _, s := range statuses {
-		if !seen[s.GetContext()] {
-			seen[s.GetContext()] = true
-			name, state := s.GetContext(), s.GetState()
-			observe(name, state == "success")
-			if (state == "failure" || state == "error") && failed[name] == "" {
-				failed[name] = state
-			}
-			if name == statusContext {
-				change.QueueStatus = forge.Status{State: forge.StatusState(state), Description: s.GetDescription(), URL: s.GetTargetURL()}
-			}
-		}
-	}
-	change.Ready = true
-	for _, name := range f.cfg.RequiredChecks {
-		change.Ready = change.Ready && passed[name]
-		if conclusion := failed[name]; change.FailedCheck == "" && conclusion != "" {
-			change.FailedCheck = truncate(name, 138-len(conclusion)) + ": " + conclusion
-		}
-	}
-	return nil
 }
 
 func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error {
