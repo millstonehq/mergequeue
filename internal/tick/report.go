@@ -68,6 +68,8 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 			if runs != nil {
 				status.URL = runs.URL
 			}
+		case c.LabeledAt.IsZero():
+			status.Description = labelTimeUnread
 		case !c.Ready:
 			status = requiredChecksStatus(c)
 		default:
@@ -81,8 +83,10 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 		if !changed {
 			ex, out := next.Excluded[c.ID]
 			excluded := out && ex.Head == c.Head
-			if c.Ready || excluded || inBatch ||
-				(c.FailedCheck == "" && c.QueueStatus.State != forge.StatusFailure) || status == c.QueueStatus {
+			// An unreadable label time is shown while it lasts and replaced once it reads.
+			unread := c.LabeledAt.IsZero() || c.QueueStatus.Description == labelTimeUnread
+			if status == c.QueueStatus || (!unread && (c.Ready || excluded || inBatch ||
+				(c.FailedCheck == "" && c.QueueStatus.State != forge.StatusFailure))) {
 				continue
 			}
 		}
@@ -123,6 +127,10 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 	}
 	note("issue", q.Forge.UpsertIssue(ctx, issueTitle, b.String(), true))
 }
+
+// labelTimeUnread is the status of a labelled PR whose label event cannot be read. mq
+// admits a head only at a known label time, so the PR waits until it reads.
+const labelTimeUnread = "Cannot read when it was labeled; if this lasts, remove and add the label again"
 
 func requiredChecksStatus(c forge.Change) forge.Status {
 	if c.FailedCheck != "" {

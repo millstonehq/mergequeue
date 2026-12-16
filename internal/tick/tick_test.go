@@ -110,6 +110,29 @@ func TestMergedAfterLabelChange(t *testing.T) {
 	}
 }
 
+// A labelled PR whose label event cannot be read is told so, not that its checks are
+// pending, and the status is replaced once the same label time reads again (#2790).
+func TestUnreadLabelTimeStatus(t *testing.T) {
+	h, now := newHub(machine.Change{ID: 1, Head: "a", LabeledAt: t0}), t0
+	q := queue(h, nil, nil)
+	run(t, q, &now, 2)
+	set := func(at time.Time) {
+		h.mu.Lock()
+		h.changes[0].LabeledAt = at
+		h.mu.Unlock()
+		run(t, q, &now, 1)
+	}
+	set(time.Time{})
+	if got := h.statuses["a"].Description; got != labelTimeUnread {
+		t.Fatalf("status %q, want %q", got, labelTimeUnread)
+	}
+	// The same label time reads again while the checks are pending: the record is unchanged.
+	set(t0)
+	if got := h.statuses["a"].Description; got != "Waiting for its own required checks" {
+		t.Fatalf("status %q after the label time read again", got)
+	}
+}
+
 // A bot commits on top of the fast-forward before the next tick reads main. The batch is
 // merged and nothing is built or published again.
 func TestLandedAfterBotCommit(t *testing.T) {

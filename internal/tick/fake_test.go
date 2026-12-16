@@ -70,7 +70,7 @@ func (h *fakeHub) Changes(context.Context) ([]forge.Change, error) {
 	h.call("Changes")
 	var changes []forge.Change
 	for _, c := range h.changes {
-		changes = append(changes, forge.Change{Change: c})
+		changes = append(changes, forge.Change{Change: c, QueueStatus: h.statuses[c.Head]})
 	}
 	return changes, nil
 }
