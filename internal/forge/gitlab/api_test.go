@@ -246,13 +246,21 @@ func TestReporting(t *testing.T) {
 		t.Errorf("removed a label from a merge request never listed: %v", err)
 	}
 	// With no pipeline known, a status would create one and hide the required jobs.
+	h.on("GET /pipelines", reply{body: list{}}, reply{body: list{object{"id": 12, "sha": head, "ref": "refs/merge-requests/1/head", "status": "success"}}})
 	if err := f.SetStatus(ctx, head, status); err != nil || h.count("POST /statuses/"+head) != 0 {
 		t.Fatalf("status without a pipeline: %v", err)
+	}
+	// A head no longer listed, such as one just merged, joins its newest merge request pipeline.
+	if err := f.SetStatus(ctx, head, status); err != nil {
+		t.Fatalf("status for a merged head: %v", err)
+	}
+	if body := h.bodies["POST /statuses/"+head]; body["pipeline_id"] != json.Number("12") || body["ref"] != "refs/merge-requests/1/head" {
+		t.Errorf("merged head status %v", body)
 	}
 	if _, err := f.Changes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for i, wantErr := range []bool{false, false, true} {
+	for i, wantErr := range []bool{false, true} {
 		if err := f.SetStatus(ctx, head, status); (err != nil) != wantErr {
 			t.Errorf("status call %d: %v", i, err)
 		}

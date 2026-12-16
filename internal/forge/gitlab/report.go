@@ -34,14 +34,24 @@ func (f *Forge) SetStatus(ctx context.Context, sha string, s forge.Status) error
 		body.TargetURL = &s.URL
 	}
 	// Without a pipeline to join, GitLab makes one for the status. It becomes the MR's head
-	// pipeline and hides the required jobs, so no status is posted then.
+	// pipeline and hides the required jobs, so no status is posted then. A head that is no
+	// longer on an open merge request, such as one just merged, joins its newest merge
+	// request pipeline.
 	f.headsMu.Lock()
 	p, ok := f.pipelines[sha]
 	f.headsMu.Unlock()
+	id, ref := p.ID, p.Ref
 	if !ok {
-		return nil
+		found, _, err := f.api.Pipelines.ListProjectPipelines(f.cfg.Project, &sdk.ListProjectPipelinesOptions{
+			ListOptions: sdk.ListOptions{PerPage: 1}, SHA: &sha, Source: sdk.Ptr("merge_request_event"),
+			OrderBy: sdk.Ptr("id"), Sort: sdk.Ptr("desc"),
+		}, sdk.WithContext(ctx))
+		if err != nil || len(found) == 0 {
+			return err
+		}
+		id, ref = found[0].ID, found[0].Ref
 	}
-	body.PipelineID, body.Ref = &p.ID, &p.Ref
+	body.PipelineID, body.Ref = &id, &ref
 	_, _, err := f.api.Commits.SetCommitStatus(f.cfg.Project, sha, body, sdk.WithContext(ctx))
 	// GitLab refuses to repeat a state: the status already is what was asked.
 	var e *sdk.ErrorResponse
