@@ -19,7 +19,7 @@ func queuedPulls(t *testing.T, n int) *fakeGitHub {
 
 func TestChangesPages(t *testing.T) {
 	const name = `build "linux" ($arch)`
-	for _, n := range []int{25, 51} {
+	for _, n := range []int{pullsPerPage - 1, 2*pullsPerPage + 1} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			fake := queuedPulls(t, n)
 			for _, p := range fake.pulls {
@@ -34,7 +34,7 @@ func TestChangesPages(t *testing.T) {
 					t.Fatalf("change %d = %+v", i, c)
 				}
 			}
-			if len(fake.requests) != (n+49)/50 {
+			if len(fake.requests) != (n+pullsPerPage-1)/pullsPerPage {
 				t.Fatalf("got %d requests for %d PRs", len(fake.requests), n)
 			}
 			for _, r := range fake.requests {
@@ -54,11 +54,11 @@ func TestChangesTruncation(t *testing.T) {
 	for _, p := range fake.pulls {
 		fake.checkRuns[p.Head] = []map[string]any{passing("lint", 1)}
 	}
-	fake.suiteCount["head1"] = 51
-	for i := range 20 {
+	fake.suiteCount["head1"] = suitesPerHead + 1
+	for i := range runsPerName {
 		fake.checkRuns["head2"] = append(fake.checkRuns["head2"], passing("lint", i+2))
 	}
-	for i := range 50 {
+	for i := range labelEventsSeen {
 		fake.pulls[3].Events = append(fake.pulls[3].Events, labeled("queue", time.Unix(int64(i+4), 0)))
 	}
 	changes, err := fake.forge(t, "lint").Changes(t.Context())

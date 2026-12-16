@@ -14,6 +14,16 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
+// Page sizes. GitHub refused a page of 25 pull requests with 20 suites and 10 runs per
+// required name on a queue of 26 ("Resource limits for this query exceeded"); a page of
+// 10 took 3.5 s. A connection longer than its page makes that pull request not ready.
+const (
+	pullsPerPage    = 10
+	suitesPerHead   = 20
+	runsPerName     = 10
+	labelEventsSeen = 25
+)
+
 func graphqlURL(base string) string {
 	base = strings.TrimRight(base, "/")
 	if strings.HasSuffix(base, "/api/v3") {
@@ -34,15 +44,15 @@ func (f *Forge) changesQuery() changesQuery {
 		vars[fmt.Sprintf("n%d", i)] = name
 		fmt.Fprintf(&params, ", $n%d: String!", i)
 		fmt.Fprintf(&runs, `
-                r%d: checkRuns(first: 20, filterBy: {checkName: $n%d}) {
+                r%d: checkRuns(first: %d, filterBy: {checkName: $n%d}) {
                   pageInfo { hasNextPage }
                   nodes { databaseId name status conclusion }
-                }`, i, i)
+                }`, i, runsPerName, i)
 	}
 	suites := ""
 	if runs.Len() > 0 {
 		suites = `
-            checkSuites(first: 50) {
+            checkSuites(first: ` + fmt.Sprint(suitesPerHead) + `) {
               pageInfo { hasNextPage }
               nodes {` + runs.String() + `
               }
@@ -50,12 +60,12 @@ func (f *Forge) changesQuery() changesQuery {
 	}
 	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $after: String` + params.String() + `) {
   repository(owner: $owner, name: $repo) {
-    pullRequests(first: 50, after: $after, states: [OPEN], baseRefName: $base,
+    pullRequests(first: ` + fmt.Sprint(pullsPerPage) + `, after: $after, states: [OPEN], baseRefName: $base,
                  labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number headRefOid
-        timelineItems(last: 50, itemTypes: [LABELED_EVENT]) {
+        timelineItems(last: ` + fmt.Sprint(labelEventsSeen) + `, itemTypes: [LABELED_EVENT]) {
           pageInfo { hasPreviousPage }
           nodes { ... on LabeledEvent { createdAt label { name } } }
         }
