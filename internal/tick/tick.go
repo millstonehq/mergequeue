@@ -214,6 +214,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		}
 		return Result{Phase: rec.Phase}, err
 	}
+	merged := machine.Landed(prev, obs, q.Config)
 
 	// BuildCandidate's result goes to Step at once, as a build does.
 	if effect.Kind == machine.DoCandidate {
@@ -281,15 +282,16 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		note("land through the forge API", err)
 		if result != nil {
 			obs.Landing = result
-			landed, _, why := machine.Step(next, obs, q.Config)
-			if _, err = q.write(ctx, next, landed, commit, why, false); err != nil {
+			after, _, why := machine.Step(next, obs, q.Config)
+			if _, err = q.write(ctx, next, after, commit, why, false); err != nil {
 				note("write record", err)
 				if !errors.Is(err, forge.ErrNotFastForward) {
 					return Result{Phase: next.Phase}, err
 				}
 				return Result{Phase: next.Phase, Reason: "another tick moved the record first"}, nil
 			}
-			next, reason = landed, why
+			merged = append(merged, machine.Landed(next, obs, q.Config)...)
+			next, reason = after, why
 		}
 	case machine.FastForward:
 		err := q.Forge.FastForward(ctx, effect.Base, effect.Head)
@@ -303,7 +305,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		line.Members = append(line.Members, m.ID)
 	}
 	if readErr == nil {
-		report(ctx, q, changes, prev, next, &runs, reason, note)
+		report(ctx, q, changes, prev, next, merged, &runs, reason, note)
 	}
 	for id, ex := range next.Excluded {
 		if _, was := prev.Excluded[id]; !was {

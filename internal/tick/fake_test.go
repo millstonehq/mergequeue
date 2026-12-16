@@ -39,9 +39,10 @@ type fakeHub struct {
 	// candidateFiles replaces memberFiles when a change is rebuilt on a moved main: git carries
 	// main's edit of a file into the file a change renamed it to.
 	candidateFiles map[int]map[string]string
-	pushOnFF       []string        // a bot pushes each of these to pins/a.txt as a fast-forward is attempted
-	comments       map[int]string  // the last comment on each change
-	pushed         map[string]bool // commits put on main by someone other than the queue
+	pushOnFF       []string                // a bot pushes each of these to pins/a.txt as a fast-forward is attempted
+	comments       map[int]string          // the last comment on each change
+	statuses       map[string]forge.Status // the last "merge queue" status on each head
+	pushed         map[string]bool         // commits put on main by someone other than the queue
 }
 
 func (h *fakeHub) call(format string, args ...any) {
@@ -52,7 +53,7 @@ func newHub(changes ...machine.Change) *fakeHub {
 	return &fakeHub{main: "m0", mainLog: []string{"m0"}, parents: map[string]string{}, records: map[string][]byte{},
 		changes: changes, runs: map[string]machine.RunState{}, failed: map[string]bool{}, replays: map[string]bool{},
 		files: map[string]map[string]string{"m0": {"src/base.go": "0", "pins/a.txt": "0"}}, memberFiles: map[int]map[string]string{},
-		candidateFiles: map[int]map[string]string{}, comments: map[int]string{}, pushed: map[string]bool{}}
+		candidateFiles: map[int]map[string]string{}, comments: map[int]string{}, statuses: map[string]forge.Status{}, pushed: map[string]bool{}}
 }
 
 func (h *fakeHub) Main(context.Context) (string, error) {
@@ -236,7 +237,15 @@ func (h *fakeHub) reporting() error {
 	return nil
 }
 
-func (h *fakeHub) SetStatus(context.Context, string, forge.Status) error { return h.reporting() }
+func (h *fakeHub) SetStatus(_ context.Context, sha string, s forge.Status) error {
+	if err := h.reporting(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.statuses[sha] = s
+	return nil
+}
 func (h *fakeHub) Comment(_ context.Context, id int, _, body string) error {
 	if err := h.reporting(); err != nil {
 		return err

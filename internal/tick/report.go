@@ -20,8 +20,11 @@ func reportStopped(ctx context.Context, q Queue, reason string, note func(string
 
 // report tells people what the tick did. It returns nothing: a failure here is logged through
 // note and never reaches the queue's progress (DESIGN.md guarantee 4).
-func report(ctx context.Context, q Queue, changes []forge.Change, prev, next machine.Record, runs *ci.Runs, reason string, note func(string, error)) {
+func report(ctx context.Context, q Queue, changes []forge.Change, prev, next machine.Record, merged []machine.Member, runs *ci.Runs, reason string, note func(string, error)) {
 	changed := !equal(prev, next)
+	for _, m := range merged {
+		note("status", q.Forge.SetStatus(ctx, m.Head, forge.Status{State: forge.StatusSuccess, Description: "Merged by the merge queue"}))
+	}
 	for _, c := range changes {
 		ex, now := next.Excluded[c.ID]
 		if _, before := prev.Excluded[c.ID]; !changed || !now || before || ex.Head != c.Head {

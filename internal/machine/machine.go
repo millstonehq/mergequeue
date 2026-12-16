@@ -300,12 +300,10 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 	case Publishing:
 		if cfg.LandViaAPI {
 			if result := obs.Landing; result != nil {
-				for _, m := range rec.Members {
-					if m.ID == result.RefusedID {
-						exclude(&rec, obs, false, result.Reason, m.ID)
-						break
-					}
-					exclude(&rec, obs, false, "merged", m.ID)
+				landed := Landed(rec, obs, cfg)
+				exclude(&rec, obs, false, "merged", ids(landed)...)
+				if len(landed) < len(rec.Members) {
+					exclude(&rec, obs, false, result.Reason, rec.Members[len(landed)].ID)
 				}
 				return idle(rec), Effect{}, result.Reason
 			}
@@ -315,8 +313,8 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			return rec, apiLanding(rec), "publishing via the forge API"
 		}
 		base, head := target(rec)
-		if obs.Main == head || obs.Landed {
-			exclude(&rec, obs, false, "merged", ids(rec.Members)...)
+		if landed := Landed(rec, obs, cfg); len(landed) > 0 {
+			exclude(&rec, obs, false, "merged", ids(landed)...)
 			return idle(rec), Effect{}, "merged"
 		}
 		if obs.Now.After(rec.Deadline) {
@@ -359,6 +357,30 @@ func moved(rec Record, obs Observation, keepTested bool) string {
 		}
 	}
 	return ""
+}
+
+// Landed returns the members that Step merges from rec under obs: with API landing, every
+// member before the one the forge refused; otherwise every member, once main holds the tested
+// commit. A merged PR may already be gone from obs.Changes, so its exclusion can be missing
+// from the next record; callers that report merges use this instead.
+func Landed(rec Record, obs Observation, cfg Config) []Member {
+	if rec.Phase != Publishing || obs.ReadFailed {
+		return nil
+	}
+	if cfg.LandViaAPI {
+		if obs.Landing == nil {
+			return nil
+		}
+		i := slices.IndexFunc(rec.Members, func(m Member) bool { return m.ID == obs.Landing.RefusedID })
+		if i < 0 {
+			i = len(rec.Members)
+		}
+		return slices.Clone(rec.Members[:i])
+	}
+	if _, head := target(rec); obs.Main == head || obs.Landed {
+		return slices.Clone(rec.Members)
+	}
+	return nil
 }
 
 // undecided excludes every member that is still at its tested head.

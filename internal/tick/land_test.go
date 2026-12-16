@@ -122,8 +122,11 @@ func TestAPILanding(t *testing.T) {
 				if err != nil || !slices.Equal(rec.Members, []machine.Member{{ID: 3, Head: "c"}}) {
 					t.Fatalf("next batch %v, error %v", rec.Members, err)
 				}
+				checkMerged(t, h, "a")
 			} else if !slices.Equal(calls, []int{1, 2, 1, 2}) || !slices.Equal(writes, []int{1, 2}) {
 				t.Fatalf("calls %v, writes %v", calls, writes)
+			} else {
+				checkMerged(t, h, "a", "b")
 			}
 		})
 	}

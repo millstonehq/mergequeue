@@ -189,7 +189,8 @@ The tick reports from the record and observation when required inputs are availa
 Reporting errors are logged and ignored.
 
 - a `merge queue` commit status on every labeled PR's head: its position, testing (with the run
-  link), excluded and why;
+  link), excluded and why, and success on each member the tick merged, in both landing modes,
+  even when its PR has already left the labeled set;
 - a comment and label removal on each newly excluded PR, and for push-mode squash merges a comment linking
   the commit and closing the PR;
 - one pinned `Merge queue` issue rewritten with the current batch and every excluded PR;

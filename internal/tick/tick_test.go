@@ -68,6 +68,17 @@ func TestBatchMerges(t *testing.T) {
 		t.Fatalf("main %s, last result %+v", h.main, res)
 	}
 	checkMain(t, h)
+	checkMerged(t, h, "a", "b")
+}
+
+// checkMerged: each merged head's last "merge queue" status says it merged.
+func checkMerged(t *testing.T, h *fakeHub, heads ...string) {
+	t.Helper()
+	for _, head := range heads {
+		if s := h.statuses[head]; s.State != forge.StatusSuccess || s.Description != "Merged by the merge queue" {
+			t.Errorf("status on merged head %s: %+v", head, s)
+		}
+	}
 }
 
 // A bot commits on top of the fast-forward before the next tick reads main. The batch is
@@ -118,6 +129,10 @@ func TestCulpritRemovedAndTheRestMerge(t *testing.T) {
 		t.Fatalf("change 2 still labeled")
 	}
 	checkMain(t, h)
+	checkMerged(t, h, "a")
+	if s := h.statuses["b"]; s.State != forge.StatusFailure {
+		t.Fatalf("status on the culprit's head: %+v", s)
+	}
 }
 
 // staleRead returns the record as it was before the other tick moved it.
