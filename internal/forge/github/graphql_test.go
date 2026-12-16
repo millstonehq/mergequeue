@@ -49,28 +49,63 @@ func TestChangesPages(t *testing.T) {
 	}
 }
 
-func TestChangesTruncation(t *testing.T) {
-	fake := queuedPulls(t, 5)
+// Every connection is read to its end: what decides readiness can lie past any page, and
+// only a pull request with more than a page costs another request.
+func TestChangesReadsPastEveryPage(t *testing.T) {
+	fake := queuedPulls(t, 6)
 	for _, p := range fake.pulls {
 		fake.checkRuns[p.Head] = []map[string]any{passing("lint", 1)}
 	}
+	// PR 1: the newest run is in the suite after the first page of suites.
 	fake.suiteCount["head1"] = suitesPerHead + 1
-	for i := range runsPerName {
-		fake.checkRuns["head2"] = append(fake.checkRuns["head2"], passing("lint", i+2))
+	fake.checkRuns["head1"] = nil
+	for i := range suitesPerHead {
+		fake.checkRuns["head1"] = append(fake.checkRuns["head1"], passing("lint", i+1))
 	}
-	// PR 3's queue label is older than every label event read; PR 5's newest one is read.
+	fake.checkRuns["head1"] = append(fake.checkRuns["head1"], map[string]any{"id": int64(99), "name": "lint", "status": "completed", "conclusion": "failure"})
+	// PR 2: the newest run is after the first page of runs in its suite.
+	fake.checkRuns["head2"] = nil
+	for i := range runsPerName {
+		fake.checkRuns["head2"] = append(fake.checkRuns["head2"], passing("lint", i+1))
+	}
+	fake.checkRuns["head2"] = append(fake.checkRuns["head2"], map[string]any{"id": int64(99), "name": "lint", "status": "completed", "conclusion": "failure"})
+	// PR 3: the queue label is older than a page of label events; PR 5's newest is in the
+	// first page; PR 6 never had the queue label.
+	fake.pulls[6].Events = nil
 	for i := range labelEventsSeen {
-		fake.pulls[3].Events = append(fake.pulls[3].Events, labeled("other", time.Unix(int64(i+4), 0)))
-		fake.pulls[5].Events = append(fake.pulls[5].Events, labeled("queue", time.Unix(int64(i+6), 0)))
+		fake.pulls[3].Events = append(fake.pulls[3].Events, labeled("other", time.Unix(int64(i+10), 0)))
+		fake.pulls[5].Events = append(fake.pulls[5].Events, labeled("queue", time.Unix(int64(i+10), 0)))
+		fake.pulls[6].Events = append(fake.pulls[6].Events, labeled("other", time.Unix(int64(i+10), 0)), labeled("other", time.Unix(int64(i+50), 0)))
 	}
 	changes, err := fake.forge(t, "lint").Changes(t.Context())
-	if err != nil || len(changes) != 5 {
+	if err != nil || len(changes) != 6 {
 		t.Fatalf("changes = %+v, %v", changes, err)
 	}
+	want := map[int]struct {
+		ready   bool
+		failed  string
+		labeled int64
+	}{
+		1: {false, "lint: failure", 1},
+		2: {false, "lint: failure", 2},
+		3: {true, "", 3},
+		4: {true, "", 4},
+		5: {true, "", int64(labelEventsSeen + 9)},
+		6: {false, "", 0},
+	}
 	for _, c := range changes {
-		if c.Ready != (c.ID == 4 || c.ID == 5) || c.FailedCheck != "" {
-			t.Errorf("unexpected readiness %+v", c)
+		w := want[c.ID]
+		labeled := int64(0)
+		if !c.LabeledAt.IsZero() {
+			labeled = c.LabeledAt.Unix()
 		}
+		if c.Ready != w.ready || c.FailedCheck != w.failed || labeled != w.labeled {
+			t.Errorf("PR %d: ready %v, failed %q, labeled %d; want %+v", c.ID, c.Ready, c.FailedCheck, labeled, w)
+		}
+	}
+	// One page of pull requests, then one more request each for PRs 1, 2, 3 and 6.
+	if len(fake.requests) != 5 {
+		t.Errorf("got %d requests, want 5", len(fake.requests))
 	}
 }
 

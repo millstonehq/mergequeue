@@ -15,12 +15,12 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// Connection sizes. GitHub prices a query by the most nodes it could return and refuses one
-// that would use too many resources, at a threshold it does not publish. On a client
+// Page sizes. They set only how much one request asks for: every connection is followed by
+// its cursor until it is complete. GitHub prices a query by the most nodes it could return
+// and refuses one that would use too many resources, at a threshold it does not publish, so
+// a refused page of pull requests is read again at half the size, down to one. On a client
 // repository a queued head carried at most 7 check suites, each with at most 1 run of a
-// required name, and a pull request up to 79 label events. A suite or run connection longer
-// than its page makes that pull request not ready. A refused page is read again at half the
-// size, down to one pull request.
+// required name, and a pull request up to 79 label events.
 const (
 	pullsPerPage    = 50
 	suitesPerHead   = 20
@@ -28,8 +28,8 @@ const (
 	labelEventsSeen = 25
 )
 
-// errRefused marks a page GitHub refused or timed out on; a smaller page may succeed.
-var errRefused = errors.New("GitHub GraphQL refused the page")
+// errRefused marks a request GitHub refused or timed out on; a smaller page may succeed.
+var errRefused = errors.New("GitHub GraphQL refused the request")
 
 func graphqlURL(base string) string {
 	base = strings.TrimRight(base, "/")
@@ -44,28 +44,39 @@ type changesQuery struct {
 	Variables map[string]any `json:"variables"`
 }
 
-func (f *Forge) changesQuery() changesQuery {
-	vars := map[string]any{"owner": f.owner, "repo": f.repo, "base": f.cfg.BaseBranch, "label": f.cfg.Label, "first": pullsPerPage}
-	var params, runs strings.Builder
+const labelEventNodes = `nodes { ... on LabeledEvent { createdAt label { name } } }`
+
+const runFields = `pageInfo { hasNextPage endCursor }
+                  nodes { databaseId name status conclusion }`
+
+// checkQueries returns the variables naming each required check and the matching
+// parameter declarations and suite selection, one alias r<i> per name. Names travel as
+// variables, never in the query text.
+func (f *Forge) checkQueries(vars map[string]any, suitesArgs string) (params, suites string) {
+	var p, runs strings.Builder
 	for i, name := range f.cfg.RequiredChecks {
 		vars[fmt.Sprintf("n%d", i)] = name
-		fmt.Fprintf(&params, ", $n%d: String!", i)
+		fmt.Fprintf(&p, ", $n%d: String!", i)
 		fmt.Fprintf(&runs, `
                 r%d: checkRuns(first: %d, filterBy: {checkName: $n%d}) {
-                  pageInfo { hasNextPage }
-                  nodes { databaseId name status conclusion }
-                }`, i, runsPerName, i)
+                  %s
+                }`, i, runsPerName, i, runFields)
 	}
-	suites := ""
-	if runs.Len() > 0 {
-		suites = `
-            checkSuites(first: ` + fmt.Sprint(suitesPerHead) + `) {
-              pageInfo { hasNextPage }
-              nodes {` + runs.String() + `
+	if runs.Len() == 0 {
+		return p.String(), ""
+	}
+	return p.String(), `
+            checkSuites(` + suitesArgs + `) {
+              pageInfo { hasNextPage endCursor }
+              nodes { id` + runs.String() + `
               }
             }`
-	}
-	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $first: Int!, $after: String` + params.String() + `) {
+}
+
+func (f *Forge) changesQuery() changesQuery {
+	vars := map[string]any{"owner": f.owner, "repo": f.repo, "base": f.cfg.BaseBranch, "label": f.cfg.Label, "first": pullsPerPage}
+	params, suites := f.checkQueries(vars, fmt.Sprintf("first: %d", suitesPerHead))
+	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $first: Int!, $after: String` + params + `) {
   repository(owner: $owner, name: $repo) {
     pullRequests(first: $first, after: $after, states: [OPEN], baseRefName: $base,
                  labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
@@ -73,8 +84,8 @@ func (f *Forge) changesQuery() changesQuery {
       nodes {
         number headRefOid
         timelineItems(last: ` + fmt.Sprint(labelEventsSeen) + `, itemTypes: [LABELED_EVENT]) {
-          pageInfo { hasPreviousPage }
-          nodes { ... on LabeledEvent { createdAt label { name } } }
+          pageInfo { hasPreviousPage startCursor }
+          ` + labelEventNodes + `
         }
         commits(last: 1) {
           nodes { commit {
@@ -96,17 +107,22 @@ type pullPage struct {
 	}
 }
 
+type labelEvents struct {
+	PageInfo struct {
+		HasPreviousPage bool
+		StartCursor     string
+	}
+	Nodes []struct {
+		CreatedAt time.Time
+		Label     struct{ Name string }
+	}
+}
+
 type queuedPull struct {
 	Number        int
 	HeadRefOid    string
-	TimelineItems struct {
-		PageInfo struct{ HasPreviousPage bool }
-		Nodes    []struct {
-			CreatedAt time.Time
-			Label     struct{ Name string }
-		}
-	}
-	Commits struct{ Nodes []struct{ Commit headCommit } }
+	TimelineItems labelEvents
+	Commits       struct{ Nodes []struct{ Commit headCommit } }
 }
 
 type headCommit struct {
@@ -114,15 +130,51 @@ type headCommit struct {
 	Status struct {
 		Contexts []struct{ Context, State, Description, TargetURL string }
 	}
-	CheckSuites *struct {
-		PageInfo struct{ HasNextPage bool }
-		Nodes    []map[string]*runPage // one alias per required name
+	CheckSuites *suitePage
+}
+
+type suitePage struct {
+	PageInfo struct {
+		HasNextPage bool
+		EndCursor   string
 	}
+	Nodes []checkSuite
+}
+
+// checkSuite holds a suite's id and its runs of required name i under the alias r<i>.
+type checkSuite struct {
+	ID   string
+	Runs map[string]*runPage
+}
+
+func (s *checkSuite) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	s.Runs = map[string]*runPage{}
+	for name, value := range fields {
+		if name == "id" {
+			if err := json.Unmarshal(value, &s.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		var runs *runPage
+		if err := json.Unmarshal(value, &runs); err != nil {
+			return err
+		}
+		s.Runs[name] = runs
+	}
+	return nil
 }
 
 type runPage struct {
-	PageInfo struct{ HasNextPage bool }
-	Nodes    []checkRun
+	PageInfo struct {
+		HasNextPage bool
+		EndCursor   string
+	}
+	Nodes []checkRun
 }
 
 type checkRun struct {
@@ -130,43 +182,40 @@ type checkRun struct {
 	Name, Status, Conclusion string
 }
 
-func (f *Forge) fetchChanges(ctx context.Context, q changesQuery) (*pullPage, error) {
+// graphql sends one query and decodes its data into out. GraphQL errors and gateway
+// timeouts are errRefused.
+func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 	body, err := json.Marshal(q)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, graphqlURL(f.cfg.BaseURL), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := f.api.Client().Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-		return nil, fmt.Errorf("%w: %s", errRefused, resp.Status)
+		return fmt.Errorf("%w: %s", errRefused, resp.Status)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub GraphQL: %s", resp.Status)
+		return fmt.Errorf("GitHub GraphQL: %s", resp.Status)
 	}
 	var result struct {
-		Data struct {
-			Repository struct{ PullRequests *pullPage }
-		}
+		Data   json.RawMessage
 		Errors []struct{ Message string }
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, err
+		return err
 	}
 	if len(result.Errors) > 0 {
-		return nil, fmt.Errorf("%w: %s", errRefused, result.Errors[0].Message)
+		return fmt.Errorf("%w: %s", errRefused, result.Errors[0].Message)
 	}
-	if result.Data.Repository.PullRequests == nil {
-		return nil, fmt.Errorf("GitHub GraphQL: missing pull requests")
-	}
-	return result.Data.Repository.PullRequests, nil
+	return json.Unmarshal(result.Data, out)
 }
 
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
@@ -174,7 +223,10 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	var changes []forge.Change
 	for size := pullsPerPage; ; {
 		q.Variables["first"] = size
-		page, err := f.fetchChanges(ctx, q)
+		var data struct {
+			Repository struct{ PullRequests *pullPage }
+		}
+		err := f.graphql(ctx, q, &data)
 		if errors.Is(err, errRefused) && size > 1 {
 			log.Printf("mq: reading %d pull requests per query: %v; trying %d", size, err, size/2)
 			size /= 2
@@ -183,9 +235,18 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, pr := range page.Nodes {
+		page := data.Repository.PullRequests
+		if page == nil {
+			return nil, fmt.Errorf("GitHub GraphQL: missing pull requests")
+		}
+		for i := range page.Nodes {
+			pr := &page.Nodes[i]
 			change := forge.Change{Change: machine.Change{ID: pr.Number, Head: pr.HeadRefOid}}
-			if err := pr.readiness(&change, f.cfg); err != nil {
+			err := f.complete(ctx, pr)
+			if err == nil {
+				err = pr.readiness(&change, f.cfg)
+			}
+			if err != nil {
 				log.Printf("mq: PR #%d is not ready: %v", change.ID, err)
 			}
 			changes = append(changes, change)
@@ -201,15 +262,130 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	}
 }
 
+// complete reads, for one pull request, every page the batch query left unread: older label
+// events until one for the queue label appears, the rest of its head's check suites, and the
+// rest of each suite's runs of each required name.
+func (f *Forge) complete(ctx context.Context, pr *queuedPull) error {
+	events := &pr.TimelineItems
+	for events.PageInfo.HasPreviousPage && !hasEvent(events, f.cfg.Label) {
+		before := events.PageInfo.StartCursor
+		var data struct {
+			Repository struct {
+				PullRequest struct{ TimelineItems labelEvents }
+			}
+		}
+		q := changesQuery{Variables: map[string]any{"owner": f.owner, "repo": f.repo, "number": pr.Number, "before": before},
+			Query: `query LabelEvents($owner: String!, $repo: String!, $number: Int!, $before: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      timelineItems(last: ` + fmt.Sprint(labelEventsSeen) + `, before: $before, itemTypes: [LABELED_EVENT]) {
+        pageInfo { hasPreviousPage startCursor }
+        ` + labelEventNodes + `
+      }
+    }
+  }
+}`}
+		if err := f.graphql(ctx, q, &data); err != nil {
+			return err
+		}
+		older := data.Repository.PullRequest.TimelineItems
+		if older.PageInfo.HasPreviousPage && (older.PageInfo.StartCursor == "" || older.PageInfo.StartCursor == before) {
+			return fmt.Errorf("missing or repeated label event cursor")
+		}
+		events.Nodes = append(older.Nodes, events.Nodes...)
+		events.PageInfo = older.PageInfo
+	}
+
+	if len(pr.Commits.Nodes) != 1 || pr.Commits.Nodes[0].Commit.CheckSuites == nil {
+		return nil // readiness reports what is missing
+	}
+	head := &pr.Commits.Nodes[0].Commit
+	for head.CheckSuites.PageInfo.HasNextPage {
+		after := head.CheckSuites.PageInfo.EndCursor
+		vars := map[string]any{"owner": f.owner, "repo": f.repo, "number": pr.Number, "after": after}
+		params, suites := f.checkQueries(vars, fmt.Sprintf("first: %d, after: $after", suitesPerHead))
+		q := changesQuery{Variables: vars, Query: `query CheckSuites($owner: String!, $repo: String!, $number: Int!, $after: String!` + params + `) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes { commit { oid` + suites + `
+        } }
+      }
+    }
+  }
+}`}
+		var data struct {
+			Repository struct {
+				PullRequest struct {
+					Commits struct{ Nodes []struct{ Commit headCommit } }
+				}
+			}
+		}
+		if err := f.graphql(ctx, q, &data); err != nil {
+			return err
+		}
+		nodes := data.Repository.PullRequest.Commits.Nodes
+		if len(nodes) != 1 || nodes[0].Commit.Oid != head.Oid || nodes[0].Commit.CheckSuites == nil {
+			return fmt.Errorf("the head moved while its check suites were read")
+		}
+		more := nodes[0].Commit.CheckSuites
+		if more.PageInfo.HasNextPage && (more.PageInfo.EndCursor == "" || more.PageInfo.EndCursor == after) {
+			return fmt.Errorf("missing or repeated check suite cursor")
+		}
+		head.CheckSuites.Nodes = append(head.CheckSuites.Nodes, more.Nodes...)
+		head.CheckSuites.PageInfo = more.PageInfo
+	}
+
+	for _, suite := range head.CheckSuites.Nodes {
+		for i, name := range f.cfg.RequiredChecks {
+			runs := suite.Runs[fmt.Sprintf("r%d", i)]
+			for runs != nil && runs.PageInfo.HasNextPage {
+				after := runs.PageInfo.EndCursor
+				q := changesQuery{Variables: map[string]any{"id": suite.ID, "name": name, "after": after},
+					Query: `query CheckRuns($id: ID!, $name: String!, $after: String!) {
+  node(id: $id) {
+    ... on CheckSuite {
+      checkRuns(first: ` + fmt.Sprint(runsPerName) + `, after: $after, filterBy: {checkName: $name}) {
+        ` + runFields + `
+      }
+    }
+  }
+}`}
+				var data struct{ Node *struct{ CheckRuns *runPage } }
+				if err := f.graphql(ctx, q, &data); err != nil {
+					return err
+				}
+				if data.Node == nil || data.Node.CheckRuns == nil {
+					return fmt.Errorf("missing check suite %s", suite.ID)
+				}
+				more := data.Node.CheckRuns
+				if more.PageInfo.HasNextPage && (more.PageInfo.EndCursor == "" || more.PageInfo.EndCursor == after) {
+					return fmt.Errorf("missing or repeated check run cursor")
+				}
+				runs.Nodes = append(runs.Nodes, more.Nodes...)
+				runs.PageInfo = more.PageInfo
+			}
+		}
+	}
+	return nil
+}
+
+func hasEvent(events *labelEvents, label string) bool {
+	for _, event := range events.Nodes {
+		if event.Label.Name == label {
+			return true
+		}
+	}
+	return false
+}
+
 func (pr queuedPull) readiness(change *forge.Change, cfg ForgeConfig) error {
-	// The newest events are read, so the newest one for the label among them is its label time.
+	// complete read back from the newest event until one for the label appeared, so the
+	// newest one for the label among the events read is its label time.
 	for _, event := range pr.TimelineItems.Nodes {
 		if event.Label.Name == cfg.Label && event.CreatedAt.After(change.LabeledAt) {
 			change.LabeledAt = event.CreatedAt
 		}
-	}
-	if change.LabeledAt.IsZero() && pr.TimelineItems.PageInfo.HasPreviousPage {
-		return fmt.Errorf("no labeled event for %q among the newest %d", cfg.Label, labelEventsSeen)
 	}
 	if change.LabeledAt.IsZero() {
 		return fmt.Errorf("no labeled event for %q", cfg.Label)
@@ -274,7 +450,7 @@ func (head headCommit) newestRuns(required []string) (map[string]checkRun, error
 	}
 	for _, suite := range head.CheckSuites.Nodes {
 		for i, name := range required {
-			runs := suite[fmt.Sprintf("r%d", i)]
+			runs := suite.Runs[fmt.Sprintf("r%d", i)]
 			if runs == nil {
 				return nil, fmt.Errorf("missing check runs for %q", name)
 			}

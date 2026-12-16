@@ -2,6 +2,7 @@ package github
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -53,7 +54,20 @@ func (f *fakeGitHub) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"errors": []any{map[string]string{"message": f.queryError}}})
 		return
 	}
-	pulls := op.SelectionSet[0].(*ast.Field).SelectionSet[0].(*ast.Field)
+	root := op.SelectionSet[0].(*ast.Field)
+	if root.Name == "node" {
+		reply(w, 200, map[string]any{"data": map[string]any{"node": f.graphqlSuiteRuns(root, vars)}})
+		return
+	}
+	if field := root.SelectionSet[0].(*ast.Field); field.Name == "pullRequest" {
+		var pull any
+		if p := f.pulls[intArg(field.ArgumentMap(vars)["number"])]; p != nil {
+			pull = f.graphqlPull(p, field, vars)
+		}
+		reply(w, 200, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": pull}}})
+		return
+	}
+	pulls := root.SelectionSet[0].(*ast.Field)
 	args := pulls.ArgumentMap(vars)
 	if f.refuseAbove > 0 && intArg(args["first"]) > f.refuseAbove {
 		reply(w, 200, map[string]any{"errors": []any{map[string]string{"type": "RESOURCE_LIMITS_EXCEEDED", "message": "Resource limits for this query exceeded."}}})
@@ -108,15 +122,30 @@ func child(parent *ast.Field, name string) *ast.Field {
 	return nil
 }
 
+// graphqlPull answers the selected fields of one pull request. Cursors are indexes: a
+// suite's id is "suite:<number>:<index>".
 func (f *fakeGitHub) graphqlPull(p *fakePull, fields *ast.Field, vars map[string]any) map[string]any {
-	events := []any{}
-	for _, e := range p.Events {
-		if e["event"] == "labeled" {
-			events = append(events, map[string]any{"createdAt": e["created_at"], "label": e["label"]})
+	pull := map[string]any{"number": p.Number, "headRefOid": p.Head}
+	if timeline := child(fields, "timelineItems"); timeline != nil {
+		events := []any{}
+		for _, e := range p.Events {
+			if e["event"] == "labeled" {
+				events = append(events, map[string]any{"createdAt": e["created_at"], "label": e["label"]})
+			}
 		}
+		args := timeline.ArgumentMap(vars)
+		end := len(events)
+		if before, ok := args["before"].(string); ok {
+			end, _ = strconv.Atoi(before)
+		}
+		start := max(0, end-intArg(args["last"]))
+		pull["timelineItems"] = map[string]any{"nodes": events[start:end],
+			"pageInfo": map[string]any{"hasPreviousPage": start > 0, "startCursor": strconv.Itoa(start)}}
 	}
-	last := int(child(fields, "timelineItems").ArgumentMap(vars)["last"].(int64))
-	start := max(0, len(events)-last)
+	commits := child(fields, "commits")
+	if commits == nil {
+		return pull
+	}
 	contexts := []any{}
 	seen := map[any]bool{}
 	for _, s := range f.statuses[p.Head] {
@@ -127,36 +156,61 @@ func (f *fakeGitHub) graphqlPull(p *fakePull, fields *ast.Field, vars map[string
 		contexts = append(contexts, map[string]any{"context": s["context"], "state": strings.ToUpper(s["state"].(string)), "description": s["description"], "targetUrl": s["target_url"]})
 	}
 	commit := map[string]any{"oid": p.Head, "status": map[string]any{"contexts": contexts}}
-	commitFields := child(child(fields, "commits"), "nodes")
-	suites := child(child(commitFields, "commit"), "checkSuites")
+	suites := child(child(child(commits, "nodes"), "commit"), "checkSuites")
 	if suites != nil && !f.failReads[p.Head] {
 		count := max(1, f.suiteCount[p.Head])
-		limit := int(suites.ArgumentMap(vars)["first"].(int64))
+		args := suites.ArgumentMap(vars)
+		start := 0
+		if after, ok := args["after"].(string); ok {
+			start, _ = strconv.Atoi(after)
+		}
+		end := min(count, start+intArg(args["first"]))
 		nodes := []any{}
-		for i := range min(count, limit) {
+		for i := start; i < end; i++ {
 			suite := map[string]any{}
 			for _, sel := range child(suites, "nodes").SelectionSet {
 				field := sel.(*ast.Field)
-				args := field.ArgumentMap(vars)
-				name := args["filterBy"].(map[string]any)["checkName"]
-				runs := []any{}
-				for j, run := range f.checkRuns[p.Head] {
-					if j%count != i || run["name"] != name {
-						continue
-					}
-					conclusion, _ := run["conclusion"].(string)
-					runs = append(runs, map[string]any{"databaseId": run["id"], "name": name, "status": strings.ToUpper(run["status"].(string)), "conclusion": strings.ToUpper(conclusion)})
+				if field.Name == "id" {
+					suite["id"] = fmt.Sprintf("suite:%d:%d", p.Number, i)
+					continue
 				}
-				first := intArg(args["first"])
-				suite[field.Alias] = map[string]any{"nodes": runs[:min(len(runs), first)], "pageInfo": map[string]bool{"hasNextPage": len(runs) > first}}
+				suite[field.Alias] = f.runPage(p.Head, i, count, field.ArgumentMap(vars))
 			}
 			nodes = append(nodes, suite)
 		}
-		commit["checkSuites"] = map[string]any{"nodes": nodes, "pageInfo": map[string]bool{"hasNextPage": count > limit}}
+		commit["checkSuites"] = map[string]any{"nodes": nodes, "pageInfo": map[string]any{"hasNextPage": end < count, "endCursor": strconv.Itoa(end)}}
 	}
-	return map[string]any{
-		"number": p.Number, "headRefOid": p.Head,
-		"timelineItems": map[string]any{"nodes": events[start:], "pageInfo": map[string]bool{"hasPreviousPage": start > 0}},
-		"commits":       map[string]any{"nodes": []any{map[string]any{"commit": commit}}},
+	pull["commits"] = map[string]any{"nodes": []any{map[string]any{"commit": commit}}}
+	return pull
+}
+
+// graphqlSuiteRuns answers node(id) { ... on CheckSuite { checkRuns } }.
+func (f *fakeGitHub) graphqlSuiteRuns(root *ast.Field, vars map[string]any) any {
+	var number, suite int
+	if _, err := fmt.Sscanf(root.ArgumentMap(vars)["id"].(string), "suite:%d:%d", &number, &suite); err != nil {
+		f.t.Errorf("unknown node id: %v", err)
+		return nil
 	}
+	p := f.pulls[number]
+	runs := root.SelectionSet[0].(*ast.InlineFragment).SelectionSet[0].(*ast.Field)
+	return map[string]any{"checkRuns": f.runPage(p.Head, suite, max(1, f.suiteCount[p.Head]), runs.ArgumentMap(vars))}
+}
+
+// runPage pages the runs of one name in one suite. Run j of a head belongs to suite j%count.
+func (f *fakeGitHub) runPage(head string, suite, count int, args map[string]any) map[string]any {
+	name := args["filterBy"].(map[string]any)["checkName"]
+	runs := []any{}
+	for j, run := range f.checkRuns[head] {
+		if j%count != suite || run["name"] != name {
+			continue
+		}
+		conclusion, _ := run["conclusion"].(string)
+		runs = append(runs, map[string]any{"databaseId": run["id"], "name": name, "status": strings.ToUpper(run["status"].(string)), "conclusion": strings.ToUpper(conclusion)})
+	}
+	start := 0
+	if after, ok := args["after"].(string); ok {
+		start, _ = strconv.Atoi(after)
+	}
+	end := min(len(runs), start+intArg(args["first"]))
+	return map[string]any{"nodes": runs[start:end], "pageInfo": map[string]any{"hasNextPage": end < len(runs), "endCursor": strconv.Itoa(end)}}
 }
