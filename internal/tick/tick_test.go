@@ -135,6 +135,33 @@ func TestCulpritRemovedAndTheRestMerge(t *testing.T) {
 	}
 }
 
+// A removal recorded while every report call fails is reported once reporting recovers, so
+// the label does not stay on a PR the queue no longer batches.
+func TestRemovalReportedAfterReportingRecovers(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failReport = true
+	h.failed["m0+1+2"] = true
+	h.verdict = func(head string) ([]string, []map[string]machine.TestResult) {
+		return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}
+	}
+	q := queue(h, nil, nil)
+	run(t, q, &now, 30)
+	if h.main != "m0+1" || !slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+		t.Fatalf("main %s, changes %v: want change 1 merged and change 2 excluded with its label on", h.main, h.changes)
+	}
+	h.failReport = false
+	now = now.Add(time.Minute)
+	if _, err := q.Tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+		t.Fatalf("change 2 still labeled after reporting recovered")
+	}
+	if !strings.Contains(h.comments[2], "Removed from the merge queue: broke [t]") {
+		t.Fatalf("comment on change 2: %q", h.comments[2])
+	}
+}
+
 // staleRead returns the record as it was before the other tick moved it.
 type staleRead struct {
 	*fakeHub

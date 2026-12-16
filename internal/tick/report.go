@@ -26,13 +26,13 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 		note("status", q.Forge.SetStatus(ctx, m.Head, forge.Status{State: forge.StatusSuccess, Description: "Merged by the merge queue"}))
 	}
 	for _, c := range changes {
-		ex, now := next.Excluded[c.ID]
-		if _, before := prev.Excluded[c.ID]; !changed || !now || before || ex.Head != c.Head {
+		ex, out := next.Excluded[c.ID]
+		if !out || ex.Head != c.Head {
 			continue
 		}
 		marker := fmt.Sprintf("<!-- mq %s %d -->", ex.Head, ex.At.Unix())
 		if ex.Reason == "merged" {
-			if q.Config.LandViaAPI {
+			if _, before := prev.Excluded[c.ID]; !changed || before || q.Config.LandViaAPI {
 				continue
 			}
 			published := prev.Head
@@ -46,6 +46,8 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 			}
 			continue
 		}
+		// changes holds only labelled PRs, so a removal is reported on every tick until its
+		// label is gone, including one recorded on a tick whose reads or reports failed.
 		body := fmt.Sprintf("%s\nRemoved from the merge queue: %s.\n\nPush a fix or add the label again to retry.", marker, ex.Reason)
 		note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
 		note("remove label", q.Forge.RemoveLabel(ctx, c.ID))
