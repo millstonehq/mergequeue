@@ -47,7 +47,11 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 			continue
 		}
 		// changes holds only labelled PRs, so a removal is reported on every tick until its
-		// label is gone, including one recorded on a tick whose reads or reports failed.
+		// label is gone, including one recorded on a tick whose reads or reports failed. With
+		// the label time unknown, prune cannot see a relabel, and the label may be the author's.
+		if c.LabeledAt.IsZero() {
+			continue
+		}
 		body := fmt.Sprintf("%s\nRemoved from the merge queue: %s.\n\nPush a fix or add the label again to retry.", marker, ex.Reason)
 		note("comment", q.Forge.Comment(ctx, c.ID, marker, body))
 		note("remove label", q.Forge.RemoveLabel(ctx, c.ID))

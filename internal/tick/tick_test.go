@@ -162,6 +162,32 @@ func TestRemovalReportedAfterReportingRecovers(t *testing.T) {
 	}
 }
 
+// An excluded PR relabelled while its label time cannot be read (a truncated label history)
+// keeps the new label: the queue cannot tell it from the label it removed.
+func TestRelabelWithUnknownTimeKeepsLabel(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failReport = true
+	h.failed["m0+1+2"] = true
+	h.verdict = func(head string) ([]string, []map[string]machine.TestResult) {
+		return []string{"t"}, []map[string]machine.TestResult{{"t": machine.Pass}, {"t": machine.Pass}, {"t": machine.Fail}}
+	}
+	q := queue(h, nil, nil)
+	run(t, q, &now, 30)
+	i := slices.IndexFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 })
+	if h.main != "m0+1" || i < 0 {
+		t.Fatalf("main %s, changes %v: want change 1 merged and change 2 excluded with its label on", h.main, h.changes)
+	}
+	h.changes[i].LabeledAt, h.changes[i].Ready = time.Time{}, false
+	h.failReport = false
+	now = now.Add(time.Minute)
+	if _, err := q.Tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(h.changes, func(c machine.Change) bool { return c.ID == 2 }) {
+		t.Fatalf("the queue removed a label whose time it could not read")
+	}
+}
+
 // staleRead returns the record as it was before the other tick moved it.
 type staleRead struct {
 	*fakeHub
