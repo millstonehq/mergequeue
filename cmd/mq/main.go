@@ -125,7 +125,8 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 	if cfg.Forge == "gitlab" {
 		q.Forge, err = gitlab.New(gitlab.Config{
 			BaseURL: cfg.BaseURL, Project: cfg.Repository, BaseBranch: cfg.BaseBranch, Label: cfg.Label,
-			RequiredJobs: cfg.Admission.RequiredChecks, Token: token, PushToken: push, Dir: gitDir,
+			RequiredJobs: cfg.Admission.RequiredChecks, MinApprovals: cfg.Admission.MinApprovals,
+			Token: token, PushToken: push, Dir: gitDir,
 		})
 		if err != nil {
 			return tick.Queue{}, err

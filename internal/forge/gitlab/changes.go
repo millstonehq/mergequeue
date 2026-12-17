@@ -158,7 +158,7 @@ func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[s
 	return nil
 }
 
-// Require GitLab approval and count only approvers other than the author.
+// Require GitLab approval and MinApprovals approvers other than the author.
 func (f *Forge) approved(ctx context.Context, mr *sdk.MergeRequest) error {
 	a, _, err := f.api.MergeRequestApprovals.GetConfiguration(f.cfg.Project, mr.IID, sdk.WithContext(ctx))
 	if err != nil {
@@ -172,7 +172,7 @@ func (f *Forge) approved(ctx context.Context, mr *sdk.MergeRequest) error {
 		}
 	}
 	// "approved" is true with no approver when the project has no approval rule.
-	if !a.Approved || a.ApprovalsLeft > 0 || others < f.cfg.MinApprovals {
+	if !a.Approved || a.ApprovalsLeft > 0 || others < *f.cfg.MinApprovals {
 		return refusal("approval is missing")
 	}
 	return nil

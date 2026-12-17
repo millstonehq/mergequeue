@@ -26,6 +26,10 @@ type Config struct {
 	MergeMethod forge.MergeMethod `toml:"merge_method"`
 	Admission   struct {
 		RequiredChecks []string `toml:"required_checks"`
+		// MinApprovals is how many approvers other than the author a GitLab merge request
+		// needs besides GitLab's own approval rules. Absent means 1; 0 leaves approval to
+		// GitLab's rules alone.
+		MinApprovals *int `toml:"min_approvals"`
 	}
 	CI struct {
 		Required     []string
@@ -77,6 +81,14 @@ func (c *Config) validate() error {
 		}
 	default:
 		return fmt.Errorf("forge must be github or gitlab")
+	}
+	if n := c.Admission.MinApprovals; n != nil {
+		if c.Forge != "gitlab" {
+			return fmt.Errorf("admission.min_approvals requires forge gitlab")
+		}
+		if *n < 0 {
+			return fmt.Errorf("admission.min_approvals must not be negative")
+		}
 	}
 	if !strings.Contains(c.Repository, "/") || c.BaseBranch == "" || c.Label == "" || c.MaxBatch < 1 {
 		return fmt.Errorf("repository, base_branch, label and a positive max_batch are required")

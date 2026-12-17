@@ -478,6 +478,7 @@ land = "push"                    # or "api"
 
 [admission]
 required_checks = ["lint"]        # jobs on the merge request
+min_approvals = 1                 # approvers other than the author; 0 leaves it to GitLab's rules
 
 [ci]
 required = ["unit", "integration"] # jobs on the batch branch
@@ -533,8 +534,10 @@ with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
   give `slots=[0,1,2,3,4,5]`. Fetch the batch branch and its history so all planned commits
   are available. The pipeline supplies `MQ_KEY`, `MQ_HEAD`, `MQ_COMMITS` and `MQ_JOBS`.
 - Label an open merge request targeting the base branch after its checks pass. The adapter
-  requires approval from someone other than the author, resolved discussions, no requested
-  changes and no conflicts.
+  requires GitLab's approval, resolved discussions, no requested changes and no conflicts. It
+  also counts approvers other than the author and requires `[admission] min_approvals` of them,
+  1 when absent. A project whose required checks already enforce its approval policy can set 0,
+  so that the author's own approval is enough when those checks accept it.
 
 ### Lint GitLab CI
 

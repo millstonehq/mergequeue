@@ -121,6 +121,32 @@ func TestAdmission(t *testing.T) {
 	}
 }
 
+// The author is user 10.
+func TestMinApprovals(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		min   int
+		body  object
+		ready bool
+	}{
+		{"zero, author only", 0, approvals(true, nil, 10), true},
+		{"zero, no approval rule", 0, approvals(true, nil), true},
+		{"zero, GitLab refuses", 0, approvals(false, nil, 10), false},
+		{"zero, approvals left", 0, approvals(true, 1, 10), false},
+		{"two, one other", 2, approvals(true, nil, 10, 11), false},
+		{"two, two others", 2, approvals(true, nil, 10, 11, 12), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := admissible(t)
+			h.set("GET /merge_requests/1/approvals", c.body)
+			changes, err := restForge(t, h, func(cfg *Config) { cfg.MinApprovals = &c.min }).Changes(ctx)
+			if err != nil || len(changes) != 1 || changes[0].Ready != c.ready {
+				t.Fatalf("%+v, %v", changes, err)
+			}
+		})
+	}
+}
+
 func TestMergedResultsPipeline(t *testing.T) {
 	for parent, ready := range map[string]bool{head: true, merged: false} {
 		h := admissible(t)
@@ -322,17 +348,18 @@ func TestUpsertIssue(t *testing.T) {
 func TestConfig(t *testing.T) {
 	good := Config{BaseURL: "https://gitlab.example.com", Project: "group/sub/app", BaseBranch: "main", Label: "queue", RequiredJobs: []string{"lint"}, Token: "t", PushToken: "p"}
 	for name, edit := range map[string]func(*Config){
-		"plain http":     func(c *Config) { c.BaseURL = "http://gitlab.example.com" },
-		"plain http git": func(c *Config) { c.GitURL = "http://gitlab.example.com/a.git" },
-		"url password":   func(c *Config) { c.BaseURL = "https://u:p@gitlab.example.com" },
-		"git password":   func(c *Config) { c.GitURL = "https://u:p@gitlab.example.com/a.git" },
-		"ssh":            func(c *Config) { c.GitURL = "ssh://gitlab.example.com/a.git" },
-		"no project":     func(c *Config) { c.Project = "app" },
-		"no token":       func(c *Config) { c.PushToken = "" },
-		"no jobs":        func(c *Config) { c.RequiredJobs = nil },
-		"empty job":      func(c *Config) { c.RequiredJobs = []string{""} },
-		"own status":     func(c *Config) { c.RequiredJobs = []string{"lint", "merge queue"} },
-		"labels":         func(c *Config) { c.Label = "a,b" },
+		"plain http":         func(c *Config) { c.BaseURL = "http://gitlab.example.com" },
+		"plain http git":     func(c *Config) { c.GitURL = "http://gitlab.example.com/a.git" },
+		"url password":       func(c *Config) { c.BaseURL = "https://u:p@gitlab.example.com" },
+		"git password":       func(c *Config) { c.GitURL = "https://u:p@gitlab.example.com/a.git" },
+		"ssh":                func(c *Config) { c.GitURL = "ssh://gitlab.example.com/a.git" },
+		"no project":         func(c *Config) { c.Project = "app" },
+		"no token":           func(c *Config) { c.PushToken = "" },
+		"no jobs":            func(c *Config) { c.RequiredJobs = nil },
+		"empty job":          func(c *Config) { c.RequiredJobs = []string{""} },
+		"own status":         func(c *Config) { c.RequiredJobs = []string{"lint", "merge queue"} },
+		"labels":             func(c *Config) { c.Label = "a,b" },
+		"negative approvals": func(c *Config) { n := -1; c.MinApprovals = &n },
 	} {
 		cfg := good
 		cfg.Dir = t.TempDir()

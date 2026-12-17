@@ -29,7 +29,9 @@ type Config struct {
 	// RequiredJobs must all succeed in the merge request's head pipeline. A name also
 	// covers its parallel shards ("name 1/3"). At least one is required.
 	RequiredJobs []string
-	MinApprovals int // approvers other than the author, besides GitLab's own rules; default 1
+	// MinApprovals is how many approvers other than the author a merge request needs besides
+	// GitLab's own approval rules. Nil means 1; 0 leaves approval to GitLab's rules alone.
+	MinApprovals *int
 	// CheckBlockingMRs holds back a merge request while one that blocks it is unmerged.
 	// Merge request dependencies need GitLab Premium: elsewhere the endpoint answers 404
 	// and nothing is admitted.
@@ -89,9 +91,14 @@ func New(cfg Config) (*Forge, error) {
 	if g, err := url.Parse(cfg.GitURL); err != nil || (g.Scheme == "http" && !loopback(g.Hostname())) {
 		return nil, errors.New("the git URL must not send the token in clear text")
 	}
-	if cfg.MinApprovals == 0 {
-		cfg.MinApprovals = 1
+	minApprovals := 1
+	if cfg.MinApprovals != nil {
+		if *cfg.MinApprovals < 0 {
+			return nil, errors.New("the minimum number of approvals must not be negative")
+		}
+		minApprovals = *cfg.MinApprovals
 	}
+	cfg.MinApprovals = &minApprovals
 	if cfg.AuthorName == "" {
 		cfg.AuthorName = "Merge Queue"
 	}

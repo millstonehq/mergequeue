@@ -123,6 +123,40 @@ func TestLintConfig(t *testing.T) {
 	}
 }
 
+func TestMinApprovals(t *testing.T) {
+	const gitlab = "forge = \"gitlab\"\nbase_url = \"https://gitlab.example.org\"\n"
+	for _, tc := range []struct {
+		name, forge, setting, wantErr string
+		want                          *int
+	}{
+		{name: "absent", forge: gitlab},
+		{name: "zero", forge: gitlab, setting: "min_approvals = 0", want: new(int)},
+		{name: "negative", forge: gitlab, setting: "min_approvals = -1", wantErr: "admission.min_approvals must not be negative"},
+		{name: "github", setting: "min_approvals = 0", wantErr: "admission.min_approvals requires forge gitlab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := strings.Replace(base, "%s", "squash", 1)
+			text = strings.Replace(text, "required_checks = [\"PR checks\"]", "required_checks = [\"PR checks\"]\n"+tc.setting, 1)
+			path := filepath.Join(t.TempDir(), "mergequeue.toml")
+			if err := os.WriteFile(path, []byte(tc.forge+text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			got := cfg.Admission.MinApprovals
+			switch {
+			case tc.wantErr != "":
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("error %v, want %q", err, tc.wantErr)
+				}
+			case err != nil:
+				t.Fatal(err)
+			case (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want):
+				t.Fatalf("min_approvals %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestKeepTestedIsRefused(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "mergequeue.toml")
 	if err := os.WriteFile(name, []byte("keep_tested = true\n"+strings.Replace(base, "%s", "squash", 1)), 0o600); err != nil {
