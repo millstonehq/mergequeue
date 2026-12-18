@@ -37,7 +37,10 @@ type Forge struct {
 
 var _ forge.Forge = (*Forge)(nil)
 
-func New(cfg ForgeConfig) (*Forge, error) {
+func New(cfg ForgeConfig) (*Forge, error) { return newForge(cfg, sleep) }
+
+// newForge builds a Forge whose clients pause between attempts with wait.
+func newForge(cfg ForgeConfig, wait func(context.Context, time.Duration) error) (*Forge, error) {
 	owner, repo, ok := strings.Cut(cfg.Repository, "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return nil, fmt.Errorf("repository must be owner/name")
@@ -54,18 +57,18 @@ func New(cfg ForgeConfig) (*Forge, error) {
 	if u, err := url.Parse(cfg.BaseURL); err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fmt.Errorf("invalid GitHub API base URL")
 	}
-	api, err := newClient(cfg, cfg.Token)
+	api, err := newClient(cfg, cfg.Token, wait)
 	if err != nil {
 		return nil, err
 	}
-	push, err := newClient(cfg, cfg.PushToken)
+	push, err := newClient(cfg, cfg.PushToken, wait)
 	if err != nil {
 		return nil, err
 	}
 	return &Forge{api: api, push: push, owner: owner, repo: repo, cfg: cfg}, nil
 }
 
-func newClient(cfg ForgeConfig, token string) (*gh.Client, error) {
+func newClient(cfg ForgeConfig, token string, wait func(context.Context, time.Duration) error) (*gh.Client, error) {
 	base := http.DefaultTransport
 	timeout := 30 * time.Second
 	if cfg.HTTPClient != nil {
@@ -78,11 +81,11 @@ func newClient(cfg ForgeConfig, token string) (*gh.Client, error) {
 	}
 	return gh.NewClient(
 		gh.WithHTTPClient(&http.Client{Timeout: timeout}),
-		gh.WithTransport(&retrying{next: base, now: time.Now, sleep: sleep}),
+		gh.WithTransport(&retrying{next: base, now: time.Now, sleep: wait}),
 		gh.WithAuthToken(token),
 		gh.WithURLs(&cfg.BaseURL, nil),
-		// retrying waits out rate limits; go-github's own check would refuse requests
-		// locally instead.
+		// retrying waits out rate limits and resends reads after a 5xx; go-github's own
+		// rate limit check would refuse requests locally instead.
 		gh.WithDisableRateLimitCheck(),
 	)
 }

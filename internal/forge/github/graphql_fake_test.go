@@ -46,6 +46,9 @@ func (f *fakeGitHub) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 		invalid(err)
 		return
 	}
+	if f.failed(w, r) {
+		return
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()

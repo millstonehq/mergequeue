@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -51,6 +52,10 @@ type fakeGitHub struct {
 	pageSize    int             // 0: honor per_page
 	requests    []fakeRequest
 	created     []map[string]any // commit statuses posted
+	// fail, when set, sees every valid request before the fake serves it: a status above 0
+	// is sent as an error, -1 drops the connection, and 0 lets the fake serve the request.
+	fail  func(r *http.Request) int
+	pause []time.Duration // the forge's pauses between attempts, which return at once
 }
 
 const fakeDate = "2024-01-02T03:04:05Z"
@@ -105,10 +110,10 @@ func newFake(t *testing.T) *fakeGitHub {
 
 func (f *fakeGitHub) forge(t *testing.T, required ...string) *Forge {
 	t.Helper()
-	fg, err := New(ForgeConfig{
+	fg, err := newForge(ForgeConfig{
 		Repository: "example/project", BaseBranch: "main", Label: "queue", RequiredChecks: required,
 		BaseURL: f.srv.URL, Token: forgeToken, PushToken: pushToken, HTTPClient: f.srv.Client(),
-	})
+	}, f.wait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +186,33 @@ func (f *fakeGitHub) isAncestor(anc, desc string) bool {
 	return false
 }
 
+func (f *fakeGitHub) wait(ctx context.Context, d time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pause = append(f.pause, d)
+	return ctx.Err()
+}
+
+// failed answers r as f.fail says and reports whether it did.
+func (f *fakeGitHub) failed(w http.ResponseWriter, r *http.Request) bool {
+	if f.fail == nil {
+		return false
+	}
+	switch status := f.fail(r); {
+	case status > 0:
+		message(w, status, "injected")
+	case status < 0:
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		conn.Close()
+	default:
+		return false
+	}
+	return true
+}
+
 func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -249,6 +281,9 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		f.t.Errorf("invalid request: %v", err)
 		message(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if f.failed(w, r) {
 		return
 	}
 	var body map[string]any
