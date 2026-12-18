@@ -42,7 +42,10 @@ type fake struct {
 	// runName is the title a dispatched replay run gets: the workflow's run-name.
 	runName    func(inputs map[string]any) string
 	firstTitle string
-	srv        *httptest.Server
+	// fail, when set, answers a request before the fake serves it: a status above 0 is sent
+	// as an error, -1 drops the connection, and 0 lets the fake serve the request.
+	fail func(r *http.Request) int
+	srv  *httptest.Server
 }
 
 func template(t *testing.T, file, list string) map[string]any {
@@ -160,6 +163,20 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.requests = append(f.requests, req)
+	if f.fail != nil {
+		switch status := f.fail(r); {
+		case status > 0:
+			http.Error(w, `{"message":"injected"}`, status)
+			return
+		case status < 0:
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			conn.Close()
+			return
+		}
+	}
 	rest, ok := strings.CutPrefix(r.URL.Path, repoPath+"/actions/")
 	if !ok {
 		http.NotFound(w, r)

@@ -215,7 +215,9 @@ func (a *Actions) Runs(ctx context.Context, head string) (ci.Runs, error) {
 // job carries the attempt it last ran in, which is where its report was written.
 func (a *Actions) failedJobs(ctx context.Context, run workflowRun) ([]ci.Job, error) {
 	var failed []ci.Job
-	endpoint := fmt.Sprintf("/actions/runs/%d/jobs?filter=latest&per_page=100", run.ID)
+	// GitHub stops building a page of a large run's jobs after about 10 s and answers 502.
+	// 100 jobs took longer than that, 50 took 7 s and 30 took 5 s.
+	endpoint := fmt.Sprintf("/actions/runs/%d/jobs?filter=latest&per_page=30", run.ID)
 	err := a.api.pages(ctx, endpoint, func(raw json.RawMessage) (bool, error) {
 		var page struct {
 			Jobs []workflowJob `json:"jobs"`

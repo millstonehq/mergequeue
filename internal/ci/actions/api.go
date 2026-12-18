@@ -20,11 +20,17 @@ type APIError struct {
 
 func (e *APIError) Error() string { return fmt.Sprintf("GitHub HTTP %d: %s", e.Status, e.Message) }
 
+// readAttempts bounds how often send issues one GET. GitHub answers some reads with a 5xx
+// that the same request survives moments later; three attempts with 1 s and 2 s pauses add
+// at most 3 s of waiting to a tick's 50 s of reads.
+const readAttempts = 3
+
 type client struct {
-	root  *url.URL // API root, e.g. https://api.github.com
-	repo  string   // /repos/<owner>/<name>
-	token string
-	http  *http.Client
+	root    *url.URL // API root, e.g. https://api.github.com
+	repo    string   // /repos/<owner>/<name>
+	token   string
+	http    *http.Client
+	backoff time.Duration // the pause before the second attempt; it grows linearly after
 }
 
 func newClient(baseURL, repository, token string, hc *http.Client) (*client, error) {
@@ -42,7 +48,7 @@ func newClient(baseURL, repository, token string, hc *http.Client) (*client, err
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &client{root: root, repo: "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), token: token, http: hc}, nil
+	return &client{root: root, repo: "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), token: token, http: hc, backoff: time.Second}, nil
 }
 
 // do sends a repository-relative request. output is decoded from a 2xx body when non-nil.
@@ -88,26 +94,45 @@ func (c *client) pages(ctx context.Context, path string, visit func(json.RawMess
 }
 
 func (c *client) send(ctx context.Context, method, target string, input, output any) (int, string, error) {
-	var body io.Reader
+	var payload []byte
 	if input != nil {
-		payload, err := json.Marshal(input)
+		var err error
+		if payload, err = json.Marshal(input); err != nil {
+			return 0, "", err
+		}
+	}
+	for attempt := 1; ; attempt++ {
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, target, body)
 		if err != nil {
 			return 0, "", err
 		}
-		body = bytes.NewReader(payload)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		status, links, err := c.exchange(req, output)
+		// Status 0 is a transport error. Only a GET is sent again: a write may have taken
+		// effect before the error, and the next tick decides it again from what it reads.
+		transient := status == 0 || status >= 500
+		if err == nil || !transient || method != http.MethodGet || attempt == readAttempts || ctx.Err() != nil {
+			return status, links, err
+		}
+		if pause(ctx, c.backoff*time.Duration(attempt)) != nil {
+			return status, links, err
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target, body)
-	if err != nil {
-		return 0, "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
+}
+
+// exchange sends req once. Its status is 0 only when no response arrived.
+func (c *client) exchange(req *http.Request, output any) (int, string, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -119,9 +144,20 @@ func (c *client) send(ctx context.Context, method, target string, input, output 
 	}
 	if output != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(output); err != nil && err != io.EOF {
-			return resp.StatusCode, "", fmt.Errorf("decoding %s %s: %w", method, req.URL.Path, err)
+			return resp.StatusCode, "", fmt.Errorf("decoding %s %s: %w", req.Method, req.URL.Path, err)
 		}
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, strings.Join(resp.Header.Values("Link"), ","), nil
+}
+
+func pause(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
