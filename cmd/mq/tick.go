@@ -25,10 +25,11 @@ func runTicks(ctx context.Context, args []string, stderr io.Writer, q ticker, re
 	flags.SetOutput(io.Discard)
 	loop := flags.Bool("loop", false, "tick until the queue is idle")
 	timeout := flags.Duration("job-timeout", 12*time.Minute, "the tick workflow's job timeout")
+	started := flags.Int64("job-started", 0, "unix seconds when the tick job started; default: when mq started")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *timeout <= 2*time.Minute {
-		return errors.New("usage: mq tick [--loop [--job-timeout duration > 2m]]")
+		return errors.New("usage: mq tick [--loop [--job-timeout duration > 2m] [--job-started unix-seconds]]")
 	}
-	handoff := now().Add(*timeout - 2*time.Minute)
+	handoff := handoffDeadline(now(), *started, *timeout)
 	for {
 		tickCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 		res, err := q.Tick(tickCtx, now().UTC())
@@ -51,6 +52,16 @@ func runTicks(ctx context.Context, args []string, stderr io.Writer, q ticker, re
 			return err
 		}
 	}
+}
+
+// handoffDeadline is two minutes before the job timeout, counted from the job's start when
+// --job-started gives it, so the steps before mq (checkout, install) count toward the timeout.
+func handoffDeadline(now time.Time, jobStarted int64, timeout time.Duration) time.Time {
+	start := now
+	if jobStarted > 0 {
+		start = time.Unix(jobStarted, 0)
+	}
+	return start.Add(timeout - 2*time.Minute)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

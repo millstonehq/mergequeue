@@ -362,7 +362,35 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
 2. Create a GitHub App that can write contents and workflows. Add a ruleset so that only the
    App can update main and `mq/*` branches.
 3. Add a tick workflow that runs `mq tick --loop`, one at a time (a concurrency group with
-   `cancel-in-progress: false`).
+   `cancel-in-progress: false`). Give it a `schedule` trigger beside its other triggers. The
+   schedule restarts the loop when a tick job is lost before it starts the next one. Record the
+   job's start in its first step and pass it to `--job-started`, so the time spent in checkout
+   counts toward the handoff.
+
+   ```yaml
+   on:
+     push:
+       branches: [main]
+     workflow_dispatch:
+     schedule:
+       - cron: '*/10 * * * *'
+
+   jobs:
+     tick:
+       concurrency:
+         group: mq-tick
+         cancel-in-progress: false
+       runs-on: ubuntu-latest
+       timeout-minutes: 12
+       steps:
+         - run: echo "TICK_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+         - uses: actions/checkout@v4
+         - run: mq tick --loop --job-timeout 12m --job-started "$TICK_STARTED"
+           env:
+             MQ_FORGE_TOKEN: ${{ github.token }}
+             MQ_PUSH_TOKEN: ${{ secrets.MQ_PUSH_TOKEN }}
+   ```
+
    - Put an App token in `MQ_PUSH_TOKEN`. Pushes made with the workflow's own token do not
      start other workflows, so the batch would never be tested.
    - `MQ_FORGE_TOKEN` can be the workflow's own token, with write access to actions, issues,

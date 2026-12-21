@@ -33,7 +33,8 @@ var version = "dev"
 
 const usage = `usage: mq <command>
 
-  tick [--loop [--job-timeout 12m]]   read the forge and queue state, take one action;
+  tick [--loop [--job-timeout 12m] [--job-started unix-seconds]]
+                                      read the forge and queue state, take one action;
                                       with --loop, until the queue is idle
   report --start --job name --rerun command
   report --job name --whole command [--junit glob [--rerun command] [--test-id convention]]

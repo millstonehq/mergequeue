@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,5 +50,24 @@ func TestLoopHandsOffBeforeTheJobTimeout(t *testing.T) {
 	calls, dispatched, err := loopWith(t, s, "12m")
 	if err != nil || !dispatched || calls < 9 || calls > 10 {
 		t.Fatalf("calls %d dispatched %v err %v", calls, dispatched, err)
+	}
+}
+
+func TestHandoffCountsFromTheJobStart(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 4, 0, 0, time.UTC)
+	started := now.Add(-4 * time.Minute)
+	if got, want := handoffDeadline(now, started.Unix(), 12*time.Minute), now.Add(6*time.Minute); !got.Equal(want) {
+		t.Fatalf("handoff %v, want %v", got, want)
+	}
+	clock := now
+	var dispatchedAt time.Time
+	s := &script{results: []tick.Result{{Phase: "testing"}}, errs: []error{nil}}
+	err := runTicks(context.Background(),
+		[]string{"--loop", "--job-timeout", "12m", "--job-started", strconv.FormatInt(started.Unix(), 10)}, io.Discard, s,
+		func(context.Context) error { dispatchedAt = clock; return nil },
+		func() time.Time { return clock },
+		func(_ context.Context, d time.Duration) error { clock = clock.Add(d); return nil })
+	if err != nil || !dispatchedAt.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("dispatched at %v err %v", dispatchedAt, err)
 	}
 }
