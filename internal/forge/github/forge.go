@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	gh "github.com/google/go-github/v93/github"
@@ -33,6 +34,9 @@ type Forge struct {
 	push        *gh.Client // push token
 	owner, repo string
 	cfg         ForgeConfig
+	// pullsPerQuery is the last page size of pull requests GitHub answered; 0 until one is
+	// read. Changes starts there instead of at pullsPerPage.
+	pullsPerQuery atomic.Int64
 }
 
 var _ forge.Forge = (*Forge)(nil)

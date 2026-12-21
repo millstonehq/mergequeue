@@ -18,7 +18,8 @@ import (
 // Page sizes. They set only how much one request asks for: every connection is followed by
 // its cursor until it is complete. GitHub prices a query by the most nodes it could return
 // and refuses one that would use too many resources, at a threshold it does not publish, so
-// a refused page of pull requests is read again at half the size, down to one. On a client
+// a refused page of pull requests is read again at half the size, down to one, and later
+// reads by the same Forge start at the last size that was answered. On a client
 // repository a queued head carried at most 7 check suites, each with at most 1 run of a
 // required name, and a pull request up to 79 label events.
 const (
@@ -221,7 +222,11 @@ func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	q := f.changesQuery()
 	var changes []forge.Change
-	for size := pullsPerPage; ; {
+	size := pullsPerPage
+	if n := f.pullsPerQuery.Load(); n > 0 {
+		size = int(n)
+	}
+	for {
 		q.Variables["first"] = size
 		var data struct {
 			Repository struct{ PullRequests *pullPage }
@@ -239,6 +244,7 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 		if page == nil {
 			return nil, fmt.Errorf("GitHub GraphQL: missing pull requests")
 		}
+		f.pullsPerQuery.Store(int64(size))
 		for i := range page.Nodes {
 			pr := &page.Nodes[i]
 			change := forge.Change{Change: machine.Change{ID: pr.Number, Head: pr.HeadRefOid}}

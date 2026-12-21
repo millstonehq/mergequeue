@@ -2,6 +2,7 @@ package github
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -156,6 +157,54 @@ func TestChangesHalvesARefusedPage(t *testing.T) {
 	}
 	if fmt.Sprint(sizes) != "[50 25 12 6 6 6 6 6 6 6 6 6]" {
 		t.Fatalf("page sizes %v", sizes)
+	}
+}
+
+// A Forge reads its next list of pull requests at the last page size GitHub answered.
+func TestChangesStartsAtTheSizeThatWorked(t *testing.T) {
+	n := pullsPerPage + 3
+	fake := queuedPulls(t, n)
+	fake.refuseAbove = 7
+	f := fake.forge(t)
+	if _, err := f.Changes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fake.requests = nil
+	changes, err := f.Changes(t.Context())
+	if err != nil || len(changes) != n {
+		t.Fatalf("got %d changes, %v", len(changes), err)
+	}
+	var sizes []any
+	for _, r := range fake.requests {
+		sizes = append(sizes, r.Body["variables"].(map[string]any)["first"])
+	}
+	if fmt.Sprint(sizes) != "[6 6 6 6 6 6 6 6 6]" {
+		t.Fatalf("page sizes %v", sizes)
+	}
+}
+
+// A list that fails after its first page is an error, never the pull requests read so far:
+// a pull request left out would look unlabelled.
+func TestChangesFailingPartwayIsAnError(t *testing.T) {
+	for name, status := range map[string]int{"forbidden": http.StatusForbidden, "refused at every size": http.StatusBadGateway} {
+		t.Run(name, func(t *testing.T) {
+			fake := queuedPulls(t, pullsPerPage+3)
+			var served bool
+			fake.fail = func(r *http.Request) int {
+				if !isGraphQL(r) || !served {
+					served = true
+					return 0
+				}
+				return status
+			}
+			changes, err := fake.forge(t).Changes(t.Context())
+			if err == nil || changes != nil {
+				t.Fatalf("got %d changes, %v; want an error and none", len(changes), err)
+			}
+			if len(fake.requests) != 1 {
+				t.Fatalf("served %d queries; want 1", len(fake.requests))
+			}
+		})
 	}
 }
 
