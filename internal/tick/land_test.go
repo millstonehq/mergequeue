@@ -38,7 +38,7 @@ func TestAPILanding(t *testing.T) {
 			head := "m0+1+2"
 			if tc.refused {
 				q.Config.MaxBatch = 3
-				h.changes = append(h.changes, machine.Change{ID: 3, Head: "c", LabeledAt: t0, Ready: true})
+				h.changes = append(h.changes, machine.Change{ID: 3, Head: "c", LabeledAt: t0, Readiness: machine.Readiness{State: machine.Ready}})
 				head += "+3"
 			}
 			q.Ignore, _ = ignore.New([]string{"pins/**"})

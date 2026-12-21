@@ -13,7 +13,7 @@ import (
 	sdk "gitlab.com/gitlab-org/api/client-go"
 )
 
-// statusName is the commit status the queue sets on every labeled merge request's head.
+// statusName is the commit status the queue sets on a merge request's head.
 const statusName = "merge queue"
 
 var gitlabState = map[forge.StatusState]string{

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -15,22 +14,12 @@ import (
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
-// Page sizes. They set only how much one request asks for: every connection is followed by
-// its cursor until it is complete. GitHub prices a query by the most nodes it could return
-// and refuses one that would use too many resources, at a threshold it does not publish, so
-// a refused page of pull requests is read again at half the size, down to one, and later
-// reads by the same Forge start at the last size that was answered. On a client
-// repository a queued head carried at most 7 check suites, each with at most 1 run of a
-// required name, and a pull request up to 79 label events.
 const (
-	pullsPerPage    = 50
+	pullsPerPage    = 100
 	suitesPerHead   = 20
-	runsPerName     = 2
+	runsPerName     = 10
 	labelEventsSeen = 25
 )
-
-// errRefused marks a request GitHub refused or timed out on; a smaller page may succeed.
-var errRefused = errors.New("GitHub GraphQL refused the request")
 
 func graphqlURL(base string) string {
 	base = strings.TrimRight(base, "/")
@@ -48,7 +37,7 @@ type changesQuery struct {
 const labelEventNodes = `nodes { ... on LabeledEvent { createdAt label { name } } }`
 
 const runFields = `pageInfo { hasNextPage endCursor }
-                  nodes { databaseId name status conclusion }`
+                  nodes { databaseId name status conclusion completedAt startedAt }`
 
 // checkQueries returns the variables naming each required check and the matching
 // parameter declarations and suite selection, one alias r<i> per name. Names travel as
@@ -59,7 +48,7 @@ func (f *Forge) checkQueries(vars map[string]any, suitesArgs string) (params, su
 		vars[fmt.Sprintf("n%d", i)] = name
 		fmt.Fprintf(&p, ", $n%d: String!", i)
 		fmt.Fprintf(&runs, `
-                r%d: checkRuns(first: %d, filterBy: {checkName: $n%d}) {
+                r%d: checkRuns(first: %d, filterBy: {checkType: ALL, checkName: $n%d}) {
                   %s
                 }`, i, runsPerName, i, runFields)
 	}
@@ -76,8 +65,7 @@ func (f *Forge) checkQueries(vars map[string]any, suitesArgs string) (params, su
 
 func (f *Forge) changesQuery() changesQuery {
 	vars := map[string]any{"owner": f.owner, "repo": f.repo, "base": f.cfg.BaseBranch, "label": f.cfg.Label, "first": pullsPerPage}
-	params, suites := f.checkQueries(vars, fmt.Sprintf("first: %d", suitesPerHead))
-	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $first: Int!, $after: String` + params + `) {
+	return changesQuery{Variables: vars, Query: `query Changes($owner: String!, $repo: String!, $base: String!, $label: String!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(first: $first, after: $after, states: [OPEN], baseRefName: $base,
                  labels: [$label], orderBy: {field: CREATED_AT, direction: DESC}) {
@@ -91,7 +79,7 @@ func (f *Forge) changesQuery() changesQuery {
         commits(last: 1) {
           nodes { commit {
             oid
-            status { contexts { context state description targetUrl } }` + suites + `
+            status { contexts { context state description targetUrl } }
           } }
         }
       }
@@ -181,10 +169,10 @@ type runPage struct {
 type checkRun struct {
 	DatabaseID               int64
 	Name, Status, Conclusion string
+	CompletedAt, StartedAt   time.Time
 }
 
-// graphql sends one query and decodes its data into out. GraphQL errors and gateway
-// timeouts are errRefused.
+// graphql sends one query and decodes its data into out.
 func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 	body, err := json.Marshal(q)
 	if err != nil {
@@ -200,9 +188,6 @@ func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-		return fmt.Errorf("%w: %s", errRefused, resp.Status)
-	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GitHub GraphQL: %s", resp.Status)
 	}
@@ -214,7 +199,7 @@ func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 		return err
 	}
 	if len(result.Errors) > 0 {
-		return fmt.Errorf("%w: %s", errRefused, result.Errors[0].Message)
+		return fmt.Errorf("GitHub GraphQL: %s", result.Errors[0].Message)
 	}
 	return json.Unmarshal(result.Data, out)
 }
@@ -222,21 +207,11 @@ func (f *Forge) graphql(ctx context.Context, q changesQuery, out any) error {
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	q := f.changesQuery()
 	var changes []forge.Change
-	size := pullsPerPage
-	if n := f.pullsPerQuery.Load(); n > 0 {
-		size = int(n)
-	}
 	for {
-		q.Variables["first"] = size
 		var data struct {
 			Repository struct{ PullRequests *pullPage }
 		}
 		err := f.graphql(ctx, q, &data)
-		if errors.Is(err, errRefused) && size > 1 {
-			log.Printf("mq: reading %d pull requests per query: %v; trying %d", size, err, size/2)
-			size /= 2
-			continue
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -244,16 +219,18 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 		if page == nil {
 			return nil, fmt.Errorf("GitHub GraphQL: missing pull requests")
 		}
-		f.pullsPerQuery.Store(int64(size))
 		for i := range page.Nodes {
 			pr := &page.Nodes[i]
 			change := forge.Change{Change: machine.Change{ID: pr.Number, Head: pr.HeadRefOid}}
-			err := f.complete(ctx, pr)
-			if err == nil {
-				err = pr.readiness(&change, f.cfg)
+			if err := f.labelTime(ctx, pr, &change); err != nil {
+				log.Printf("mq: PR #%d: %v", change.ID, err)
 			}
-			if err != nil {
-				log.Printf("mq: PR #%d is not ready: %v", change.ID, err)
+			if nodes := pr.Commits.Nodes; len(nodes) == 1 && nodes[0].Commit.Oid == change.Head {
+				for _, s := range nodes[0].Commit.Status.Contexts {
+					if s.Context == statusContext {
+						change.QueueStatus = forge.Status{State: forge.StatusState(strings.ToLower(s.State)), Description: s.Description, URL: s.TargetURL}
+					}
+				}
 			}
 			changes = append(changes, change)
 		}
@@ -268,10 +245,7 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	}
 }
 
-// complete reads, for one pull request, every page the batch query left unread: older label
-// events until one for the queue label appears, the rest of its head's check suites, and the
-// rest of each suite's runs of each required name.
-func (f *Forge) complete(ctx context.Context, pr *queuedPull) error {
+func (f *Forge) labelTime(ctx context.Context, pr *queuedPull, change *forge.Change) error {
 	events := &pr.TimelineItems
 	for events.PageInfo.HasPreviousPage && !hasEvent(events, f.cfg.Label) {
 		before := events.PageInfo.StartCursor
@@ -302,39 +276,64 @@ func (f *Forge) complete(ctx context.Context, pr *queuedPull) error {
 		events.PageInfo = older.PageInfo
 	}
 
-	if len(pr.Commits.Nodes) != 1 || pr.Commits.Nodes[0].Commit.CheckSuites == nil {
-		return nil // readiness reports what is missing
+	for _, event := range events.Nodes {
+		if event.Label.Name == f.cfg.Label && event.CreatedAt.After(change.LabeledAt) {
+			change.LabeledAt = event.CreatedAt
+		}
 	}
-	head := &pr.Commits.Nodes[0].Commit
+	if change.LabeledAt.IsZero() {
+		return fmt.Errorf("no labeled event for %q", f.cfg.Label)
+	}
+	return nil
+}
+
+func (f *Forge) readHead(ctx context.Context, oid, after string) (headCommit, error) {
+	vars := map[string]any{"owner": f.owner, "repo": f.repo, "head": oid}
+	if after != "" {
+		vars["after"] = after
+	}
+	params, suites := f.checkQueries(vars, fmt.Sprintf("first: %d, after: $after", suitesPerHead))
+	q := changesQuery{Variables: vars, Query: `query Readiness($owner: String!, $repo: String!, $head: GitObjectID!, $after: String` + params + `) {
+ repository(owner: $owner, name: $repo) {
+ object(oid: $head) { ... on Commit { oid status { contexts { context state } }` + suites + ` } }
+ }
+ }`}
+	var data struct{ Repository struct{ Object headCommit } }
+	if err := f.graphql(ctx, q, &data); err != nil {
+		return headCommit{}, err
+	}
+	head := data.Repository.Object
+	if head.Oid != oid || head.CheckSuites == nil {
+		return headCommit{}, fmt.Errorf("missing commit or check suites for %s", oid)
+	}
+	return head, nil
+}
+
+func (f *Forge) Readiness(ctx context.Context, member machine.Member) (forge.Checks, error) {
+	if len(f.cfg.RequiredChecks) == 0 {
+		return forge.Checks{Result: machine.Readiness{State: machine.Ready}}, nil
+	}
+	head, err := f.readHead(ctx, member.Head, "")
+	if err != nil {
+		return forge.Checks{}, err
+	}
+	if err := f.completeChecks(ctx, &head); err != nil {
+		return forge.Checks{}, err
+	}
+	return head.readiness(f.cfg.RequiredChecks)
+}
+
+func (f *Forge) completeChecks(ctx context.Context, head *headCommit) error {
 	for head.CheckSuites.PageInfo.HasNextPage {
 		after := head.CheckSuites.PageInfo.EndCursor
-		vars := map[string]any{"owner": f.owner, "repo": f.repo, "number": pr.Number, "after": after}
-		params, suites := f.checkQueries(vars, fmt.Sprintf("first: %d, after: $after", suitesPerHead))
-		q := changesQuery{Variables: vars, Query: `query CheckSuites($owner: String!, $repo: String!, $number: Int!, $after: String!` + params + `) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      commits(last: 1) {
-        nodes { commit { oid` + suites + `
-        } }
-      }
-    }
-  }
-}`}
-		var data struct {
-			Repository struct {
-				PullRequest struct {
-					Commits struct{ Nodes []struct{ Commit headCommit } }
-				}
-			}
+		if after == "" {
+			return fmt.Errorf("missing check suite cursor")
 		}
-		if err := f.graphql(ctx, q, &data); err != nil {
+		page, err := f.readHead(ctx, head.Oid, after)
+		if err != nil {
 			return err
 		}
-		nodes := data.Repository.PullRequest.Commits.Nodes
-		if len(nodes) != 1 || nodes[0].Commit.Oid != head.Oid || nodes[0].Commit.CheckSuites == nil {
-			return fmt.Errorf("the head moved while its check suites were read")
-		}
-		more := nodes[0].Commit.CheckSuites
+		more := page.CheckSuites
 		if more.PageInfo.HasNextPage && (more.PageInfo.EndCursor == "" || more.PageInfo.EndCursor == after) {
 			return fmt.Errorf("missing or repeated check suite cursor")
 		}
@@ -351,7 +350,7 @@ func (f *Forge) complete(ctx context.Context, pr *queuedPull) error {
 					Query: `query CheckRuns($id: ID!, $name: String!, $after: String!) {
   node(id: $id) {
     ... on CheckSuite {
-      checkRuns(first: ` + fmt.Sprint(runsPerName) + `, after: $after, filterBy: {checkName: $name}) {
+      checkRuns(first: ` + fmt.Sprint(runsPerName) + `, after: $after, filterBy: {checkType: ALL, checkName: $name}) {
         ` + runFields + `
       }
     }
@@ -385,93 +384,56 @@ func hasEvent(events *labelEvents, label string) bool {
 	return false
 }
 
-func (pr queuedPull) readiness(change *forge.Change, cfg ForgeConfig) error {
-	// complete read back from the newest event until one for the label appeared, so the
-	// newest one for the label among the events read is its label time.
-	for _, event := range pr.TimelineItems.Nodes {
-		if event.Label.Name == cfg.Label && event.CreatedAt.After(change.LabeledAt) {
-			change.LabeledAt = event.CreatedAt
-		}
-	}
-	if change.LabeledAt.IsZero() {
-		return fmt.Errorf("no labeled event for %q", cfg.Label)
-	}
-	if len(pr.Commits.Nodes) != 1 || pr.HeadRefOid == "" || pr.Commits.Nodes[0].Commit.Oid != pr.HeadRefOid {
-		return fmt.Errorf("missing or mismatched head commit")
-	}
-	head := pr.Commits.Nodes[0].Commit
-	newest, err := head.newestRuns(cfg.RequiredChecks)
-	if err != nil {
-		return err
-	}
+func (head headCommit) readiness(required []string) (forge.Checks, error) {
 	statuses := map[string]string{}
 	for _, s := range head.Status.Contexts {
-		state := strings.ToLower(s.State)
-		statuses[s.Context] = state
-		if s.Context == statusContext {
-			change.QueueStatus = forge.Status{State: forge.StatusState(state), Description: s.Description, URL: s.TargetURL}
-		}
+		statuses[s.Context] = s.State
 	}
-	// A name reported by both sources must pass in both. Prefer the run's
-	// conclusion when both failed, and report failures in configuration order.
-	change.Ready = true
-	for _, name := range cfg.RequiredChecks {
-		run, hasRun := newest[name]
-		state, hasStatus := statuses[name]
-		failure := ""
-		if !hasRun && !hasStatus {
-			change.Ready = false
-		}
-		if hasRun && (run.Status != "COMPLETED" || (run.Conclusion != "SUCCESS" && run.Conclusion != "SKIPPED")) {
-			change.Ready = false
-			if run.Status == "COMPLETED" {
-				failure = strings.ToLower(run.Conclusion)
-			}
-		}
-		if hasStatus && state != "success" {
-			change.Ready = false
-			if failure == "" && (state == "failure" || state == "error") {
-				failure = state
-			}
-		}
-		if failure != "" && change.FailedCheck == "" {
-			change.FailedCheck = truncate(name, 138-len(failure)) + ": " + failure
-		}
-	}
-	return nil
-}
-
-// A truncated connection could hide a newer failure, even if a passing
-// run or commit status is visible.
-func (head headCommit) newestRuns(required []string) (map[string]checkRun, error) {
-	newest := map[string]checkRun{}
-	if len(required) == 0 {
-		return newest, nil
-	}
-	if head.CheckSuites == nil {
-		return nil, fmt.Errorf("missing check suites")
-	}
-	if head.CheckSuites.PageInfo.HasNextPage {
-		return nil, fmt.Errorf("truncated check suites")
-	}
-	for _, suite := range head.CheckSuites.Nodes {
-		for i, name := range required {
+	checks := forge.Checks{Result: machine.Readiness{State: machine.Ready}}
+	for i, name := range required {
+		var newest, last checkRun
+		for _, suite := range head.CheckSuites.Nodes {
 			runs := suite.Runs[fmt.Sprintf("r%d", i)]
 			if runs == nil {
-				return nil, fmt.Errorf("missing check runs for %q", name)
-			}
-			if runs.PageInfo.HasNextPage {
-				return nil, fmt.Errorf("truncated check runs for %q", name)
+				return forge.Checks{}, fmt.Errorf("missing check runs for %q", name)
 			}
 			for _, run := range runs.Nodes {
-				if run.DatabaseID == 0 {
-					return nil, fmt.Errorf("missing check run ID for %q", name)
+				if run.DatabaseID == 0 || run.Name != name || run.Status == "" || (run.Status == "COMPLETED" && run.Conclusion == "") {
+					return forge.Checks{}, fmt.Errorf("invalid check run for %q", name)
 				}
-				if run.Name == name && run.DatabaseID > newest[name].DatabaseID {
-					newest[name] = run
+				if run.DatabaseID > last.DatabaseID {
+					last = run
+				}
+				switch run.Conclusion {
+				case "SKIPPED", "CANCELLED", "STALE":
+					continue
+				}
+				if run.DatabaseID > newest.DatabaseID {
+					newest = run
 				}
 			}
 		}
+		status := statuses[name]
+		failure := ""
+		switch {
+		case newest.Status == "COMPLETED" && newest.Conclusion != "SUCCESS":
+			failure = newest.Conclusion
+		case status == "FAILURE" || status == "ERROR":
+			failure = status
+		case newest.DatabaseID != 0 && newest.Status != "COMPLETED", status != "" && status != "SUCCESS":
+			checks.Result.State = machine.Pending
+		case newest.DatabaseID == 0 && status == "":
+			// CheckRun exposes startedAt but no creation timestamp.
+			at := last.CompletedAt
+			if at.IsZero() {
+				at = last.StartedAt
+			}
+			checks.Missing = append(checks.Missing, forge.MissingCheck{Name: name, LastChange: at})
+		}
+		if failure != "" {
+			checks.Result = machine.Readiness{State: machine.Red, Reason: fmt.Sprintf("required check %s concluded %s", name, failure)}
+			return checks, nil
+		}
 	}
-	return newest, nil
+	return checks, nil
 }

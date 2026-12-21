@@ -11,7 +11,7 @@ import (
 func TestForgeHasNoMergeCall(t *testing.T) {
 	want := []string{
 		"BuildBatch", "BuildCandidate", "Changes", "Close", "Comment", "Contains", "DeleteBranches", "FastForward", "Main",
-		"ReadRecord", "RemoveLabel", "SetStatus", "Tree", "UpsertIssue", "WriteRecord",
+		"ReadRecord", "Readiness", "RemoveLabel", "SetStatus", "Tree", "UpsertIssue", "WriteRecord",
 	}
 	typ := reflect.TypeFor[Forge]()
 	var got []string

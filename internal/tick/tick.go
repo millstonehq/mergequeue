@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/ci"
@@ -324,6 +325,13 @@ func (q Queue) readInputs(ctx context.Context, rec machine.Record, obs *machine.
 	for _, change := range changes {
 		obs.Changes = append(obs.Changes, change.Change)
 	}
+	if rec.Phase == machine.Idle {
+		results := q.readReadiness(ctx, machine.Candidates(rec, *obs), obs.Now, note)
+		for i, c := range changes {
+			changes[i].Readiness = results[c.ID]
+			obs.Changes[i].Readiness = results[c.ID]
+		}
+	}
 	// A main that moved on top of the head being published means the fast-forward landed.
 	// Not knowing must not read as "main moved": that would batch the published PRs again.
 	pubBase, pubHead := rec.Base, rec.Head
@@ -435,4 +443,41 @@ func equal(a, b machine.Record) bool {
 	ea, _ := encode(a, "")
 	eb, _ := encode(b, "")
 	return slices.Equal(ea, eb)
+}
+
+const readinessLimit = 20
+
+// Each wave fits the remaining batch slots, even if every read succeeds.
+// Consume the results in queue order so latency cannot affect admission.
+func (q Queue) readReadiness(ctx context.Context, queue []machine.Change, now time.Time, note func(string, error)) map[int]machine.Readiness {
+	results := make(map[int]machine.Readiness)
+	queue = queue[:min(len(queue), readinessLimit)]
+	remaining := q.Config.MaxBatch
+	for remaining > 0 && len(queue) > 0 {
+		wave := queue[:min(8, remaining, len(queue))]
+		queue = queue[len(wave):]
+		var wg sync.WaitGroup
+		errs := make([]error, len(wave))
+		for i, c := range wave {
+			wg.Go(func() {
+				checks, err := q.Forge.Readiness(ctx, machine.Member{ID: c.ID, Head: c.Head})
+				errs[i] = err
+				if err == nil {
+					wave[i].Readiness = checks.At(c.LabeledAt, now, q.Config.ReadyWithin)
+				}
+			})
+		}
+		wg.Wait()
+		for i, c := range wave {
+			if errs[i] != nil {
+				note(fmt.Sprintf("read readiness #%d", c.ID), errs[i])
+				continue
+			}
+			results[c.ID] = c.Readiness
+			if c.Readiness.State == machine.Ready {
+				remaining--
+			}
+		}
+	}
+	return results
 }

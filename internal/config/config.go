@@ -25,6 +25,7 @@ type Config struct {
 	Land        string            `toml:"land"`
 	MergeMethod forge.MergeMethod `toml:"merge_method"`
 	Admission   struct {
+		ReadyWithin    string   `toml:"ready_within"`
 		RequiredChecks []string `toml:"required_checks"`
 		// MinApprovals is how many approvers other than the author a GitLab merge request
 		// needs besides GitLab's own approval rules. Absent means 1; 0 leaves approval to
@@ -125,6 +126,7 @@ func (c *Config) validate() error {
 		value string
 		into  *time.Duration
 	}{
+		{"admission.ready_within", c.Admission.ReadyWithin, &c.Machine.ReadyWithin},
 		{"ci.start_limit", c.CI.StartLimit, &c.Machine.StartLimit},
 		{"ci.batch_timeout", c.CI.BatchTimeout, &c.Machine.BatchTimeout},
 		{"ci.replay_limit", c.CI.ReplayLimit, &c.Machine.ReplayLimit},

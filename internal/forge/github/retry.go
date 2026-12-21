@@ -82,8 +82,7 @@ func transient(req *http.Request, resp *http.Response, err error) bool {
 	if resp.StatusCode < 500 {
 		return false
 	}
-	// GraphQL answers 502 and 504 when a query runs too long. Changes reads that page
-	// again at half the size; the same query would most likely run too long again.
+	// GraphQL answers 502 and 504 when a query runs too long. Do not repeat the same expensive query.
 	return req.Method == http.MethodGet || (resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusGatewayTimeout)
 }
 

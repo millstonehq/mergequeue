@@ -39,10 +39,23 @@ type Member struct {
 // Exclusion keeps a PR out of batches until its head changes, its label is added again,
 // or it leaves the labeled set (merged, closed or unlabeled). A changed head is then
 // excluded by admit unless the label was added again.
+//
+// LabeledAt is the PR's label time as read when it was excluded; a later label time is a
+// relabel. It is zero when no label time was read then (the read failed or returned none)
+// and in records written before the field existed; those compare a label time with At.
 type Exclusion struct {
-	Head   string    `json:"head"`
-	At     time.Time `json:"at"`
-	Reason string    `json:"reason"`
+	Head      string    `json:"head"`
+	At        time.Time `json:"at"`
+	Reason    string    `json:"reason"`
+	LabeledAt time.Time `json:"labeled_at,omitzero"`
+}
+
+// Since is the time a later label time must pass to count as a relabel.
+func (ex Exclusion) Since() time.Time {
+	if ex.LabeledAt.IsZero() {
+		return ex.At
+	}
+	return ex.LabeledAt
 }
 
 // Admission is the head a PR had when the queue first saw its current label. The label marks
@@ -94,8 +107,22 @@ type Change struct {
 	ID        int
 	Head      string
 	LabeledAt time.Time
-	Ready     bool // its own required checks passed on Head
+	Readiness Readiness
 }
+
+type Readiness struct {
+	State  CheckState
+	Reason string
+}
+
+type CheckState int
+
+const (
+	Unread CheckState = iota
+	Ready
+	Pending
+	Red
+)
 
 type RunState string
 
@@ -194,6 +221,7 @@ type Effect struct {
 
 type Config struct {
 	MaxBatch     int
+	ReadyWithin  time.Duration
 	LandViaAPI   bool
 	StartLimit   time.Duration // Building, and Testing while no required run exists
 	BatchTimeout time.Duration // Testing
@@ -238,7 +266,17 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 
 	switch rec.Phase {
 	case Idle:
-		members := candidates(rec, obs, cfg)
+		var members []Member
+		for _, c := range eligible(rec, obs) {
+			switch c.Readiness.State {
+			case Red:
+				rec.Excluded[c.ID] = Exclusion{Head: c.Head, At: obs.Now, Reason: c.Readiness.Reason, LabeledAt: labeledAt(obs, c.ID)}
+			case Ready:
+				if len(members) < cfg.MaxBatch {
+					members = append(members, Member{ID: c.ID, Head: c.Head})
+				}
+			}
+		}
 		if len(members) == 0 {
 			return rec, Effect{}, "idle"
 		}
@@ -468,21 +506,31 @@ func exclude(rec *Record, obs Observation, reason string, idsToExclude ...int) {
 	}
 	for _, id := range idsToExclude {
 		for _, m := range rec.Members {
-			if m.ID == id && slices.ContainsFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == m.Head }) {
-				rec.Excluded[id] = Exclusion{Head: m.Head, At: obs.Now, Reason: reason}
+			i := slices.IndexFunc(obs.Changes, func(c Change) bool { return c.ID == id && c.Head == m.Head })
+			if m.ID == id && i >= 0 {
+				rec.Excluded[id] = Exclusion{Head: m.Head, At: obs.Now, Reason: reason, LabeledAt: obs.Changes[i].LabeledAt}
 			}
 		}
 	}
 }
 
-// prune lifts exclusions whose PR left the labeled set, moved its head or was relabeled.
+// prune lifts exclusions whose PR left the labeled set, moved its head or was relabeled after
+// it was excluded.
 func prune(rec *Record, obs Observation) {
 	for id, ex := range rec.Excluded {
 		i := slices.IndexFunc(obs.Changes, func(c Change) bool { return c.ID == id })
-		if i < 0 || obs.Changes[i].Head != ex.Head || obs.Changes[i].LabeledAt.After(ex.At) {
+		if i < 0 || obs.Changes[i].Head != ex.Head || obs.Changes[i].LabeledAt.After(ex.Since()) {
 			delete(rec.Excluded, id)
 		}
 	}
+}
+
+// labeledAt is the label time obs read for the change, zero when it read none.
+func labeledAt(obs Observation, id int) time.Time {
+	if i := slices.IndexFunc(obs.Changes, func(c Change) bool { return c.ID == id }); i >= 0 {
+		return obs.Changes[i].LabeledAt
+	}
+	return time.Time{}
 }
 
 // admit records the head of each newly labeled or relabeled PR, and excludes a PR whose head
@@ -501,29 +549,33 @@ func admit(rec *Record, obs Observation) {
 		}
 		admitted[c.ID] = a
 		if _, out := rec.Excluded[c.ID]; !out && a.Head != c.Head {
-			rec.Excluded[c.ID] = Exclusion{Head: c.Head, At: obs.Now, Reason: "pushed after it was labeled"}
+			rec.Excluded[c.ID] = Exclusion{Head: c.Head, At: obs.Now, Reason: "pushed after it was labeled", LabeledAt: c.LabeledAt}
 		}
 	}
 	rec.Admitted = admitted
 }
 
-func candidates(rec Record, obs Observation, cfg Config) []Member {
-	var ready []Change
+// Candidates previews the same admissions Step will make, including new labels.
+func Candidates(rec Record, obs Observation) []Change {
+	rec = clone(rec)
+	prune(&rec, obs)
+	admit(&rec, obs)
+	return eligible(rec, obs)
+}
+
+func eligible(rec Record, obs Observation) []Change {
+	var queue []Change
 	for _, c := range obs.Changes {
-		// A PR is batched only at the head the queue recorded for its label.
 		a, admitted := rec.Admitted[c.ID]
-		if _, out := rec.Excluded[c.ID]; c.Ready && !out && admitted && a.Head == c.Head {
-			ready = append(ready, c)
+		if _, out := rec.Excluded[c.ID]; !out && admitted && a.Head == c.Head {
+			c.LabeledAt = a.LabeledAt
+			queue = append(queue, c)
 		}
 	}
-	slices.SortFunc(ready, func(a, b Change) int {
+	slices.SortFunc(queue, func(a, b Change) int {
 		return cmp.Or(a.LabeledAt.Compare(b.LabeledAt), cmp.Compare(a.ID, b.ID))
 	})
-	var members []Member
-	for _, c := range ready[:min(len(ready), max(cfg.MaxBatch, 0))] {
-		members = append(members, Member{ID: c.ID, Head: c.Head})
-	}
-	return members
+	return queue
 }
 
 // isMember is the check every result that names a change must pass: a result that names

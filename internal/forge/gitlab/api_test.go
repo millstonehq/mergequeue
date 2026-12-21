@@ -14,7 +14,7 @@ import (
 
 	"github.com/millstonehq/mergequeue/internal/forge"
 	"github.com/millstonehq/mergequeue/internal/gitlabclient"
-	sdk "gitlab.com/gitlab-org/api/client-go"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
 var (
@@ -110,7 +110,7 @@ func TestAdmission(t *testing.T) {
 			if c.key != "" {
 				h.set(c.key, c.body)
 			}
-			changes, err := restForge(t, h).Changes(ctx)
+			changes, err := inspectChanges(restForge(t, h))
 			if err != nil || len(changes) != 1 || changes[0].Ready != c.ready {
 				t.Fatalf("%+v, %v", changes, err)
 			}
@@ -139,7 +139,7 @@ func TestMinApprovals(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := admissible(t)
 			h.set("GET /merge_requests/1/approvals", c.body)
-			changes, err := restForge(t, h, func(cfg *Config) { cfg.MinApprovals = &c.min }).Changes(ctx)
+			changes, err := inspectChanges(restForge(t, h, func(cfg *Config) { cfg.MinApprovals = &c.min }))
 			if err != nil || len(changes) != 1 || changes[0].Ready != c.ready {
 				t.Fatalf("%+v, %v", changes, err)
 			}
@@ -152,7 +152,7 @@ func TestMergedResultsPipeline(t *testing.T) {
 		h := admissible(t)
 		h.set("GET /merge_requests/1", readyMR(field("head_pipeline", object{"id": 9, "sha": merged, "ref": "refs/merge-requests/1/merge"})))
 		h.set("GET /repository/commits/"+merged, object{"parent_ids": list{strings.Repeat("c", 40), parent}})
-		changes, err := restForge(t, h).Changes(ctx)
+		changes, err := inspectChanges(restForge(t, h))
 		if err != nil || changes[0].Ready != ready {
 			t.Errorf("parent %s: %+v %v", parent[:4], changes, err)
 		}
@@ -163,7 +163,7 @@ func TestMergedResultsRef(t *testing.T) {
 	h := admissible(t)
 	h.set("GET /merge_requests/1", readyMR(field("head_pipeline", object{"id": 9, "sha": merged, "ref": "main"})))
 	h.set("GET /repository/commits/"+merged, object{"parent_ids": list{head}})
-	changes, err := restForge(t, h).Changes(ctx)
+	changes, err := inspectChanges(restForge(t, h))
 	if err != nil || changes[0].Ready {
 		t.Errorf("a pipeline of another ref counted: %+v %v", changes, err)
 	}
@@ -184,7 +184,7 @@ func TestBlockingMRs(t *testing.T) {
 	} {
 		h := admissible(t)
 		h.on("GET /merge_requests/1/blocks", c.reply)
-		changes, err := restForge(t, h, func(cfg *Config) { cfg.CheckBlockingMRs = c.check }).Changes(ctx)
+		changes, err := inspectChanges(restForge(t, h, func(cfg *Config) { cfg.CheckBlockingMRs = c.check }))
 		if err != nil || changes[0].Ready != c.ready {
 			t.Errorf("%s: %+v %v", name, changes, err)
 		}
@@ -199,7 +199,7 @@ func TestChangesPagesAndFailures(t *testing.T) {
 	h.set("GET /merge_requests?page=2", list{object{"iid": 2, "sha": head}})
 	h.on("GET /merge_requests/2/resource_label_events", reply{status: 500})
 	f := restForge(t, h)
-	changes, err := f.Changes(ctx)
+	changes, err := inspectChanges(f)
 	if err != nil || len(changes) != 2 || !changes[0].Ready || changes[1].Ready || changes[1].ID != 2 {
 		t.Fatalf("%+v, %v", changes, err)
 	}
@@ -283,7 +283,7 @@ func TestReporting(t *testing.T) {
 	if body := h.bodies["POST /statuses/"+head]; body["pipeline_id"] != json.Number("12") || body["ref"] != "refs/merge-requests/1/head" {
 		t.Errorf("merged head status %v", body)
 	}
-	if _, err := f.Changes(ctx); err != nil {
+	if _, err := inspectChanges(f); err != nil {
 		t.Fatal(err)
 	}
 	for i, wantErr := range []bool{false, true} {
@@ -409,12 +409,40 @@ func TestUnread(t *testing.T) {
 			h.set("GET /merge_requests/1/approvals", approvals(false, nil))
 		}
 		f := restForge(t, h)
-		changes, err := f.Changes(ctx)
-		a := f.inspect(ctx, &sdk.BasicMergeRequest{IID: 1, SHA: head}, map[string]sdk.Pipeline{})
+		changes, err := inspectChanges(f)
 		if err != nil || len(changes) != 1 || changes[0].ID != 1 || changes[0].Head != head ||
-			changes[0].Ready != c.ready || changes[0].Change != a.Change || a.Unread != c.unread ||
+			changes[0].Ready != c.ready || changes[0].Unread != c.unread ||
 			(changes[0].LabeledAt.IsZero() != strings.HasSuffix(c.key, "/resource_label_events")) {
-			t.Errorf("%s: %+v, %+v, %v", name, changes, a, err)
+			t.Errorf("%s: %+v, %v", name, changes, err)
 		}
+	}
+}
+
+type inspected struct {
+	forge.Change
+	Ready, Unread bool
+}
+
+func inspectChanges(f *Forge) ([]inspected, error) {
+	changes, err := f.Changes(ctx)
+	var out []inspected
+	for _, c := range changes {
+		a := inspected{Change: c, Unread: c.LabeledAt.IsZero()}
+		if !a.Unread {
+			checks, e := f.Readiness(ctx, machine.Member{ID: c.ID, Head: c.Head})
+			a.Ready = checks.Result.State == machine.Ready
+			a.Unread = e != nil
+		}
+		out = append(out, a)
+	}
+	return out, err
+}
+
+func TestListDefersAdmission(t *testing.T) {
+	h := admissible(t)
+	f := restForge(t, h)
+	changes, err := f.Changes(ctx)
+	if err != nil || len(changes) != 1 || changes[0].Readiness.State != machine.Unread || h.count("GET /merge_requests/1") != 0 || h.count("GET /pipelines/9/jobs") != 0 {
+		t.Fatalf("list read admission details: %+v, %v", changes, err)
 	}
 }

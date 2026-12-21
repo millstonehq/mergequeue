@@ -71,13 +71,24 @@ Editing a title, body or co-author list after the push cannot change that result
 (`TestRetryAfterDescriptionEdit` on both forges). GitHub checks the key trailer on
 each commit and follows the first parents back to the requested base.
 
-The label marks the head it was added to as ready. The record keeps, for each labeled PR, the
+The label admits a head for readiness checks. The record keeps, for each labeled PR, the
 head and label time the queue first saw (`Admitted`). On every successful read, a PR whose head
 differs from its admitted head and whose label time is unchanged is excluded at its new head,
 and reporting removes its label. A new label time admits the current head. An unknown label
 time (a failed label read) keeps the previous admission, and a PR is batched only at its
 admitted head, so a PR whose label time was never read waits. This applies whether the PR is
 waiting or in a batch; a member's push also ends the batch.
+
+An exclusion records the PR's label time as read when it was excluded (`labeled_at`).
+Pruning lifts it only for a label time from the forge later than that one, so a runner clock
+ahead of the forge cannot hide a relabel (`TestRelabelWithFastRunnerClock`), and a relabel
+made before the exclusion, such as one made while the PR was a batch member, does not lift it
+(`TestRelabelAroundExclusion`). When no label time was read at exclusion (the read failed, or
+returned none), the exclusion has no `labeled_at` and pruning compares with the exclusion's
+own time (`at`) instead.
+
+Upgrade rule: a record written by v0.4.11 or earlier has no `labeled_at` on any exclusion, and
+each is pruned against its `at` as that version did (`TestRecordWithoutExclusionLabelTimes`).
 
 Two pushes are taken as the labeled head: one made before the queue first reads the label time, and
 one made while the PR is closed or targets another branch, since the PR leaves the labeled set
@@ -138,7 +149,7 @@ let it fail once, or always.
 | one push per PR and a relabel | 55,913 | 299 | 54 |
 | two pushes from the same PR and a relabel | 55,472 | 900 | 53 |
 | two pushes and one failed label removal | 21,947 | 295 | 39 |
-| two pushes, two unknown label-time reads and a relabel | 487,514 | 1,935 | 57 |
+| two pushes, two unknown label-time reads and a relabel | 463,014 | 1,697 | 57 |
 | API landing with one push (also between a read and a merge), refusal, main move and ignored-path commit | 37,716 | 666 | 46 |
 
 The ignored-path walks include accepted, rejected, malformed, stale and missing rebuild
@@ -200,13 +211,33 @@ The effects are `BuildBatch`, `StartReplay`, `FastForward`, `LandMembers`, and `
 starts the required runs; nothing dispatches them, so each runs once per batch. `TestEffects` asserts
 this list; adding to it changes this section and that test together.
 
+## Admission checks
+
+Every tick lists labeled heads and label times. Only Idle reads readiness. It previews
+the same pruning and admission as `Step`, then walks eligible heads in label order
+(PR number breaks ties). It reads at most eight concurrently and at most 20 per tick,
+stopping at the end or when `max_batch` heads are ready. Results live only in the
+observation. `Step` batches ready heads in that order and excludes red heads with a
+reason. Pending and unread heads wait. A read error is logged and leaves that head
+unread. See `TestReadinessWalk`, `TestActiveTickSkipsReadiness` and `TestReadinessPathsEndIdle`.
+
+GitHub reads a commit by OID with all required names in one query, following overflow
+pages. For each name the largest run ID wins after ignoring skipped, cancelled and stale
+runs. A completed run other than success or a failure/error status makes the head red.
+An unfinished run or a pending status waits. A success from either source suffices when
+the other is absent. Both must succeed when present. With neither source, the name waits
+until more than `ready_within` has passed since the later of the recorded label time
+and the newest run's completion (falling back to its start), then turns red.
+Any red name wins over pending. See `TestReadinessRule`. GitLab checks the listed
+merge request and its pipeline on demand and retains its approval and job requirements.
+
 ## Reporting
 
 The tick reports from the record and observation when required inputs are available.
 Reporting errors are logged and ignored.
 
-- a `merge queue` commit status on every labeled PR's head: its position, testing (with the run
-  link), excluded and why, and success on each member the tick merged, in both landing modes,
+- a `merge queue` status only for PRs read for readiness this tick, batch members and exclusions,
+  with a batch link or removal reason when available, and success on each merged member
   even when its PR has already left the labeled set;
 - a comment and label removal on each newly excluded PR, and for push-mode squash merges a comment linking
   the commit and closing the PR;
@@ -352,6 +383,7 @@ merge_method = "squash"          # or "merge", or "rebase" with API landing
 land = "push"                    # or "api"
 
 [admission]
+ready_within = "10m"
 required_checks = ["PR checks"]  # a PR is ready when these passed on its head
 
 [ci]
@@ -414,7 +446,7 @@ create the commits on main and assign their authors.
 With `forge = "gitlab"`, the CLI uses the GitLab REST API for merge requests, statuses and
 pipelines, and a local bare Git clone for commits and ref updates. The queue record, decisions
 and S3 layout are the same as on GitHub. A missing label-add event leaves the merge request
-listed with no label time and `Ready` false.
+listed with no label time, so it is not admitted.
 
 The forge builds one commit per member. Its subject comes from the immutable member head and
 both dates come from the base commit's committer date. A retry verifies the raw headers, tree, parents,

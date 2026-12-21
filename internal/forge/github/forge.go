@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	gh "github.com/google/go-github/v93/github"
@@ -15,7 +14,7 @@ import (
 	"github.com/millstonehq/mergequeue/internal/forge"
 )
 
-// statusContext is the commit status the queue sets on every labeled PR's head.
+// statusContext is the commit status the queue sets on a PR's head.
 const statusContext = "merge queue"
 
 type ForgeConfig struct {
@@ -34,9 +33,6 @@ type Forge struct {
 	push        *gh.Client // push token
 	owner, repo string
 	cfg         ForgeConfig
-	// pullsPerQuery is the last page size of pull requests GitHub answered; 0 until one is
-	// read. Changes starts there instead of at pullsPerPage.
-	pullsPerQuery atomic.Int64
 }
 
 var _ forge.Forge = (*Forge)(nil)

@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -48,6 +49,7 @@ var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 const prs = 3
 
 type world struct {
+	states    *[prs]CheckState
 	rec       Record
 	now       time.Time
 	main      string
@@ -83,7 +85,14 @@ func (w world) changes() []Change {
 			if w.labelUnknown[i] {
 				at = time.Time{}
 			}
-			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabeledAt: at, Ready: true})
+			r := Readiness{State: Ready}
+			if w.states != nil {
+				r.State = w.states[i]
+				if r.State == Red {
+					r.Reason = "required check lint concluded FAILURE"
+				}
+			}
+			out = append(out, Change{ID: i + 1, Head: w.heads[i], LabeledAt: at, Readiness: r})
 		}
 	}
 	return out
@@ -131,7 +140,7 @@ func (w *world) key() string {
 			field("excluded")
 			field(ex.Head)
 			field(ex.Reason)
-			field(strconv.FormatBool(w.labeledAt[i].After(ex.At)))
+			field(strconv.FormatBool(w.labeledAt[i].After(ex.Since())))
 		}
 		if a, ok := r.Admitted[i+1]; ok {
 			field("admitted")
@@ -337,6 +346,7 @@ type graph struct {
 	keys        []string
 	edges       [][]int32
 	apiOutcomes map[string]int
+	relabels    map[string]int // exclusion events involving a relabel
 }
 
 func (g *graph) id(w *world) (int32, bool) {
@@ -352,7 +362,7 @@ func (g *graph) id(w *world) (int32, bool) {
 }
 
 func explore(t *testing.T, start world, config Config) *graph {
-	g := &graph{ids: map[string]int32{}, apiOutcomes: map[string]int{}}
+	g := &graph{ids: map[string]int32{}, apiOutcomes: map[string]int{}, relabels: map[string]int{}}
 	first, _ := g.id(&start)
 	queue := []int32{first}
 	var events []world
@@ -364,6 +374,7 @@ func explore(t *testing.T, start world, config Config) *graph {
 		for _, obs := range observations(w) {
 			next, eff, reason := Step(w.rec, obs, config)
 			checkRecord(t, w, obs, next, eff, reason)
+			checkRelabels(t, w, obs, next, config, g.relabels)
 			for _, jump := range []time.Duration{time.Minute, time.Hour} {
 				landings := []bool{false}
 				if eff.Kind == FastForward && w.main == eff.Base {
@@ -425,6 +436,14 @@ func checkRecord(t *testing.T, w world, obs Observation, next Record, eff Effect
 	fail := func(msg string) {
 		t.Fatalf("%s\nfrom %s\nobs runs=%q replay=%q verdict=%+v build=%+v\nnext %+v\neffect %+v (%s)",
 			msg, w.key(), obs.Runs, obs.Replay, obs.Verdict, obs.Build, next, eff, reason)
+	}
+	if w.states != nil && w.rec.Phase == Idle && !obs.ReadFailed {
+		for _, c := range Candidates(w.rec, obs) {
+			_, out := next.Excluded[c.ID]
+			if out != (c.Readiness.State == Red) {
+				fail("only a red candidate may be excluded")
+			}
+		}
 	}
 	if next.Phase != Idle {
 		if len(next.Members) == 0 || next.Key == "" || next.Deadline.Before(obs.Now) {
@@ -602,7 +621,7 @@ func TestEveryPathEndsIdle(t *testing.T) {
 }
 
 func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
-	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
+	start := world{states: budget.states, now: t0, main: "m", rec: Record{Phase: Idle},
 		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
 		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
 		pushLimit: budget.pushLimit, pushes: budget.pushes, unlabels: budget.unlabels, relabels: budget.relabels, mainMoves: budget.mainMoves, pins: budget.pins, mergeMode: budget.mergeMode, api: config.LandViaAPI, refusals: budget.refusals,
@@ -629,12 +648,43 @@ func everyPathEndsIdle(t *testing.T, budget world, want int, config Config) {
 		if w.pushes+w.unlabels+w.relabels+w.mainMoves+w.pins+w.reportFails+w.labelReadFails > 0 {
 			continue
 		}
-		if w.rec.Phase != Idle || len(candidates(w.rec, Observation{Changes: w.changes()}, config)) != 0 {
+		if w.rec.Phase != Idle || slices.ContainsFunc(Candidates(w.rec, Observation{Changes: w.changes()}), func(c Change) bool { return c.Readiness.State == Ready || c.Readiness.State == Red }) {
 			t.Fatalf("stuck in %s", g.keys[k])
 		}
 		quiet++
 	}
 	t.Logf("%d states, %d end states with nothing left to batch, longest path %d ticks", len(g.states), quiet, most)
+}
+
+// checkRelabels holds an exclusion to the label time read when it was written: a relabel
+// after it lifts it, a relabel before it (such as one made while the PR was a batch member)
+// does not.
+func checkRelabels(t *testing.T, w world, obs Observation, next Record, config Config, coverage map[string]int) {
+	t.Helper()
+	if obs.ReadFailed {
+		return
+	}
+	for _, c := range obs.Changes {
+		old, was := w.rec.Excluded[c.ID]
+		ex, is := next.Excluded[c.ID]
+		relabeled := was && old.Head == c.Head && c.LabeledAt.After(old.Since())
+		switch {
+		case relabeled && is && ex == old:
+			t.Fatalf("PR %d relabeled at %s after its exclusion %+v stayed excluded\nfrom %s", c.ID, c.LabeledAt, old, w.key())
+		case relabeled:
+			coverage["relabel after exclusion"]++
+		case was && !is && old.Head == c.Head:
+			t.Fatalf("PR %d lifted from exclusion %+v at label time %s, not a relabel after it\nfrom %s", c.ID, old, c.LabeledAt, w.key())
+		}
+		// Testing started at its deadline less the batch timeout; a label time after that is a
+		// relabel while the PR was a member.
+		if !was && is && w.rec.Phase == Testing && isMember(w.rec, c.ID) && c.LabeledAt.After(w.rec.Deadline.Add(-config.BatchTimeout)) {
+			if !ex.LabeledAt.Equal(c.LabeledAt) {
+				t.Fatalf("PR %d excluded during Testing with label time %s, read %s", c.ID, ex.LabeledAt, c.LabeledAt)
+			}
+			coverage["relabel during Testing then exclusion"]++
+		}
+	}
 }
 
 // apiOutcomes models the forge becoming the source of truth after each merge.
@@ -715,4 +765,87 @@ func TestEveryPathEndsIdleAPI(t *testing.T) {
 	config := cfg
 	config.LandViaAPI = true
 	everyPathEndsIdle(t, world{pushes: 1, refusals: 1, pins: 1, mainMoves: 1, mergeMode: true}, 0, config)
+}
+
+func TestReadinessPathsEndIdle(t *testing.T) {
+	for n := range 64 {
+		states := [prs]CheckState{CheckState(n % 4), CheckState((n / 4) % 4), CheckState(n / 16)}
+		everyPathEndsIdle(t, world{states: &states, pushes: 1, relabels: 1}, 0, cfg)
+	}
+}
+
+func TestRelabelWithFastRunnerClock(t *testing.T) {
+	obs := Observation{Now: t0.Add(time.Hour), Main: "m", Changes: []Change{{ID: 1, Head: "a", LabeledAt: t0, Readiness: Readiness{State: Red, Reason: "failed"}}}}
+	rec, _, _ := Step(Record{Phase: Idle}, obs, cfg)
+	if rec.Excluded[1].Reason != "failed" {
+		t.Fatal(rec)
+	}
+	obs.Changes[0].Readiness = Readiness{State: Ready}
+	if len(Candidates(rec, obs)) != 0 {
+		t.Fatal("unchanged label readmitted")
+	}
+	obs.Changes[0].LabeledAt = t0.Add(time.Second)
+	next, _, _ := Step(rec, obs, cfg)
+	if len(next.Excluded) != 0 || len(next.Members) != 1 || next.Members[0].ID != 1 {
+		t.Fatal(next)
+	}
+}
+
+// A relabel while a PR is a batch member is read before the batch excludes it, so it must not
+// lift that exclusion; a relabel after the exclusion must. checkRelabels asserts both on every
+// transition; this walk asserts it reached each case.
+func TestRelabelAroundExclusion(t *testing.T) {
+	start := world{now: t0, main: "m", rec: Record{Phase: Idle},
+		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
+		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
+		relabels:  2, labelReadFails: 1}
+	g := explore(t, start, cfg)
+	for _, event := range []string{"relabel during Testing then exclusion", "relabel after exclusion"} {
+		if g.relabels[event] == 0 {
+			t.Errorf("explorer did not reach %s", event)
+		}
+		t.Logf("%s: %d transitions", event, g.relabels[event])
+	}
+}
+
+// A record written before exclusions carried a label time compares a relabel with the
+// exclusion's own time. Loaded by this version, every path still ends idle, the merged PR is
+// never published again, and a relabel after the exclusion admits the excluded PR again.
+func TestRecordWithoutExclusionLabelTimes(t *testing.T) {
+	old := `{"Version":1,"Phase":"idle",
+		"Excluded":{
+			"1":{"head":"a","at":"2026-01-01T00:00:00Z","reason":"broke [TestX]"},
+			"2":{"head":"b","at":"2026-01-01T00:00:00Z","reason":"merged"}},
+		"Admitted":{
+			"1":{"head":"a","labeled_at":"2025-12-31T23:57:00Z"},
+			"2":{"head":"b","labeled_at":"2025-12-31T23:58:00Z"},
+			"3":{"head":"c","labeled_at":"2025-12-31T23:59:00Z"}}}`
+	var rec Record
+	if err := json.Unmarshal([]byte(old), &rec); err != nil {
+		t.Fatal(err)
+	}
+	for id, ex := range rec.Excluded {
+		if !ex.LabeledAt.IsZero() || !ex.Since().Equal(t0) {
+			t.Fatalf("exclusion %d loaded as %+v", id, ex)
+		}
+	}
+	start := world{now: t0.Add(time.Minute), main: "m+b", rec: rec,
+		heads: [prs]string{"a", "b", "c"}, labeled: [prs]bool{true, true, true},
+		labeledAt: [prs]time.Time{t0.Add(-3 * time.Minute), t0.Add(-2 * time.Minute), t0.Add(-time.Minute)},
+		merged:    [prs]bool{false, true, false}, published: [prs]string{"", "b", ""},
+		pushes: 1, relabels: 1}
+	g := explore(t, start, cfg)
+	if g.relabels["relabel after exclusion"] == 0 {
+		t.Error("explorer did not lift an exclusion from the old record by a relabel")
+	}
+	quiet := 0
+	for k, w := range g.states {
+		if len(g.edges[k]) == 0 {
+			if w.rec.Phase != Idle {
+				t.Fatalf("stuck in %s", g.keys[k])
+			}
+			quiet++
+		}
+	}
+	t.Logf("%d states, %d end states", len(g.states), quiet)
 }

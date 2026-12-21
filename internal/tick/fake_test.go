@@ -70,6 +70,7 @@ func (h *fakeHub) Changes(context.Context) ([]forge.Change, error) {
 	h.call("Changes")
 	var changes []forge.Change
 	for _, c := range h.changes {
+		c.Readiness = machine.Readiness{}
 		changes = append(changes, forge.Change{Change: c, QueueStatus: h.statuses[c.Head]})
 	}
 	return changes, nil
@@ -339,4 +340,19 @@ func (h *fakeHub) slots(_ context.Context, head string) ([]machine.JobResults, e
 	}
 	tests, slots := h.verdict(head)
 	return []machine.JobResults{{Tests: tests, Slots: slots}}, nil
+}
+
+func (h *fakeHub) Readiness(_ context.Context, head machine.Member) (forge.Checks, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.call("Readiness")
+	for _, c := range h.changes {
+		if c.ID == head.ID && c.Head == head.Head {
+			if c.Readiness.State == machine.Unread {
+				return forge.Checks{Result: machine.Readiness{State: machine.Pending}}, nil
+			}
+			return forge.Checks{Result: c.Readiness}, nil
+		}
+	}
+	return forge.Checks{}, fmt.Errorf("missing head")
 }

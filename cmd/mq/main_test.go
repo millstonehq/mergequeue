@@ -23,6 +23,7 @@ label = "queue"
 max_batch = 3
 merge_method = "squash"
 [admission]
+ready_within = "10m"
 required_checks = ["PR checks"]
 [ci]
 required = ["CI"]

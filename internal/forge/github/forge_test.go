@@ -31,7 +31,7 @@ func TestChanges(t *testing.T) {
 	add(2, []string{"queue", "other"}, labeled("queue", t0))
 	// 3: not labeled.
 	add(3, nil)
-	// 4: lint failed, then a rerun passed; unit is a commit status.
+	// 4: lint failed, then a label run skipped; unit is a commit status.
 	add(4, []string{"queue"}, labeled("queue", t0))
 	// 5: unit's newest status failed.
 	add(5, []string{"queue"}, labeled("queue", t0))
@@ -50,23 +50,33 @@ func TestChanges(t *testing.T) {
 	fake.statuses["head5"] = []map[string]any{{"context": "unit", "state": "failure"}, {"context": "unit", "state": "success"}}
 	fake.checkRuns["head6"] = []map[string]any{passing("lint", 5), passing("unit", 6)}
 
-	got, err := fake.forge(t, "lint", "unit").Changes(t.Context())
+	f := fake.forge(t, "lint", "unit")
+	got, err := f.Changes(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[int]machine.Change{
-		1: {ID: 1, Head: "head1", LabeledAt: t0.Add(time.Hour), Ready: true},
-		2: {ID: 2, Head: "head2", LabeledAt: t0, Ready: false},
-		4: {ID: 4, Head: "head4", LabeledAt: t0, Ready: true},
-		5: {ID: 5, Head: "head5", LabeledAt: t0, Ready: false},
-		6: {ID: 6, Head: "head6", Ready: false},
+		1: {ID: 1, Head: "head1", LabeledAt: t0.Add(time.Hour)},
+		2: {ID: 2, Head: "head2", LabeledAt: t0},
+		4: {ID: 4, Head: "head4", LabeledAt: t0},
+		5: {ID: 5, Head: "head5", LabeledAt: t0},
+		6: {ID: 6, Head: "head6"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d changes, want %d: %+v", len(got), len(want), got)
 	}
 	for _, c := range got {
 		w, ok := want[c.ID]
-		if !ok || c.Head != w.Head || c.Ready != w.Ready || !c.LabeledAt.Equal(w.LabeledAt) {
+		if c.ID == 2 {
+			if _, err := f.Readiness(t.Context(), machine.Member{ID: c.ID, Head: c.Head}); err == nil {
+				t.Error("expected unreadable checks")
+			}
+		} else if !c.LabeledAt.IsZero() {
+			if result := readChecks(t, f, c); result.State != map[int]machine.CheckState{1: machine.Ready, 4: machine.Red, 5: machine.Red}[c.ID] {
+				t.Errorf("PR %d: %+v", c.ID, result)
+			}
+		}
+		if !ok || c.Head != w.Head || c.Readiness.State != machine.Unread || !c.LabeledAt.Equal(w.LabeledAt) {
 			t.Errorf("got %+v, want %+v", c, w)
 		}
 	}
@@ -235,7 +245,7 @@ func TestCancelledRequiredCheckReportsWhileIdle(t *testing.T) {
 		Labels: []string{"queue"}, Events: []map[string]any{labeled("queue", now)}}
 	fake.statuses["head"] = []map[string]any{{"context": "merge queue", "state": "pending", "description": "Waiting for its own required checks"}}
 	fake.checkRuns["head"] = []map[string]any{{"id": 1, "name": check, "status": "completed", "conclusion": "cancelled"}}
-	q := tick.Queue{Forge: fake.forge(t, "still pending", check), Log: io.Discard}
+	q := tick.Queue{Config: machine.Config{MaxBatch: 1, ReadyWithin: time.Minute}, Forge: fake.forge(t, check), Log: io.Discard}
 	run := func() {
 		t.Helper()
 		result, err := q.Tick(t.Context(), now)
@@ -245,14 +255,12 @@ func TestCancelledRequiredCheckReportsWhileIdle(t *testing.T) {
 	}
 	run()
 	run()
-	if got := fake.created; len(got) != 1 || got[0]["sha"] != "head" || got[0]["state"] != "failure" ||
-		got[0]["description"] != "PR static checks: cancelled" {
-		t.Fatalf("cancelled check status: %v", got)
+	if len(fake.created) != 0 {
+		t.Fatalf("cancelled run changed pending status: %v", fake.created)
 	}
-	fake.checkRuns["head"] = append(fake.checkRuns["head"], passing(check, 2))
+	now = now.Add(2 * time.Minute)
 	run()
-	if got := fake.created; len(got) != 2 || got[1]["state"] != "pending" ||
-		got[1]["description"] != "Waiting for its own required checks" {
-		t.Fatalf("rerun status: %v", got)
+	if got := fake.created; len(got) != 1 || got[0]["state"] != "failure" || got[0]["description"] != "Removed: required check PR static checks has had no run for 1m0s" {
+		t.Fatalf("expired status: %v", got)
 	}
 }

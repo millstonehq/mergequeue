@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
+	"github.com/millstonehq/mergequeue/internal/machine"
 )
 
 func queuedPulls(t *testing.T, n int) *fakeGitHub {
@@ -31,7 +32,7 @@ func TestChangesPages(t *testing.T) {
 				t.Fatalf("got %d changes, %v", len(changes), err)
 			}
 			for i, c := range changes {
-				if c.ID != n-i || !c.Ready {
+				if c.ID != n-i || c.Readiness.State != machine.Unread {
 					t.Fatalf("change %d = %+v", i, c)
 				}
 			}
@@ -78,7 +79,8 @@ func TestChangesReadsPastEveryPage(t *testing.T) {
 		fake.pulls[5].Events = append(fake.pulls[5].Events, labeled("queue", time.Unix(int64(i+10), 0)))
 		fake.pulls[6].Events = append(fake.pulls[6].Events, labeled("other", time.Unix(int64(i+10), 0)), labeled("other", time.Unix(int64(i+50), 0)))
 	}
-	changes, err := fake.forge(t, "lint").Changes(t.Context())
+	f := fake.forge(t, "lint")
+	changes, err := f.Changes(t.Context())
 	if err != nil || len(changes) != 6 {
 		t.Fatalf("changes = %+v, %v", changes, err)
 	}
@@ -87,8 +89,8 @@ func TestChangesReadsPastEveryPage(t *testing.T) {
 		failed  string
 		labeled int64
 	}{
-		1: {false, "lint: failure", 1},
-		2: {false, "lint: failure", 2},
+		1: {false, "required check lint concluded FAILURE", 1},
+		2: {false, "required check lint concluded FAILURE", 2},
 		3: {true, "", 3},
 		4: {true, "", 4},
 		5: {true, "", int64(labelEventsSeen + 9)},
@@ -100,13 +102,17 @@ func TestChangesReadsPastEveryPage(t *testing.T) {
 		if !c.LabeledAt.IsZero() {
 			labeled = c.LabeledAt.Unix()
 		}
-		if c.Ready != w.ready || c.FailedCheck != w.failed || labeled != w.labeled {
-			t.Errorf("PR %d: ready %v, failed %q, labeled %d; want %+v", c.ID, c.Ready, c.FailedCheck, labeled, w)
+		var result machine.Readiness
+		if labeled != 0 {
+			result = readChecks(t, f, c)
+		}
+		if (result.State == machine.Ready) != w.ready || result.Reason != w.failed || labeled != w.labeled {
+			t.Errorf("PR %d: ready %v, failed %q, labeled %d; want %+v", c.ID, result.State == machine.Ready, result.Reason, labeled, w)
 		}
 	}
-	// One page of pull requests, then one more request each for PRs 1, 2, 3 and 6.
-	if len(fake.requests) != 5 {
-		t.Errorf("got %d requests, want 5", len(fake.requests))
+	// One page of pull requests, five head reads and four overflow pages.
+	if len(fake.requests) != 10 {
+		t.Errorf("got %d requests, want 10", len(fake.requests))
 	}
 }
 
@@ -123,70 +129,24 @@ func TestChangesChecksAndStatuses(t *testing.T) {
 		passing("lint", 2),
 	}
 	fake.statuses["head2"] = []map[string]any{{"context": "unit", "state": "error"}}
-	changes, err := fake.forge(t, "lint", "unit").Changes(t.Context())
+	f := fake.forge(t, "lint", "unit")
+	changes, err := f.Changes(t.Context())
 	if err != nil || len(changes) != 2 {
 		t.Fatalf("changes = %+v, %v", changes, err)
 	}
-	if c := changes[0]; c.Ready || c.FailedCheck != "lint: timed_out" {
+	if c := changes[0]; readChecks(t, f, c).Reason != "required check lint concluded TIMED_OUT" {
 		t.Errorf("newest run and failure order: %+v", c)
 	}
 	want := forge.Status{State: "pending", Description: "testing", URL: "https://example.org/build"}
-	if c := changes[1]; c.Ready || c.FailedCheck != "lint: failure" || c.QueueStatus != want {
+	if c := changes[1]; readChecks(t, f, c).Reason != "required check lint concluded FAILURE" || c.QueueStatus != want {
 		t.Errorf("status: %+v", c)
-	}
-}
-
-// GitHub refuses a query that would use too many resources, at a size it does not publish.
-// A refused page is read again at half the size.
-func TestChangesHalvesARefusedPage(t *testing.T) {
-	n := pullsPerPage + 3
-	fake := queuedPulls(t, n)
-	fake.refuseAbove = 7
-	changes, err := fake.forge(t).Changes(t.Context())
-	if err != nil || len(changes) != n {
-		t.Fatalf("got %d changes, %v", len(changes), err)
-	}
-	for i, c := range changes {
-		if c.ID != n-i || !c.Ready {
-			t.Fatalf("change %d = %+v", i, c)
-		}
-	}
-	var sizes []any
-	for _, r := range fake.requests {
-		sizes = append(sizes, r.Body["variables"].(map[string]any)["first"])
-	}
-	if fmt.Sprint(sizes) != "[50 25 12 6 6 6 6 6 6 6 6 6]" {
-		t.Fatalf("page sizes %v", sizes)
-	}
-}
-
-// A Forge reads its next list of pull requests at the last page size GitHub answered.
-func TestChangesStartsAtTheSizeThatWorked(t *testing.T) {
-	n := pullsPerPage + 3
-	fake := queuedPulls(t, n)
-	fake.refuseAbove = 7
-	f := fake.forge(t)
-	if _, err := f.Changes(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	fake.requests = nil
-	changes, err := f.Changes(t.Context())
-	if err != nil || len(changes) != n {
-		t.Fatalf("got %d changes, %v", len(changes), err)
-	}
-	var sizes []any
-	for _, r := range fake.requests {
-		sizes = append(sizes, r.Body["variables"].(map[string]any)["first"])
-	}
-	if fmt.Sprint(sizes) != "[6 6 6 6 6 6 6 6 6]" {
-		t.Fatalf("page sizes %v", sizes)
 	}
 }
 
 // A list that fails after its first page is an error, never the pull requests read so far:
 // a pull request left out would look unlabelled.
 func TestChangesFailingPartwayIsAnError(t *testing.T) {
-	for name, status := range map[string]int{"forbidden": http.StatusForbidden, "refused at every size": http.StatusBadGateway} {
+	for name, status := range map[string]int{"forbidden": http.StatusForbidden, "gateway timeout": http.StatusBadGateway} {
 		t.Run(name, func(t *testing.T) {
 			fake := queuedPulls(t, pullsPerPage+3)
 			var served bool
@@ -225,5 +185,83 @@ func TestGraphQLURL(t *testing.T) {
 		if got := graphqlURL(base); got != want {
 			t.Errorf("graphqlURL(%q) = %q, want %q", base, got, want)
 		}
+	}
+}
+
+func readChecks(t *testing.T, f *Forge, c forge.Change) machine.Readiness {
+	t.Helper()
+	checks, err := f.Readiness(t.Context(), machine.Member{ID: c.ID, Head: c.Head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checks.At(c.LabeledAt, c.LabeledAt, time.Minute)
+}
+
+func TestReadinessRule(t *testing.T) {
+	label := time.Unix(100, 0)
+	const within = time.Minute
+	for _, tc := range []struct {
+		name, status, runs string
+		elapsed            time.Duration
+		want               machine.CheckState
+		reason             string
+	}{
+		{"failure then skip", "", "FAILURE SKIPPED", 0, machine.Red, "concluded FAILURE"},
+		{"skip at deadline", "", "SKIPPED", within, machine.Pending, ""},
+		{"skip expired", "", "SKIPPED", within + 1, machine.Red, "has had no run for 1m0s"},
+		{"cancel after success", "", "SUCCESS CANCELLED", 2 * within, machine.Ready, ""},
+		{"cancel expired", "", "CANCELLED", 2 * within, machine.Red, "has had no run for 1m0s"},
+		{"rerun", "", "FAILURE SUCCESS", 0, machine.Ready, ""},
+		{"running", "", "SUCCESS IN_PROGRESS", 2 * within, machine.Pending, ""},
+		{"queued", "", "QUEUED", 2 * within, machine.Pending, ""},
+		{"recent completion", "", "SKIPPED STALE", 2 * within, machine.Pending, ""},
+		{"nothing", "", "", 2 * within, machine.Red, "has had no run for 1m0s"},
+		{"status alone", "success", "", 0, machine.Ready, ""},
+		{"status waiting", "pending", "", 2 * within, machine.Pending, ""},
+		{"status failed", "failure", "", 0, machine.Red, "concluded FAILURE"},
+		{"both pass", "success", "SUCCESS", 0, machine.Ready, ""},
+		{"run fails", "success", "FAILURE", 0, machine.Red, "concluded FAILURE"},
+		{"status fails", "error", "SUCCESS", 0, machine.Red, "concluded ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := queuedPulls(t, 1)
+			if tc.status != "" {
+				fake.statuses["head1"] = []map[string]any{{"context": "lint", "state": tc.status}}
+			}
+			for i, result := range strings.Fields(tc.runs) {
+				run := passing("lint", i+1)
+				run["conclusion"] = result
+				if result == "QUEUED" || result == "IN_PROGRESS" {
+					run["status"] = result
+					run["conclusion"] = ""
+				}
+				if result == "STALE" {
+					run["completedAt"] = label.Add(90 * time.Second)
+				}
+				fake.checkRuns["head1"] = append(fake.checkRuns["head1"], run)
+			}
+			checks, err := fake.forge(t, "lint").Readiness(t.Context(), machine.Member{ID: 1, Head: "head1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := checks.At(label, label.Add(tc.elapsed), within)
+			reason := tc.reason
+			if reason != "" {
+				reason = "required check lint " + reason
+			}
+			if got.State != tc.want || got.Reason != reason {
+				t.Fatalf("got %+v want %v %q", got, tc.want, reason)
+			}
+		})
+	}
+}
+
+func TestReadinessBindsNames(t *testing.T) {
+	const name = `build "linux" ($arch)`
+	fake := queuedPulls(t, 1)
+	fake.checkRuns["head1"] = []map[string]any{passing(name, 1), passing("unit", 2)}
+	checks, err := fake.forge(t, name, "unit").Readiness(t.Context(), machine.Member{ID: 1, Head: "head1"})
+	if err != nil || checks.At(time.Time{}, time.Time{}, time.Minute).State != machine.Ready || len(fake.requests) != 1 || strings.Contains(fake.requests[0].Body["query"].(string), "linux") {
+		t.Fatalf("expected one parameterized commit query: %+v, %v", checks, err)
 	}
 }

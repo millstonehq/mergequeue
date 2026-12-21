@@ -54,41 +54,37 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 		note("remove label", q.Forge.RemoveLabel(ctx, c.ID))
 	}
 
-	position := 0
 	for _, c := range changes {
 		status := forge.Status{State: forge.StatusPending}
-		inBatch := slices.ContainsFunc(next.Members, func(m machine.Member) bool { return m.ID == c.ID && m.Head == c.Head })
+		member := machine.Member{ID: c.ID, Head: c.Head}
 		switch ex, out := next.Excluded[c.ID]; {
 		case out && ex.Head == c.Head && ex.Reason == "merged":
 			continue
 		case out && ex.Head == c.Head:
 			status = forge.Status{State: forge.StatusFailure, Description: "Removed: " + ex.Reason}
-		case inBatch:
+		case slices.Contains(next.Members, member):
 			status.Description = fmt.Sprintf("In the batch (%s)", next.Phase)
 			if runs != nil {
 				status.URL = runs.URL
 			}
+		case slices.Contains(prev.Members, member):
+			// Clear the batch link when a member returns to the queue.
+			status.Description = "Queued"
+		case c.Readiness.State == machine.Unread:
+			continue
 		case c.LabeledAt.IsZero():
 			status.Description = labelTimeUnread
-		case !c.Ready:
-			status = requiredChecksStatus(c)
+		case c.Readiness.State == machine.Pending:
+			status.Description = "Waiting for its own required checks"
 		default:
-			position++
-			status.Description = fmt.Sprintf("Queued, position %d", position)
+			status.Description = "Queued"
 		}
 		description := []rune(status.Description)
 		if len(description) > 140 {
 			status.Description = string(description[:137]) + "..."
 		}
-		if !changed {
-			ex, out := next.Excluded[c.ID]
-			excluded := out && ex.Head == c.Head
-			// An unreadable label time is shown while it lasts and replaced once it reads.
-			unread := c.LabeledAt.IsZero() || c.QueueStatus.Description == labelTimeUnread
-			if status == c.QueueStatus || (!unread && (c.Ready || excluded || inBatch ||
-				(c.FailedCheck == "" && c.QueueStatus.State != forge.StatusFailure))) {
-				continue
-			}
+		if status == c.QueueStatus {
+			continue
 		}
 		note("status", q.Forge.SetStatus(ctx, c.Head, status))
 	}
@@ -131,10 +127,3 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 // labelTimeUnread is the status of a labelled PR whose label event cannot be read. mq
 // admits a head only at a known label time, so the PR waits until it reads.
 const labelTimeUnread = "Cannot read when it was labeled; if this lasts, remove and add the label again"
-
-func requiredChecksStatus(c forge.Change) forge.Status {
-	if c.FailedCheck != "" {
-		return forge.Status{State: forge.StatusFailure, Description: c.FailedCheck}
-	}
-	return forge.Status{State: forge.StatusPending, Description: "Waiting for its own required checks"}
-}

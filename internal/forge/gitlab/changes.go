@@ -33,31 +33,22 @@ type refusal string
 
 func (r refusal) Error() string { return string(r) }
 
-// The queue needs only Ready. For diagnostics, distinguish a definite
-// refusal from an unavailable observation that the next tick can read.
-type admission struct {
-	machine.Change
-	Unread bool
-}
-
-func (f *Forge) inspect(ctx context.Context, mr *sdk.BasicMergeRequest, pipelines map[string]sdk.Pipeline) admission {
-	a := admission{Change: machine.Change{ID: int(mr.IID), Head: mr.SHA}}
-	at, err := f.labeledAt(ctx, int(mr.IID))
-	if err == nil {
-		a.LabeledAt = at
-		err = f.admit(ctx, int(mr.IID), mr.SHA, pipelines)
+func (f *Forge) Readiness(ctx context.Context, head machine.Member) (forge.Checks, error) {
+	pipelines := map[string]sdk.Pipeline{}
+	err := f.admit(ctx, head.ID, head.Head, pipelines)
+	f.headsMu.Lock()
+	for sha, p := range pipelines {
+		f.pipelines[sha] = p
 	}
-	a.Ready = err == nil
+	f.headsMu.Unlock()
+	var refused refusal
+	if errors.As(err, &refused) {
+		return forge.Checks{Result: machine.Readiness{State: machine.Pending, Reason: string(refused)}}, nil
+	}
 	if err != nil {
-		var refused refusal
-		a.Unread = !errors.As(err, &refused)
-		if a.Unread {
-			log.Printf("mq: could not read !%d: %v", mr.IID, err)
-		} else {
-			log.Printf("mq: !%d is not ready: %v", mr.IID, err)
-		}
+		return forge.Checks{}, err
 	}
-	return a
+	return forge.Checks{Result: machine.Readiness{State: machine.Ready}}, nil
 }
 
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
@@ -74,8 +65,11 @@ func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
 	heads := map[int]string{}
 	pipelines := map[string]sdk.Pipeline{}
 	for _, mr := range listed {
-		a := f.inspect(ctx, mr, pipelines)
-		changes = append(changes, forge.Change{Change: a.Change})
+		at, err := f.labeledAt(ctx, int(mr.IID))
+		if err != nil {
+			log.Printf("mq: could not read label time for !%d: %v", mr.IID, err)
+		}
+		changes = append(changes, forge.Change{Change: machine.Change{ID: int(mr.IID), Head: mr.SHA, LabeledAt: at}})
 		heads[int(mr.IID)] = mr.SHA
 	}
 	f.headsMu.Lock()

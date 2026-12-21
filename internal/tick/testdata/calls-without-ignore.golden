@@ -2,6 +2,8 @@
 ReadRecord
 Main
 Changes
+Readiness
+Readiness
 WriteRecord 
 {
   "version": 1,
@@ -123,12 +125,14 @@ WriteRecord r3
     "1": {
       "head": "a",
       "at": "2026-01-01T00:03:00Z",
-      "reason": "merged"
+      "reason": "merged",
+      "labeled_at": "2025-12-31T23:58:00Z"
     },
     "2": {
       "head": "b",
       "at": "2026-01-01T00:03:00Z",
-      "reason": "merged"
+      "reason": "merged",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   },
   "admitted": {
@@ -157,6 +161,8 @@ Changes
 ReadRecord
 Main
 Changes
+Readiness
+Readiness
 WriteRecord 
 {
   "version": 1,
@@ -280,7 +286,8 @@ WriteRecord r3
     "2": {
       "head": "b",
       "at": "2026-01-01T00:03:00Z",
-      "reason": "broke [t]"
+      "reason": "broke [t]",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   },
   "admitted": {
@@ -304,6 +311,7 @@ report
 ReadRecord
 Main
 Changes
+Readiness
 WriteRecord r4
 {
   "version": 1,
@@ -397,7 +405,8 @@ WriteRecord r7
     "1": {
       "head": "a",
       "at": "2026-01-01T00:06:00Z",
-      "reason": "merged"
+      "reason": "merged",
+      "labeled_at": "2025-12-31T23:58:00Z"
     }
   },
   "admitted": {
@@ -419,6 +428,8 @@ Changes
 ReadRecord
 Main
 Changes
+Readiness
+Readiness
 WriteRecord 
 {
   "version": 1,
@@ -514,6 +525,8 @@ report
 ReadRecord
 Main
 Changes
+Readiness
+Readiness
 WriteRecord r3
 {
   "version": 1,
@@ -635,12 +648,14 @@ WriteRecord r6
     "1": {
       "head": "a",
       "at": "2026-01-01T00:05:00Z",
-      "reason": "merged"
+      "reason": "merged",
+      "labeled_at": "2025-12-31T23:58:00Z"
     },
     "2": {
       "head": "b",
       "at": "2026-01-01T00:05:00Z",
-      "reason": "merged"
+      "reason": "merged",
+      "labeled_at": "2025-12-31T23:59:00Z"
     }
   },
   "admitted": {

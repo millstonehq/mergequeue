@@ -122,9 +122,28 @@ gitGraph
 So a batch that fixes a broken main still merges. A removed pull request comes back when its
 author adds the label again. The pull request gets a comment that says why.
 
-The label marks the head it was added to as ready. A push after the label removes the pull
+The label enters the current head into the queue. A push after the label removes the pull
 request from the queue and removes its label, whether it is waiting or in a batch. A batch it
 was in is tested again without it. Add the label again when the new head is ready.
+
+### When a pull request is ready
+
+Every tick lists labeled pull requests. Only an idle queue reads their checks, starting
+with the oldest label and reading up to eight heads at once. It stops when it fills
+`max_batch`, reaches the end, or reads 20 heads. A pending check or a read error leaves
+that pull request waiting. Later ready pull requests can join the batch first.
+
+On GitHub, each name in `[admission] required_checks` must pass. The newest run decides,
+ignoring skipped, cancelled and stale runs. A skipped run after a failure cannot hide it.
+A queued or running rerun waits. A commit status can supply the result alone. When both
+sources report a result, both must pass. A failed check or failure/error status removes
+the pull request with a comment explaining why.
+
+Set `[admission] ready_within` to a positive duration such as `"10m"`. This setting is
+required. Allow enough time for the whole upstream `needs` chain before a required job
+gets a check run. If a name has no verdict, active run or status for longer than that,
+`mq` removes the pull request. Time starts at the later of the label and the newest
+run's completion (or start if completion is unavailable). Active runs have no such deadline.
 
 ### Order
 
@@ -343,6 +362,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    land = "push"                    # or "api"
 
    [admission]
+   ready_within = "10m"
    required_checks = ["PR checks"]  # quick checks that must pass before a pull request is batched
 
    [ci]
@@ -394,8 +414,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    - Put an App token in `MQ_PUSH_TOKEN`. Pushes made with the workflow's own token do not
      start other workflows, so the batch would never be tested.
    - `MQ_FORGE_TOKEN` can be the workflow's own token, with write access to actions, issues,
-     pull requests and statuses. That token allows 1,000 requests an hour, enough for about
-     four labeled pull requests. Use an App token for a busier queue.
+     pull requests and statuses. The list and per-head check reads use GraphQL.
 4. Make the [changes to your CI](#changes-to-your-ci).
 5. Add a replay workflow that runs `mq plan`, then `mq slot <entry>` for each entry in
    the printed `slots` array. Each entry runs one failed job at one commit, including main.
@@ -505,6 +524,7 @@ merge_method = "merge"            # or "squash"
 land = "push"                    # or "api"
 
 [admission]
+ready_within = "10m"
 required_checks = ["lint"]        # jobs on the merge request
 min_approvals = 1                 # approvers other than the author; 0 leaves it to GitLab's rules
 
@@ -605,8 +625,8 @@ GitLab runner and project timeouts are outside the static checks.
 
 ## Following the queue
 
-- Each labeled pull request gets a `merge queue` status: its place in line, a link to its batch
-  run, or why it was removed.
+- The `merge queue` status covers pull requests whose checks were read this tick, batch
+  members and exclusions. It shows waiting checks, the batch run, a removal reason or a merge.
 - A removed pull request gets a comment and loses the label.
 - A pinned issue named `Merge queue` shows the current batch and every removed pull request.
 

@@ -14,6 +14,7 @@ max_batch = 4
 merge_method = "%s"
 
 [admission]
+ready_within = "10m"
 required_checks = ["PR checks"]
 
 [ci]
@@ -190,6 +191,19 @@ func TestLand(t *testing.T) {
 			}
 		case err != nil || cfg.Land != tc.want || cfg.Machine.LandViaAPI != (tc.want == "api"):
 			t.Errorf("%q %s: land %q, machine API landing %v, error %v", tc.setting, tc.method, cfg.Land, cfg.Machine.LandViaAPI, err)
+		}
+	}
+}
+
+func TestReadyWithin(t *testing.T) {
+	for _, setting := range []string{"", `ready_within = "0s"`, `ready_within = "-1s"`} {
+		name := filepath.Join(t.TempDir(), "mergequeue.toml")
+		text := strings.Replace(strings.Replace(base, "%s", "squash", 1), `ready_within = "10m"`, setting, 1)
+		if err := os.WriteFile(name, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(name); err == nil || !strings.Contains(err.Error(), "admission.ready_within") {
+			t.Fatalf("%q: %v", setting, err)
 		}
 	}
 }

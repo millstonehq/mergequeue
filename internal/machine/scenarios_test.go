@@ -167,7 +167,7 @@ func TestScenarios(t *testing.T) {
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			now, main := t0, "m"
-			changes := []Change{{1, "a", t0.Add(-3 * time.Minute), true}, {2, "b", t0.Add(-2 * time.Minute), true}, {3, "c", t0.Add(-time.Minute), true}}
+			changes := []Change{{1, "a", t0.Add(-3 * time.Minute), Readiness{State: Ready}}, {2, "b", t0.Add(-2 * time.Minute), Readiness{State: Ready}}, {3, "c", t0.Add(-time.Minute), Readiness{State: Ready}}}
 			rec := Record{Phase: Idle}
 			var phases []string
 			var last Effect

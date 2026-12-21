@@ -3,6 +3,7 @@ package tick
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -21,8 +22,8 @@ var limits = machine.Config{MaxBatch: 2, StartLimit: 5 * time.Minute, BatchTimeo
 
 func twoPRs() *fakeHub {
 	return newHub(
-		machine.Change{ID: 1, Head: "a", LabeledAt: t0.Add(-2 * time.Minute), Ready: true},
-		machine.Change{ID: 2, Head: "b", LabeledAt: t0.Add(-time.Minute), Ready: true})
+		machine.Change{ID: 1, Head: "a", LabeledAt: t0.Add(-2 * time.Minute), Readiness: machine.Readiness{State: machine.Ready}},
+		machine.Change{ID: 2, Head: "b", LabeledAt: t0.Add(-time.Minute), Readiness: machine.Readiness{State: machine.Ready}})
 }
 
 func queue(h *fakeHub, f forge.Forge, c ci.CI) Queue {
@@ -229,7 +230,7 @@ func TestRelabelWithUnknownTimeKeepsLabel(t *testing.T) {
 	if h.main != "m0+1" || i < 0 {
 		t.Fatalf("main %s, changes %v: want change 1 merged and change 2 excluded with its label on", h.main, h.changes)
 	}
-	h.changes[i].LabeledAt, h.changes[i].Ready = time.Time{}, false
+	h.changes[i].LabeledAt = time.Time{}
 	h.failReport = false
 	now = now.Add(time.Minute)
 	if _, err := q.Tick(context.Background(), now); err != nil {
@@ -623,5 +624,85 @@ func TestDeadlineOnFailedRead(t *testing.T) {
 				t.Fatalf("after deadline: %+v, %q", got, note)
 			}
 		})
+	}
+}
+
+type unreadFirst struct{ *fakeHub }
+
+func (f unreadFirst) Readiness(ctx context.Context, m machine.Member) (forge.Checks, error) {
+	if m.ID == 1 {
+		return forge.Checks{}, errors.New("unavailable checks")
+	}
+	return f.fakeHub.Readiness(ctx, m)
+}
+
+func TestReadinessWalk(t *testing.T) {
+	for _, fill := range []bool{false, true} {
+		h := newHub()
+		for i := 25; i >= 1; i-- {
+			r := machine.Readiness{State: machine.Pending}
+			if i == 2 {
+				r = machine.Readiness{State: machine.Red, Reason: "lint failed"}
+			}
+			if i == 8 || (fill && i == 12) || i > 20 {
+				r.State = machine.Ready
+			}
+			h.changes = append(h.changes, machine.Change{ID: i, Head: fmt.Sprint(i), LabeledAt: t0.Add(time.Duration(i) * time.Second), Readiness: r})
+		}
+		q := queue(h, unreadFirst{h}, nil)
+		var log strings.Builder
+		q.Log = &log
+		if _, err := q.Tick(t.Context(), t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		want, reads := []machine.Member{{ID: 8, Head: "8"}}, 20
+		if fill {
+			want = append(want, machine.Member{ID: 12, Head: "12"})
+			reads = 12
+		}
+		rec, _ := decode(h.records[h.state])
+		if !slices.Equal(rec.Members, want) || len(rec.Excluded) != 1 || rec.Excluded[2].Reason != "lint failed" {
+			t.Fatalf("record %+v", rec)
+		}
+		if !strings.Contains(log.String(), "unavailable checks") || strings.Count(strings.Join(h.calls, "\n"), "Readiness")+1 != reads {
+			t.Fatalf("calls %v log %s", h.calls, log.String())
+		}
+		if len(h.statuses) != reads-1 || h.statuses["1"].State != "" || h.statuses["21"].State != "" {
+			t.Fatalf("statuses %+v", h.statuses)
+		}
+	}
+}
+
+func TestActiveTickSkipsReadiness(t *testing.T) {
+	for _, phase := range []machine.Phase{machine.Testing, machine.Replaying, machine.Publishing} {
+		h := twoPRs()
+		q := queue(h, nil, nil)
+		rec := machine.Record{Version: machine.Version, Phase: phase, Base: "m0", Members: []machine.Member{{ID: 1, Head: "a"}}, Key: "key", Head: "m0+1", Commits: []string{"m0+1"}, Deadline: t0.Add(time.Hour)}
+		data, err := encode(rec, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.state = "record"
+		h.records[h.state] = data
+		if _, err := q.Tick(t.Context(), t0); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.Join(h.calls, "\n"), "Readiness") || h.statuses["b"].State != "" {
+			t.Fatalf("%s: %v %v", phase, h.calls, h.statuses)
+		}
+	}
+}
+
+func TestReturningMemberStatus(t *testing.T) {
+	h := twoPRs()
+	q := queue(h, nil, nil)
+	now := t0
+	run(t, q, &now, 1)
+	h.push("person", "src/person.go")
+	run(t, q, &now, 1)
+	for _, head := range []string{"a", "b"} {
+		if got := h.statuses[head]; got.Description != "Queued" || got.URL != "" {
+			t.Fatalf("stale batch status on %s: %+v", head, got)
+		}
 	}
 }

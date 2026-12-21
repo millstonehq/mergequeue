@@ -14,9 +14,9 @@ import (
 
 var update = flag.Bool("update", false, "rewrite testdata/calls-without-ignore.golden")
 
-// TestEmptyIgnoreMakesSameCalls: with no [ignore] paths, a tick makes the forge and CI calls
-// and writes the record bytes it made before [ignore] paths existed. The golden file was
-// captured from that version.
+// Without [ignore], preserve the forge and CI calls and record bytes captured
+// before ignored paths, plus one readiness read per candidate at batch formation.
+// Reads within a wave have no defined order.
 func TestEmptyIgnoreMakesSameCalls(t *testing.T) {
 	var log strings.Builder
 	flows := []struct {

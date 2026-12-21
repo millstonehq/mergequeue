@@ -4,6 +4,8 @@ package forge
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/millstonehq/mergequeue/internal/machine"
 )
@@ -43,9 +45,10 @@ func PermanentMergeError(status int) bool {
 type Forge interface {
 	// Main returns the base branch head.
 	Main(ctx context.Context) (string, error)
-	// Changes lists open PRs targeting the base branch that carry the queue label. A PR whose
-	// details cannot be read is returned with Ready false, never as an error for the whole list.
+	// Changes lists open PRs targeting the base branch that carry the queue label.
 	Changes(ctx context.Context) ([]Change, error)
+	// Readiness reads one listed head. GitLab also needs its merge request ID.
+	Readiness(ctx context.Context, head machine.Member) (Checks, error)
 
 	// ReadRecord returns the queue record from the mq/state branch and the commit holding it,
 	// or nil data and "" when the branch does not exist.
@@ -92,7 +95,7 @@ type Forge interface {
 // Change carries the machine input and the status information used by the reporter.
 type Change struct {
 	machine.Change
-	FailedCheck string
+
 	QueueStatus Status
 }
 
@@ -109,4 +112,33 @@ type Status struct {
 	State       StatusState
 	Description string // at most 140 characters
 	URL         string
+}
+
+// Checks separates forge evidence from the queue clock. Only missing checks expire.
+type Checks struct {
+	Result  machine.Readiness
+	Missing []MissingCheck
+}
+type MissingCheck struct {
+	Name       string
+	LastChange time.Time
+}
+
+func (c Checks) At(label, now time.Time, within time.Duration) machine.Readiness {
+	if c.Result.State == machine.Red {
+		return c.Result
+	}
+	for _, m := range c.Missing {
+		start := label
+		if m.LastChange.After(start) {
+			start = m.LastChange
+		}
+		if now.Sub(start) > within {
+			return machine.Readiness{State: machine.Red, Reason: fmt.Sprintf("required check %s has had no run for %s", m.Name, within)}
+		}
+	}
+	if len(c.Missing) > 0 {
+		return machine.Readiness{State: machine.Pending}
+	}
+	return c.Result
 }

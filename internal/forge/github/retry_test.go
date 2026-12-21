@@ -149,20 +149,13 @@ func TestForgeGraphQLQueryRetriedAfter5xx(t *testing.T) {
 	checkPauses(t, fake, time.Second)
 }
 
-// A GraphQL 502 means the query ran too long, so Changes asks for a smaller page instead.
-func TestForgeGraphQLTimeoutHalvesThePage(t *testing.T) {
+func TestGraphQLTimeoutFailsList(t *testing.T) {
 	fake := mainRepo(t)
 	calls := failing(fake, isGraphQL, http.StatusBadGateway)
-	if _, err := fake.forge(t).Changes(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("%d queries; want 2", calls.Load())
+	if got, err := fake.forge(t).Changes(t.Context()); err == nil || got != nil || calls.Load() != 1 {
+		t.Fatalf("changes %v, error %v, calls %d", got, err, calls.Load())
 	}
 	checkPauses(t, fake)
-	if first := fake.requests[len(fake.requests)-1].Body["variables"].(map[string]any)["first"]; first != float64(pullsPerPage/2) {
-		t.Fatalf("second query asked for %v pull requests; want %d", first, pullsPerPage/2)
-	}
 }
 
 func TestForgeGraphQLMutationNotRetried(t *testing.T) {
