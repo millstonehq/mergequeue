@@ -139,11 +139,22 @@ A queued or running rerun waits. A commit status can supply the result alone. Wh
 sources report a result, both must pass. A failed check or failure/error status removes
 the pull request with a comment explaining why.
 
+On GitLab, each name in `[admission] required_checks` must pass on the merge request's head
+pipeline: the job of that name, or every one of its parallel shards. A failed job removes the
+merge request with a comment naming the job. A job still to run, including a manual or
+scheduled one, waits. A name with no job, or whose job was canceled or skipped, counts as having
+no verdict. So does every name when the merge request has no head pipeline, or when its head
+pipeline ran on another commit and is not a merged-results pipeline of the head. A draft,
+conflicts, missing approval, requested changes, an unresolved thread or a blocking merge request
+leaves it waiting, and keeps its label.
+
 Set `[admission] ready_within` to a positive duration such as `"10m"`. This setting is
 required. Allow enough time for the whole upstream `needs` chain before a required job
 gets a check run. If a name has no verdict, active run or status for longer than that,
 `mq` removes the pull request. Time starts at the later of the label and the newest
-run's completion (or start if completion is unavailable). Active runs have no such deadline.
+run's completion (or start if completion is unavailable). On GitLab it starts at the later of
+the label and the newest finish of the name's jobs, or the head pipeline's last update when no
+job of the name finished. Active runs have no such deadline.
 
 ### Order
 
@@ -547,6 +558,14 @@ Create a project access token with `api` and `write_repository`. Restrict pushes
 and `MQ_PUSH_TOKEN` through masked, protected CI variables scoped to the tick environment.
 Keep the token out of the repository and test jobs. Give the tick, batch and replay jobs the
 S3 access they need.
+
+GitLab Community Edition has no protected environments. There, a protected variable scoped to
+the tick environment reaches every job that names that environment and runs on a protected
+branch. `mq/*` branches are protected, and a batch branch runs the `.gitlab-ci.yml` of the
+merge requests in it, so a merge request can add a job that names the tick environment and
+reads the token when its batch runs. That token can push to `main` and approve and merge
+merge requests. On Community Edition, keep the token in a separate project whose pipelines run
+no merge request code.
 
 Create a pipeline schedule on `main` with `MQ_TICK=1`. In `.gitlab-ci.yml`, allow that schedule,
 API pipelines on `main` and pushes to the batch branches in your workflow rules. Install

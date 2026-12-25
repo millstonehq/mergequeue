@@ -228,8 +228,21 @@ An unfinished run or a pending status waits. A success from either source suffic
 the other is absent. Both must succeed when present. With neither source, the name waits
 until more than `ready_within` has passed since the later of the recorded label time
 and the newest run's completion (falling back to its start), then turns red.
-Any red name wins over pending. See `TestReadinessRule`. GitLab checks the listed
-merge request and its pipeline on demand and retains its approval and job requirements.
+Any red name wins over pending. See `TestReadinessRule`.
+
+GitLab reads the merge request, then its approval, reviewers, threads and blocking merge
+requests, then the jobs and trigger jobs of its head pipeline. A draft, conflicts, a
+`detailed_merge_status` outside the admitted set, missing approval, requested changes, an
+unresolved thread or an unmerged blocking merge request waits, and is reported before any job.
+Each required name matches its job or all of its parallel shards on the head pipeline. Any
+failed job makes the head red with `required check <name> concluded failed`. Otherwise a job
+still to run (created, waiting_for_resource, preparing, pending, running, manual, scheduled)
+waits with no deadline. Otherwise a name with no job, a missing shard, or a job that ended
+canceled or skipped is missing: it waits until more than `ready_within` has passed since the
+later of the label time and the newest `finished_at` of the name's jobs (falling back to the
+pipeline's `updated_at`, then `created_at`), then turns red. A head with no head pipeline, or
+whose head pipeline ran on another commit and is not a merged-results pipeline of the head, has
+every name missing from the label time. Any red name wins over pending. See `TestReadinessRed`.
 
 ## Reporting
 

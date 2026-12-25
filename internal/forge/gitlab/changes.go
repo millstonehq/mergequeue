@@ -7,7 +7,6 @@ import (
 	"log"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/millstonehq/mergequeue/internal/forge"
@@ -35,7 +34,7 @@ func (r refusal) Error() string { return string(r) }
 
 func (f *Forge) Readiness(ctx context.Context, head machine.Member) (forge.Checks, error) {
 	pipelines := map[string]sdk.Pipeline{}
-	err := f.admit(ctx, head.ID, head.Head, pipelines)
+	checks, err := f.admit(ctx, head.ID, head.Head, pipelines)
 	f.headsMu.Lock()
 	for sha, p := range pipelines {
 		f.pipelines[sha] = p
@@ -48,7 +47,7 @@ func (f *Forge) Readiness(ctx context.Context, head machine.Member) (forge.Check
 	if err != nil {
 		return forge.Checks{}, err
 	}
-	return forge.Checks{Result: machine.Readiness{State: machine.Ready}}, nil
+	return checks, nil
 }
 
 func (f *Forge) Changes(ctx context.Context) ([]forge.Change, error) {
@@ -105,33 +104,33 @@ func (f *Forge) mergeRequest(ctx context.Context, iid int) (*sdk.MergeRequest, e
 	return mr, err
 }
 
-// admit returns why the merge request may not join a batch at head, or nil. The queue's push
-// bypasses GitLab's merge checks, so they are all made here. It notes the head pipeline in
-// pipelines, under the commit it ran on.
-func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[string]sdk.Pipeline) error {
+// admit returns why the merge request may not join a batch at head as a refusal, or the
+// state of its required jobs. The queue's push bypasses GitLab's merge checks, so they are all
+// made here. It notes the head pipeline in pipelines, under the commit it ran on.
+func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[string]sdk.Pipeline) (forge.Checks, error) {
 	mr, err := f.mergeRequest(ctx, iid)
 	if err != nil {
-		return err
+		return forge.Checks{}, err
 	}
 	if p := mr.HeadPipeline; p != nil && p.ID != 0 {
 		pipelines[p.SHA] = *p
 	}
 	switch {
 	case !isSHA(head) || mr.SHA != head:
-		return errors.New("its head is moving")
+		return forge.Checks{}, errors.New("its head is moving")
 	case mr.State != "opened":
-		return refusal("it is not open")
+		return forge.Checks{}, refusal("it is not open")
 	case mr.TargetBranch != f.cfg.BaseBranch:
-		return refusal("it targets another branch")
+		return forge.Checks{}, refusal("it targets another branch")
 	case mr.Draft:
-		return refusal("it is a draft")
+		return forge.Checks{}, refusal("it is a draft")
 	case mr.HasConflicts:
-		return refusal("it has conflicts")
+		return forge.Checks{}, refusal("it has conflicts")
 	case !admittedStatus[mr.DetailedMergeStatus] && !unsettled[mr.DetailedMergeStatus]:
-		return refusal(fmt.Sprintf("GitLab reports %q", mr.DetailedMergeStatus))
+		return forge.Checks{}, refusal(fmt.Sprintf("GitLab reports %q", mr.DetailedMergeStatus))
 	}
 	if err := f.approved(ctx, mr); err != nil {
-		return err
+		return forge.Checks{}, err
 	}
 	checks := []func(context.Context, int) error{f.noRequestedChanges, f.resolved}
 	if f.cfg.CheckBlockingMRs {
@@ -139,17 +138,21 @@ func (f *Forge) admit(ctx context.Context, iid int, head string, pipelines map[s
 	}
 	for _, check := range checks {
 		if err := check(ctx, iid); err != nil {
-			return err
+			return forge.Checks{}, err
 		}
 	}
-	if err := f.requiredJobs(ctx, mr); err != nil {
-		return err
+	jobs, err := f.requiredJobs(ctx, mr)
+	if err != nil {
+		return forge.Checks{}, err
+	}
+	if jobs.Result.State != machine.Ready {
+		return jobs, nil
 	}
 	// Last, so that a definite refusal above is reported as one.
 	if unsettled[mr.DetailedMergeStatus] {
-		return fmt.Errorf("GitLab reports %q", mr.DetailedMergeStatus)
+		return forge.Checks{}, fmt.Errorf("GitLab reports %q", mr.DetailedMergeStatus)
 	}
-	return nil
+	return jobs, nil
 }
 
 // Require GitLab approval and MinApprovals approvers other than the author.
@@ -219,56 +222,111 @@ func (f *Forge) unblocked(ctx context.Context, iid int) error {
 	return nil
 }
 
-func (f *Forge) requiredJobs(ctx context.Context, mr *sdk.MergeRequest) error {
+// jobRun is one job of a pipeline, as the queue reads it.
+type jobRun struct {
+	status   string
+	finished *time.Time
+}
+
+// requiredJobs reads each required name on the head pipeline. A failed job is Red; a job still
+// to run is Pending; a name with no job, or with a job that ended canceled or skipped, is
+// missing and expires through ready_within. Every job of the name passing is Ready.
+func (f *Forge) requiredJobs(ctx context.Context, mr *sdk.MergeRequest) (forge.Checks, error) {
+	ready := forge.Checks{Result: machine.Readiness{State: machine.Ready}}
 	p := mr.HeadPipeline
 	if p == nil || p.ID == 0 {
-		return refusal("it has no head pipeline")
+		return f.allMissing(), nil
 	}
 	if p.SHA != mr.SHA {
-		if err := f.mergedResultOf(ctx, mr, p.SHA, p.Ref); err != nil {
-			return err
+		err := f.mergedResultOf(ctx, mr, p.SHA, p.Ref)
+		var refused refusal
+		if errors.As(err, &refused) {
+			return f.allMissing(), nil
+		}
+		if err != nil {
+			return forge.Checks{}, err
 		}
 	}
-	passed := map[string]bool{}
-	record := func(name, status string) {
-		prior, seen := passed[name]
-		passed[name] = status == "success" && (!seen || prior)
-	}
+	runs := map[string][]jobRun{}
 	path := fmt.Sprintf("/pipelines/%d", p.ID)
 	jobs, err := gitlabclient.Pages(path+"/jobs", func(page sdk.PaginationOptionFunc) ([]*sdk.Job, *sdk.Response, error) {
 		return f.api.Jobs.ListPipelineJobs(f.cfg.Project, p.ID, &sdk.ListJobsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
 	})
 	if err != nil {
-		return err
+		return forge.Checks{}, err
 	}
 	for _, j := range jobs {
-		record(j.Name, j.Status)
+		runs[j.Name] = append(runs[j.Name], jobRun{j.Status, j.FinishedAt})
 	}
 	// Trigger jobs are listed apart from the others.
 	bridges, err := gitlabclient.Pages(path+"/bridges", func(page sdk.PaginationOptionFunc) ([]*sdk.Bridge, *sdk.Response, error) {
 		return f.api.Jobs.ListPipelineBridges(f.cfg.Project, p.ID, &sdk.ListJobsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
 	})
 	if err != nil {
-		return err
+		return forge.Checks{}, err
 	}
 	for _, j := range bridges {
-		record(j.Name, j.Status)
+		runs[j.Name] = append(runs[j.Name], jobRun{j.Status, j.FinishedAt})
 	}
 
-	var missing []string
+	var pipelineChange time.Time
+	for _, at := range []*time.Time{p.UpdatedAt, p.CreatedAt} {
+		if at != nil && !at.IsZero() {
+			pipelineChange = *at
+			break
+		}
+	}
+	checks := ready
 	for _, name := range f.cfg.RequiredJobs {
-		jobs, complete, err := gitlabjob.RequiredJobs(name, passed)
+		names, complete, err := gitlabjob.RequiredJobs(name, runs)
 		if err != nil {
-			return err
+			return forge.Checks{}, err
 		}
-		if !complete || slices.ContainsFunc(jobs, func(job string) bool { return !passed[job] }) {
-			missing = append(missing, name)
+		failed, waiting, ended := false, false, !complete
+		var last time.Time
+		for _, job := range names {
+			for _, run := range runs[job] {
+				switch {
+				case run.status == "success":
+				case run.status == "failed":
+					failed = true
+				case run.status == "canceled" || run.status == "skipped":
+					ended = true
+				default:
+					// created, waiting_for_resource, preparing, pending, running, manual and
+					// scheduled are still to run, and so is any status GitLab adds later.
+					waiting = true
+				}
+				if run.finished != nil && run.finished.After(last) {
+					last = *run.finished
+				}
+			}
+		}
+		switch {
+		case failed:
+			return forge.Checks{Result: machine.Readiness{State: machine.Red, Reason: fmt.Sprintf("required check %s concluded failed", name)}}, nil
+		case waiting:
+			checks.Result = machine.Readiness{State: machine.Pending, Reason: "required job " + name + " has not finished"}
+		case ended:
+			if last.IsZero() {
+				last = pipelineChange
+			}
+			checks.Missing = append(checks.Missing, forge.MissingCheck{Name: name, LastChange: last})
 		}
 	}
-	if len(missing) > 0 {
-		return refusal("required jobs have not passed: " + strings.Join(missing, ", "))
+	if len(checks.Missing) > 0 && checks.Result.State == machine.Ready {
+		checks.Result = machine.Readiness{State: machine.Pending, Reason: "required job " + checks.Missing[0].Name + " has not run"}
 	}
-	return nil
+	return checks, nil
+}
+
+// allMissing reports every required job missing, with no change of its own.
+func (f *Forge) allMissing() forge.Checks {
+	checks := forge.Checks{Result: machine.Readiness{State: machine.Pending, Reason: "its head pipeline has not run on the head"}}
+	for _, name := range f.cfg.RequiredJobs {
+		checks.Missing = append(checks.Missing, forge.MissingCheck{Name: name})
+	}
+	return checks
 }
 
 // mergedResultOf accepts a merged-results pipeline, which runs on a merge of the head and the
