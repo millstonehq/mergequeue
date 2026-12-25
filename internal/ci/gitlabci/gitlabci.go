@@ -30,6 +30,10 @@ type Config struct {
 	HTTPClient   *http.Client
 	ReplayMarker string // pipeline name prefix, default "mq replay"
 	TickMarker   string // value of MQ_TICK for a new tick pipeline
+	// TickProject is the project whose CI runs the tick, and TickRef the branch its tick
+	// pipelines run on; set both or neither. Neither runs the tick in Project on BaseBranch.
+	TickProject string
+	TickRef     string
 }
 
 type GitLabCI struct {
@@ -39,16 +43,17 @@ type GitLabCI struct {
 	required []string
 	marker   string
 	tick     string
-	effects  sync.Mutex // serialize lookup and dispatch within this repository's tick loop
+	// tickProject and tickRef locate the pipeline that runs the next tick.
+	tickProject string
+	tickRef     string
+	effects     sync.Mutex // serialize lookup and dispatch within this repository's tick loop
 }
 
 var _ ci.CI = (*GitLabCI)(nil)
 
 func New(cfg Config) (*GitLabCI, error) {
-	if id, err := strconv.ParseUint(cfg.Project, 10, 64); err != nil || id == 0 {
-		if !strings.Contains(cfg.Project, "/") || strings.HasPrefix(cfg.Project, "/") || strings.HasSuffix(cfg.Project, "/") {
-			return nil, errors.New("project must be a group/name path or numeric ID")
-		}
+	if err := validProject(cfg.Project); err != nil {
+		return nil, err
 	}
 	if cfg.BaseBranch == "" || len(cfg.Required) == 0 {
 		return nil, errors.New("a base branch and at least one required job are needed")
@@ -70,6 +75,21 @@ func New(cfg Config) (*GitLabCI, error) {
 	if cfg.TickMarker == "" || strings.TrimSpace(cfg.TickMarker) != cfg.TickMarker || strings.ContainsAny(cfg.TickMarker, "$\r\n") {
 		return nil, errors.New("tick marker must be a non-empty, trimmed, single-line literal")
 	}
+	tickProject, tickRef := cfg.Project, cfg.BaseBranch
+	if cfg.TickProject != "" {
+		if err := validProject(cfg.TickProject); err != nil {
+			return nil, fmt.Errorf("tick project: %w", err)
+		}
+		if cfg.TickProject == cfg.Project {
+			return nil, errors.New("the tick project must not be the project it queues for")
+		}
+		if cfg.TickRef == "" {
+			return nil, errors.New("a tick project requires a tick ref")
+		}
+		tickProject, tickRef = cfg.TickProject, cfg.TickRef
+	} else if cfg.TickRef != "" {
+		return nil, errors.New("a tick ref requires a tick project")
+	}
 	if cfg.Token == "" {
 		return nil, errors.New("GitLab API token is required")
 	}
@@ -77,7 +97,17 @@ func New(cfg Config) (*GitLabCI, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GitLabCI{api: api, project: cfg.Project, base: cfg.BaseBranch, required: slices.Clone(cfg.Required), marker: cfg.ReplayMarker, tick: cfg.TickMarker}, nil
+	return &GitLabCI{api: api, project: cfg.Project, base: cfg.BaseBranch, required: slices.Clone(cfg.Required), marker: cfg.ReplayMarker, tick: cfg.TickMarker,
+		tickProject: tickProject, tickRef: tickRef}, nil
+}
+
+func validProject(project string) error {
+	if id, err := strconv.ParseUint(project, 10, 64); err != nil || id == 0 {
+		if !strings.Contains(project, "/") || strings.HasPrefix(project, "/") || strings.HasSuffix(project, "/") {
+			return errors.New("project must be a group/name path or numeric ID")
+		}
+	}
+	return nil
 }
 
 func state(status string) machine.RunState {

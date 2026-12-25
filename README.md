@@ -426,6 +426,15 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
      start other workflows, so the batch would never be tested.
    - `MQ_FORGE_TOKEN` can be the workflow's own token, with write access to actions, issues,
      pull requests and statuses. The list and per-head check reads use GraphQL.
+   - Keep the App secret away from batch CI. A batch branch runs the workflows of the pull
+     requests in it, so a pull request can add a step that reads any secret those workflows can
+     reach. Put `MQ_PUSH_TOKEN` in an environment whose deployment branch policy allows only
+     main, and name that environment in the tick job only. Environments need a public
+     repository or a paid plan for private ones. Otherwise run the tick from a separate
+     repository that holds the secret and the configuration, as the
+     [GitLab tick project](#tick-project) does. `tick_project` is GitLab only: on GitHub
+     the handoff dispatches `ci.tick` in the queued repository, so a separate tick repository
+     restarts its loop from its own schedule.
 4. Make the [changes to your CI](#changes-to-your-ci).
 5. Add a replay workflow that runs `mq plan`, then `mq slot <entry>` for each entry in
    the printed `slots` array. Each entry runs one failed job at one commit, including main.
@@ -553,42 +562,73 @@ url = "s3://my-bucket/mq"
 region = "us-east-1"
 ```
 
-Create a project access token with `api` and `write_repository`. Restrict pushes to protected
-`main` and `mq/*` branches to its bot. Give the tick job the token as both `MQ_FORGE_TOKEN`
-and `MQ_PUSH_TOKEN` through masked, protected CI variables scoped to the tick environment.
-Keep the token out of the repository and test jobs. Give the tick, batch and replay jobs the
-S3 access they need.
+### Tick project
 
-GitLab Community Edition has no protected environments. There, a protected variable scoped to
-the tick environment reaches every job that names that environment and runs on a protected
-branch. `mq/*` branches are protected, and a batch branch runs the `.gitlab-ci.yml` of the
-merge requests in it, so a merge request can add a job that names the tick environment and
-reads the token when its batch runs. That token can push to `main` and approve and merge
-merge requests. On Community Edition, keep the token in a separate project whose pipelines run
-no merge request code.
+Run the tick in a separate project whose pipelines never run the queued project's code. A batch
+branch runs the `.gitlab-ci.yml` of the merge requests in it, and on every GitLab tier a
+protected variable reaches every job on a protected branch, including the protected `mq/*`
+branches. A merge request can therefore add a job that reads any token the queued project keeps.
+The tick is the only job that uses the tokens, so only the tick project holds them.
 
-Create a pipeline schedule on `main` with `MQ_TICK=1`. In `.gitlab-ci.yml`, allow that schedule,
-API pipelines on `main` and pushes to the batch branches in your workflow rules. Install
-`mq` and Git in the runner image. Use one resource group for all ticks in the project.
+1. Create the tick project, for example `group/mq-ticks`. Keep one directory per queued project,
+   each with that project's `mergequeue.toml`, and set `[ci] tick_project` and `tick_ref` in it:
+
+   ```toml
+   [ci]
+   tick = "app"                       # value of MQ_TICK for this queued project
+   tick_project = "group/mq-ticks"
+   tick_ref = "main"                  # the tick project's branch that runs tick pipelines
+   ```
+
+   `mq` reads `./mergequeue.toml`, so the tick job runs `cd targets/app && mq tick`. The tick
+   reads only this file, so code merged into the queued project cannot change `base_url`, the
+   store or where the tokens go.
+2. Use one bot account for both projects, such as a group service account. Make it a member of
+   the queued project that may push its protected `main` and `mq/*` branches, and the only
+   account allowed to push them. Make it a member of the tick project that may run pipelines
+   on `tick_ref`. Its token needs `api` and `write_repository`.
+3. Put the token in the tick project's CI variables as `MQ_FORGE_TOKEN` and `MQ_PUSH_TOKEN`,
+   masked and protected. The queued project keeps no token.
+4. Pin the `mq` binary in the tick project, by image digest or checksum. A new `mq` reaches the
+   tick only through a change to the tick project.
+5. Give the tick job store access through the tick project's CI identity, for example a GitLab
+   ID token whose `sub` is `project_path:group/mq-ticks:ref_type:branch:ref:main`.
+
+Create a pipeline schedule in the tick project on `tick_ref` with `MQ_TICK=app`. The tick job
+needs `mq` and Git in its image. Use one resource group per queued project.
+
+```yaml
+mq-tick-app:
+  resource_group: mq-app
+  timeout: 12m
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $MQ_TICK == "app" && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "api")'
+  script:
+    - cd targets/app && mq tick --loop --job-timeout 12m
+```
+
+The loop exits when idle. Before its timeout it creates a pipeline in the tick project on
+`tick_ref` with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
+Replays still run in the queued project, on its base branch.
+
+To move an existing queue to a tick project, delete the queued project's tick schedule first,
+then create the tick project's schedule. Two ticks for one queue that read different
+configurations must never run at once.
+
+Without `tick_project`, the tick runs in the queued project on its base branch, from a schedule
+there with `MQ_TICK=<ci.tick>` and a job like the one above that runs `mq tick` from the
+project's own checkout. Any merge request in a batch can then read the token, so use it only
+where every merge request author may already push to `main`.
+
+### Queued project CI
+
+In the queued project's `.gitlab-ci.yml`, allow API pipelines on `main` (replays) and pushes to
+the batch branches in your workflow rules, and set the workflow name:
 
 ```yaml
 workflow:
   name: "$MQ_REPLAY_NAME"
-
-mq-tick:
-  resource_group: merge-queue
-  environment:
-    name: mq-tick
-    action: access
-  timeout: 12m
-  rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $MQ_TICK == "1" && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "api")'
-  script:
-    - mq tick --loop --job-timeout 12m
 ```
-
-The loop exits when idle. Before its timeout it starts a new pipeline on the base branch
-with `MQ_TICK` set to `ci.tick`. Keep the schedule, rule and setting in sync.
 
 - Run each required job on pushes to `mq/batch-*`. Leave `allow_failure` off.
   One name such as `unit` covers all its parallel shards. Follow the [report steps](#required)

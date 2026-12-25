@@ -17,6 +17,9 @@ import (
 
 const projectPath = "/api/v4/projects/group%2Fsubgroup%2Fapp"
 
+// tickProjectPath is the project that runs the tick. It accepts only pipeline creation.
+const tickProjectPath = "/api/v4/projects/group%2Fticks"
+
 type object map[string]any
 
 // fake serves GitLab's project endpoints. A created pipeline is visible on the next GET.
@@ -28,6 +31,7 @@ type fake struct {
 	jobs      map[int][]object
 	posts     []string
 	variables []map[string]string
+	ticks     []string // "<ref> MQ_TICK=<value>" for each pipeline created in the tick project
 	failOnce  string
 	cutShort  string
 	wrongName bool
@@ -95,6 +99,21 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := testutil.Validate(r); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if r.URL.EscapedPath() == tickProjectPath+"/pipeline" && r.Method == http.MethodPost {
+		var body struct {
+			Ref       string
+			Variables []struct{ Key, Value string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Variables) != 1 || body.Variables[0].Key != "MQ_TICK" {
+			f.t.Errorf("invalid tick pipeline: %+v, %v", body, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.ticks = append(f.ticks, body.Ref+" MQ_TICK="+body.Variables[0].Value)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(object{"id": 1, "ref": body.Ref, "status": "created"})
 		return
 	}
 	path, ok := strings.CutPrefix(r.URL.EscapedPath(), projectPath)

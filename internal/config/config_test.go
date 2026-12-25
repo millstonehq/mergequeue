@@ -207,3 +207,31 @@ func TestReadyWithin(t *testing.T) {
 		}
 	}
 }
+
+func TestTickProject(t *testing.T) {
+	const gitlab = "forge = \"gitlab\"\nbase_url = \"https://gitlab.example.org\"\n"
+	for _, tc := range []struct {
+		name, forge, tick, wantErr string
+	}{
+		{"gitlab", gitlab, "tick_project = \"group/ticks\"\ntick_ref = \"queues\"", ""},
+		{"project without ref", gitlab, "tick_project = \"group/ticks\"", "must be set together"},
+		{"github", "", "tick_project = \"owner/ticks\"", "require forge gitlab"},
+		{"ref without project", gitlab, "tick_ref = \"queues\"", "must be set together"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mergequeue.toml")
+			text := tc.forge + strings.Replace(strings.Replace(base, "%s", "merge", 1), "[ci]\n", "[ci]\n"+tc.tick+"\n", 1)
+			if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || cfg.CI.TickProject != "group/ticks" {
+				t.Fatalf("Load = %+v, %v", cfg.CI, err)
+			}
+		})
+	}
+}

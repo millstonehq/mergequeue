@@ -207,3 +207,36 @@ func TestRedispatchStartsTickOnBaseBranch(t *testing.T) {
 		t.Fatal("failed tick dispatch returned success")
 	}
 }
+
+// With a tick project, the next tick pipeline is created there and nothing is created in the
+// queued project, whose CI configuration a merge request can change.
+func TestRedispatchStartsTickInTheTickProject(t *testing.T) {
+	f := newFake(t)
+	cfg := f.config("unit")
+	cfg.TickProject, cfg.TickRef = "group/ticks", "queues"
+	g, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Redispatch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	ticks, created := slices.Clone(f.ticks), len(f.variables)
+	f.mu.Unlock()
+	if !slices.Equal(ticks, []string{"queues MQ_TICK=tick-queue"}) || created != 0 {
+		t.Fatalf("tick project pipelines %v, queued project pipelines %d", ticks, created)
+	}
+	for _, bad := range []Config{
+		{TickProject: cfg.Project, TickRef: "queues"},
+		{TickProject: "ticks", TickRef: "queues"},
+		{TickRef: "queues"},
+		{TickProject: "group/ticks"},
+	} {
+		c := f.config("unit")
+		c.TickProject, c.TickRef = bad.TickProject, bad.TickRef
+		if _, err := New(c); err == nil {
+			t.Errorf("New accepted tick project %q, ref %q", bad.TickProject, bad.TickRef)
+		}
+	}
+}

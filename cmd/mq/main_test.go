@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,5 +206,41 @@ func TestGitLabQueueFromConfig(t *testing.T) {
 	}
 	if err := q.CI.Redispatch(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGitLabTickProjectRunsTheNextTick(t *testing.T) {
+	inConfiguredDir(t)
+	var created []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Ref       string
+			Variables []struct{ Key, Value string }
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Variables) != 1 ||
+			req.Variables[0].Key != "MQ_TICK" || req.Variables[0].Value != "tick-app" {
+			t.Errorf("unexpected %s %s %+v", r.Method, r.URL.EscapedPath(), req)
+		}
+		created = append(created, r.URL.EscapedPath()+" "+req.Ref)
+		io.WriteString(w, `{"id":43}`)
+	}))
+	defer server.Close()
+	text := "forge = \"gitlab\"\nbase_url = \"" + server.URL + "\"\n" + configText
+	text = strings.NewReplacer("example/project", "group/app", ".github/workflows/mq-replay.yml", "mq replay",
+		".github/workflows/mq-tick.yml", "tick-app\"\ntick_project = \"group/ticks\"\ntick_ref = \"queues").Replace(text)
+	if err := os.WriteFile("mergequeue.toml", []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, s := loadForTest(t)
+	env := map[string]string{"MQ_FORGE_TOKEN": "test-only", "MQ_PUSH_TOKEN": "push-only"}
+	q, err := openQueue(cfg, s, func(k string) string { return env[k] }, io.Discard, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CI.Redispatch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"/api/v4/projects/group%2Fticks/pipeline queues"}; !slices.Equal(created, want) {
+		t.Fatalf("created %v, want %v", created, want)
 	}
 }

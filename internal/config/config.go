@@ -33,9 +33,13 @@ type Config struct {
 		MinApprovals *int `toml:"min_approvals"`
 	}
 	CI struct {
-		Required     []string
-		Replay       string
-		Tick         string
+		Required []string
+		Replay   string
+		Tick     string
+		// TickProject (GitLab) is the project whose CI runs the tick, and TickRef its branch;
+		// both or neither. The tick then never runs the queued project's CI configuration.
+		TickProject  string `toml:"tick_project"`
+		TickRef      string `toml:"tick_ref"`
 		StartLimit   string `toml:"start_limit"`
 		BatchTimeout string `toml:"batch_timeout"`
 		ReplayLimit  string `toml:"replay_limit"`
@@ -114,6 +118,12 @@ func (c *Config) validate() error {
 	}
 	if c.CI.Replay == "" || c.CI.Tick == "" {
 		return fmt.Errorf("ci.replay and ci.tick are required")
+	}
+	if (c.CI.TickProject != "" || c.CI.TickRef != "") && c.Forge != "gitlab" {
+		return fmt.Errorf("ci.tick_project and ci.tick_ref require forge gitlab")
+	}
+	if (c.CI.TickRef == "") != (c.CI.TickProject == "") {
+		return fmt.Errorf("ci.tick_project and ci.tick_ref must be set together")
 	}
 	set, err := ignore.New(c.Ignore.Paths)
 	if err != nil {

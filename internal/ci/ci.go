@@ -39,6 +39,7 @@ type CI interface {
 
 	// Reporting and cleanup: errors never stop a tick.
 	Cancel(ctx context.Context, head string) error
-	// Redispatch starts the tick workflow again on the base branch.
+	// Redispatch starts the tick workflow again: on the base branch, or on GitLab in the
+	// configured tick project.
 	Redispatch(ctx context.Context) error
 }

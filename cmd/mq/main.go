@@ -134,7 +134,7 @@ func openQueue(cfg config.Config, s store.Store, getenv func(string) string, log
 		}
 		q.CI, err = gitlabci.New(gitlabci.Config{
 			BaseURL: cfg.BaseURL, Project: cfg.Repository, BaseBranch: cfg.BaseBranch, Required: cfg.CI.Required,
-			ReplayMarker: cfg.CI.Replay, TickMarker: cfg.CI.Tick, Token: token,
+			ReplayMarker: cfg.CI.Replay, TickMarker: cfg.CI.Tick, TickProject: cfg.CI.TickProject, TickRef: cfg.CI.TickRef, Token: token,
 		})
 	} else {
 		q.Forge, err = github.New(github.ForgeConfig{

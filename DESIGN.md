@@ -312,8 +312,10 @@ result when rerun alone as in the full job; a job whose tests depend on each oth
 
 ## Store
 
-S3-compatible object storage, written only by adding objects: test reports and replay results.
-No feature beyond GET, PUT and LIST is needed. The record is not in the store.
+S3-compatible object storage holding test reports and replay results. `mq` only adds objects
+and never rewrites one, but the bucket's permissions allow overwrites, and the code under test
+can write the store, as it can change its own tests. No feature beyond GET, PUT and LIST is
+needed. The record is not in the store.
 
 | Key | Written by |
 |---|---|
@@ -476,8 +478,13 @@ reported failure reason. A skipped downstream job leaves its failed prerequisite
 
 A replay is an API pipeline on the base branch. Its name is `ci.replay`, a space and the
 complete replay ID, for example `mq replay <sha>-a2`. Lookup, dispatch and cancellation
-use that exact name. A scheduled `mq tick --loop` job runs in a project resource group.
-For handoff, the queue starts a base-branch pipeline with `MQ_TICK` set to `ci.tick`.
+use that exact name. A scheduled `mq tick --loop` job runs in a resource group. With
+`[ci] tick_project` and `tick_ref`, that job runs in the tick project, and for handoff the queue
+starts a pipeline there on `tick_ref` with `MQ_TICK` set to `ci.tick`. Batch pipelines run merge
+request code on protected branches, where every protected variable reaches every job, so the
+tokens live only in the tick project (`TestRedispatchStartsTickInTheTickProject`,
+`TestGitLabTickProjectRunsTheNextTick`). Without it, the handoff pipeline runs on the base branch
+of the queued project.
 See [GitLab setup](README.md#set-up-on-gitlab) for permissions and job rules.
 
 ## Not handled

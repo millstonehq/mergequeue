@@ -57,9 +57,11 @@ func (g *GitLabCI) dispatch(ctx context.Context, vars ...*sdk.PipelineVariableOp
 	return created, err
 }
 
-// Redispatch starts another serialized tick job before this one times out.
+// Redispatch starts another serialized tick job before this one times out. With a tick project
+// the pipeline runs there, so the tick never runs CI configuration from the queued project.
 func (g *GitLabCI) Redispatch(ctx context.Context) error {
-	_, err := g.dispatch(ctx, variable("MQ_TICK", g.tick))
+	vars := []*sdk.PipelineVariableOptions{variable("MQ_TICK", g.tick)}
+	_, _, err := g.api.Pipelines.CreatePipeline(g.tickProject, &sdk.CreatePipelineOptions{Ref: &g.tickRef, Variables: &vars}, sdk.WithContext(ctx))
 	return err
 }
 
