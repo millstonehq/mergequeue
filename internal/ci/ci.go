@@ -15,7 +15,7 @@ type Job = machine.ReplayJob
 type Runs struct {
 	// RunNone: no required workflow has a run. A Runs returned with an error is RunUnknown. RunRunning: any is queued or running, or one has
 	// no run yet. RunPassed: every required workflow's newest run succeeded. RunFailed: every
-	// one finished and any did not succeed (failed, cancelled, timed out).
+	// one finished and any did not succeed, or a terminal pipeline lacks a required job.
 	State  machine.RunState
 	Failed []Job
 	URL    string // a link for the PR status: the first failed run, else the first run

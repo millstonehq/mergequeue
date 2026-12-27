@@ -217,6 +217,10 @@ func (g *GitLabCI) Runs(ctx context.Context, head string) (ci.Runs, error) {
 		return ci.Runs{State: machine.RunNone}, nil
 	}
 	r := ci.Runs{State: machine.RunPassed, URL: b.WebURL}
+	// Replaying existing jobs cannot establish a pass for a job that never ran.
+	if b.missing && state(b.Status) != machine.RunRunning {
+		return ci.Runs{State: machine.RunFailed, URL: b.WebURL}, nil
+	}
 	pending := b.missing
 	for _, e := range b.jobs {
 		switch state(e.Status) {

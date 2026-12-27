@@ -206,6 +206,10 @@ func observations(w world) []Observation {
 			o := base
 			o.Runs = r
 			out = append(out, o)
+			if r == RunFailed {
+				o.NoFailedJobs = true
+				out = append(out, o)
+			}
 		}
 	case Replaying:
 		for _, r := range []RunState{RunUnknown, RunNone, RunRunning, RunFailed} {

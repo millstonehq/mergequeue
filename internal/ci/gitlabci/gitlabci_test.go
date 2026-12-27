@@ -29,6 +29,44 @@ func TestRunsOnlyOnTheBatchBranch(t *testing.T) {
 	}
 }
 
+func TestRunsMissingRequiredJob(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		lint   bool
+		want   machine.RunState
+	}{
+		{"failed", false, machine.RunFailed},
+		{"canceled", true, machine.RunFailed},
+		{"skipped", false, machine.RunFailed},
+		{"success", true, machine.RunFailed},
+		{"running", true, machine.RunRunning},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			f := newFake(t)
+			f.addPipeline(10, branch, head, "running", "push", "")
+			f.addPipeline(11, branch, head, tc.status, "push", "")
+			if tc.lint {
+				f.addJob(11, 1, "lint", "success")
+			}
+			got, err := f.adapter("unit", "lint").Runs(t.Context(), head)
+			want := ci.Runs{State: tc.want, URL: "https://example.test/pipelines/11"}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Runs = %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+func TestRunsMissingShardPreventsPartialReplay(t *testing.T) {
+	f := newFake(t)
+	f.addPipeline(10, branch, head, "failed", "push", "")
+	f.addJob(10, 1, "unit 1/2", "failed")
+	got, err := f.adapter("unit").Runs(t.Context(), head)
+	if err != nil || got.State != machine.RunFailed || len(got.Failed) != 0 {
+		t.Fatalf("Runs = %+v, %v, want failed without replay", got, err)
+	}
+}
+
 func TestRunsCombinesRequiredJobs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -46,7 +84,11 @@ func TestRunsCombinesRequiredJobs(t *testing.T) {
 			f := newFake(t)
 			f.addPipeline(20, "main", head, "success", "push", "")
 			f.addPipeline(19, "docs", head, "success", "push", "")
-			f.addPipeline(10, branch, head, "failed", "api", "combined")
+			pipelineStatus := "failed"
+			if tc.status == "" {
+				pipelineStatus = "running"
+			}
+			f.addPipeline(10, branch, head, pipelineStatus, "api", "combined")
 			f.addJob(10, 1, "lint", "success")
 			f.addJob(10, 2, "unit 1/2", "success")
 			if tc.status != "" {

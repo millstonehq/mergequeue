@@ -171,16 +171,17 @@ type ReplayJob struct {
 
 // Observation is what the tick read this time. Fields for other phases are ignored.
 type Observation struct {
-	ReadFailed bool        // Main, changes or ancestry unavailable. Only a deadline can fire.
-	ReplayJobs []ReplayJob // Testing: failed jobs in replay order
-	Now        time.Time
-	Main       string
-	Changes    []Change
-	Build      *Build   // Building: the stored build result for Record.Key
-	Runs       RunState // Testing: the batch head's required runs
-	Replay     RunState // Replaying: the replay run
-	Verdict    *Verdict // Replaying: computed by the tick from the slot results
-	Landed     bool     // Publishing: main is not the published head but has it in its history
+	ReadFailed   bool        // Main, changes or ancestry unavailable. Only a deadline can fire.
+	ReplayJobs   []ReplayJob // Testing: failed jobs in replay order
+	NoFailedJobs bool        // Testing: CI reported failure without any jobs to replay
+	Now          time.Time
+	Main         string
+	Changes      []Change
+	Build        *Build   // Building: the stored build result for Record.Key
+	Runs         RunState // Testing: the batch head's required runs
+	Replay       RunState // Replaying: the replay run
+	Verdict      *Verdict // Replaying: computed by the tick from the slot results
+	Landed       bool     // Publishing: main is not the published head but has it in its history
 	// MainIgnorable: Testing, Replaying or Publishing, main is not the base but descends
 	// from Base, and its tree differs from Base's only at ignored paths.
 	MainIgnorable bool
@@ -326,6 +327,9 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		case RunPassed:
 			return publish(rec, obs, cfg, "passed")
 		case RunFailed:
+			if obs.NoFailedJobs {
+				return undecided(rec, obs, "the required runs did not finish")
+			}
 			rec.ReplayJobs = slices.Clone(obs.ReplayJobs)
 			rec.Phase, rec.Deadline = Replaying, obs.Now.Add(cfg.ReplayLimit)
 			return rec, replay(rec), "failed"

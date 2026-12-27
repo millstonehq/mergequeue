@@ -177,6 +177,24 @@ func (c *tickClient) FastForward(ctx context.Context, base, head string) error {
 	return c.Forge.FastForward(ctx, base, head)
 }
 
+func TestBatchPipelineFailedWithoutJobs(t *testing.T) {
+	s := tickProject(t)
+	q := s.client().queue()
+	if res, err := q.Tick(t.Context(), start); err != nil || res.Phase != machine.Testing {
+		t.Fatalf("build: %+v, %v", res, err)
+	}
+	s.fake.set("GET /pipelines/3/jobs", list{})
+	if res, err := q.Tick(t.Context(), start.Add(time.Minute)); err != nil || res.Phase != machine.Idle {
+		t.Fatalf("failed pipeline: %+v, %v", res, err)
+	}
+	if res, err := s.client().queue().Tick(t.Context(), start.Add(2*time.Minute)); err != nil || !res.Idle {
+		t.Fatalf("next tick: %+v, %v", res, err)
+	}
+	if s.fake.count("POST /pipeline") != 0 || s.git("rev-parse", "main") != baseSHA {
+		t.Fatal("empty failure dispatched a replay or moved main")
+	}
+}
+
 func TestConcurrentTicks(t *testing.T) {
 	s := tickProject(t)
 	var bothRead sync.WaitGroup

@@ -165,6 +165,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 		runs, err = q.CI.Runs(ctx, rec.Head)
 		note("read runs", err)
 		obs.Runs = runs.State
+		obs.NoFailedJobs = runs.State == machine.RunFailed && len(runs.Failed) == 0
 		if obs.Runs == machine.RunFailed && q.OrderReplayJobs != nil {
 			obs.ReplayJobs, err = q.OrderReplayJobs(ctx, runs.Failed)
 			note("order failed jobs", err)

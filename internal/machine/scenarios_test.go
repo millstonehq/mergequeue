@@ -14,6 +14,7 @@ import (
 type tick struct {
 	build      *Build
 	runs       RunState
+	noJobs     bool
 	replay     RunState
 	verdict    *Verdict
 	wait       time.Duration // added before this tick; default one minute
@@ -61,6 +62,10 @@ var scenarios = []scenario{
 	{name: "failure is flaky or already on main", phases: "building testing replaying publishing idle", merged: true,
 		out:   map[int]string{1: "merged", 2: "merged"},
 		ticks: []tick{{}, {build: built()}, {runs: failed}, {verdict: &Verdict{Kind: VerdictMerge}}, {lands: true}}},
+	{name: "batch fails without a job to replay", phases: "building testing idle building",
+		members: []Member{{3, "c"}},
+		out:     map[int]string{1: "the required runs did not finish", 2: "the required runs did not finish"},
+		ticks:   []tick{{}, {build: built()}, {runs: failed, noJobs: true, noEffect: true}, {}}},
 	{name: "required runs never start", phases: "building testing testing testing idle",
 		out:   map[int]string{1: "the required runs", 2: "the required runs"},
 		ticks: []tick{{}, {build: built()}, {}, {}, {wait: time.Hour}}},
@@ -196,6 +201,7 @@ func TestScenarios(t *testing.T) {
 					changes = slices.DeleteFunc(changes, func(c Change) bool { return c.ID == tk.unlabel })
 				}
 				obs := Observation{Now: now, Main: main, Changes: changes, Build: tk.build, Runs: tk.runs, Replay: tk.replay, Verdict: tk.verdict}
+				obs.NoFailedJobs = tk.noJobs
 				if tk.verdict != nil {
 					obs.Replay = RunPassed
 				}

@@ -420,6 +420,17 @@ func jobResults(middle, tip machine.TestResult) machine.JobResults {
 	}}
 }
 
+func TestFailureWithoutJobs(t *testing.T) {
+	h, now := twoPRs(), t0
+	h.failed["m0+1+2"] = true
+	c := &replayCI{fakeHub: h}
+	q := queue(h, nil, c)
+	res := run(t, q, &now, 3)
+	if !res.Idle || h.main != "m0" || len(c.dispatched) != 0 {
+		t.Fatalf("result %+v, main %s, dispatched %v", res, h.main, c.dispatched)
+	}
+}
+
 func TestReplayJobs(t *testing.T) {
 	clear := jobResults(machine.Pass, machine.Pass)
 	first := jobResults(machine.Fail, machine.Fail)
