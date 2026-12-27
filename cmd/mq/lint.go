@@ -19,7 +19,7 @@ func runLint(ctx context.Context, args []string, out io.Writer, cfg config.Confi
 	if cfg.Forge == "gitlab" {
 		findings, err = lint.CheckGitLab(ctx, cfg.BaseURL, cfg.Repository, cfg.BaseBranch, getenv("MQ_FORGE_TOKEN"), cfg.CI.Required, cfg.Lint)
 	} else {
-		findings, err = lint.CheckGitHubActions(".", cfg.CI.Required, cfg.Lint)
+		findings, err = lint.CheckGitHubActions(".", cfg.CI.Required, cfg.CI.Replay, cfg.Lint)
 	}
 	if err != nil {
 		return err

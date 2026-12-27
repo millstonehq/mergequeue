@@ -18,12 +18,19 @@ func TestLintCommandLevels(t *testing.T) {
 		fail  bool
 	}{
 		{"off", "lint passed (no enforce findings)", false},
-		{"observe", "observe report-start", false},
-		{"enforce", "enforce report-start", true},
+		{"observe", "observe replay-fits", false},
+		{"enforce", "enforce replay-fits", true},
 	} {
 		t.Run(tc.level, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			cfg := configText + "\n[lint]\nreport-start = \"" + tc.level + "\"\n"
+			cfg := configText + fmt.Sprintf(`
+[lint]
+replay-fits = %q
+report-start = "enforce"
+report-always = "enforce"
+junit = "enforce"
+rerun-reads-ids = "enforce"
+`, tc.level)
 			if err := os.WriteFile("mergequeue.toml", []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -34,16 +41,9 @@ func TestLintCommandLevels(t *testing.T) {
 on: {push: {branches: ['mq/batch-*']}}
 jobs:
   tests:
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
     steps:
-      - if: always()
-        run: mq report --junit report.xml --rerun './tests "$MQ_TEST_IDS_FILE"'
-  replay:
-    timeout-minutes: 10
-    steps:
-      - run: mq slot 1
-      - if: always()
-        run: mq report --junit report.xml --rerun './tests "$MQ_TEST_IDS_FILE"'
+      - run: ./tests
 `
 			if err := os.WriteFile(".github/workflows/suite.yml", []byte(workflow), 0o600); err != nil {
 				t.Fatal(err)
@@ -54,7 +54,7 @@ jobs:
 				return ""
 			})
 			if (err != nil) != tc.fail || !strings.Contains(out.String(), tc.want) ||
-				(tc.level == "off" && strings.Contains(out.String(), "report-start")) {
+				(tc.level == "off" && strings.Contains(out.String(), "replay-fits")) {
 				t.Fatalf("mq lint: error %v, output %q", err, out.String())
 			}
 		})
@@ -62,11 +62,7 @@ jobs:
 }
 
 func TestGitLabLintCommand(t *testing.T) {
-	const (
-		start  = `mq report --start --job "$CI_JOB_NAME" --rerun './tests'`
-		report = `mq report --job="$CI_JOB_NAME" --whole './tests' --junit report.xml --rerun './tests "$MQ_TEST_IDS_FILE"'`
-		slot   = `mq slot "$CI_NODE_INDEX"`
-		merged = `workflow:
+	const merged = `workflow:
   name: "${MQ_REPLAY_NAME}"
   rules:
     - if: '$CI_PIPELINE_SOURCE == "api"'
@@ -74,37 +70,19 @@ unit:
   rules:
     - if: '$CI_COMMIT_BRANCH'
 `
-	)
 	for _, tc := range []struct {
-		name, before, after, replay, yaml, want string
-		allowFailure, missingShard, fail        bool
-		level                                   string
+		name, yaml, want                 string
+		allowFailure, missingShard, fail bool
 	}{
-		{name: "resolved jobs and rules", before: start, after: report, replay: slot, yaml: merged},
-		{name: "required shard missing", before: start, after: report, replay: slot, yaml: merged,
+		{name: "resolved jobs and rules", yaml: merged},
+		{name: "required shard missing", yaml: merged,
 			missingShard: true, fail: true, want: `enforce batch-trigger mergequeue.toml: required job "unit"`},
-		{name: "allow failure", before: start, after: report, replay: slot, yaml: merged,
+		{name: "allow failure", yaml: merged,
 			allowFailure: true, fail: true, want: "enforce batch-trigger .gitlab-ci.yml:unit 2/2"},
-		{name: "allow failure for specific exit codes", before: start, after: report, replay: slot,
+		{name: "allow failure for specific exit codes",
 			yaml: merged + "  allow_failure:\n    exit_codes: [1]\n",
 			fail: true, want: "enforce batch-trigger .gitlab-ci.yml:unit 2/2"},
-		{name: "report must survive failure", before: start, after: "echo 'mq report'", replay: slot, yaml: merged,
-			fail: true, want: "enforce report-always .gitlab-ci.yml:unit 2/2"},
-		{name: "bad final report", before: start, after: "mq report --junit report.xml", replay: slot, yaml: merged,
-			fail: true, want: "enforce report-always .gitlab-ci.yml:unit 2/2"},
-		{name: "missing start report", after: report, replay: slot, yaml: merged,
-			want: "observe report-start .gitlab-ci.yml:unit 2/2"},
-		{name: "missing start report enforced", after: report, replay: slot, yaml: merged, level: "enforce",
-			fail: true, want: "enforce report-start .gitlab-ci.yml:unit 2/2"},
-		{name: "missing start report off", after: report, replay: slot, yaml: merged, level: "off"},
-		{name: "missing junit", before: start, after: `mq report --job "$CI_JOB_NAME" --whole './tests'`, replay: slot, yaml: merged,
-			want: "observe junit .gitlab-ci.yml:unit 2/2"},
-		{name: "rerun ignores failed test IDs", before: start,
-			after: strings.ReplaceAll(report, ` "$MQ_TEST_IDS_FILE"`, ""), replay: slot, yaml: merged,
-			want: "observe rerun-reads-ids .gitlab-ci.yml:unit 2/2"},
-		{name: "missing replay slot", before: start, after: report, yaml: merged,
-			fail: true, want: "enforce replay-fits CI workflows: no replay job runs mq slot"},
-		{name: "wrong workflow name", before: start, after: report, replay: slot,
+		{name: "wrong workflow name",
 			yaml: strings.ReplaceAll(merged, "${MQ_REPLAY_NAME}", "Pipeline"),
 			fail: true, want: "enforce replay-fits .gitlab-ci.yml: workflow:name must use $MQ_REPLAY_NAME"},
 	} {
@@ -119,15 +97,11 @@ unit:
 					return
 				}
 				jobs := []map[string]any{{
-					"name": "unit 1/2", "before_script": []string{start}, "script": []string{"./tests"},
-					"after_script": []string{report}, "allow_failure": false,
-				}, {
-					"name": "replay", "script": []string{tc.replay},
+					"name": "unit 1/2", "script": []string{"./tests"}, "allow_failure": false,
 				}}
 				if !tc.missingShard {
 					jobs = append(jobs, map[string]any{
-						"name": "unit 2/2", "before_script": []string{tc.before}, "script": []string{"./tests", report},
-						"after_script": []string{tc.after}, "allow_failure": tc.allowFailure,
+						"name": "unit 2/2", "script": []string{"./tests"}, "allow_failure": tc.allowFailure,
 					})
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -143,9 +117,6 @@ unit:
 			t.Chdir(t.TempDir())
 			cfg := fmt.Sprintf("forge = \"gitlab\"\nbase_url = %q\n", server.URL) +
 				strings.NewReplacer(`base_branch = "main"`, `base_branch = "release/stable"`, `required = ["CI"]`, `required = ["unit"]`).Replace(configText)
-			if tc.level != "" {
-				cfg += fmt.Sprintf("\n[lint]\nreport-start = %q\n", tc.level)
-			}
 			if err := os.WriteFile("mergequeue.toml", []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -166,5 +137,36 @@ unit:
 				t.Fatalf("mq lint: error %v, output %q, want %q", err, out.String(), tc.want)
 			}
 		})
+	}
+}
+
+func TestReadmeWorkflows(t *testing.T) {
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll(".github/workflows", 0755); err != nil {
+		t.Fatal(err)
+	}
+	example := func(path, marker, format string) {
+		t.Helper()
+		_, section, found := strings.Cut(string(readme), marker)
+		_, rest, opened := strings.Cut(section, "```"+format+"\n")
+		source, _, closed := strings.Cut(rest, "```")
+		if !found || !opened || !closed {
+			t.Fatalf("missing README example for %s", path)
+		}
+		if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	example("mergequeue.toml", "## Set up on GitHub", "toml")
+	for _, path := range []string{".github/workflows/ci.yml", ".github/workflows/mq-replay.yml"} {
+		example(path, "Save this example as `"+path+"`", "yaml")
+	}
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"lint"}, &out, &out, os.Getenv); err != nil || out.String() != "lint passed (no enforce findings)\n" {
+		t.Fatalf("mq lint on README examples: %v, output %q", err, out.String())
 	}
 }

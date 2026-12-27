@@ -461,7 +461,7 @@ func TestReplayJobs(t *testing.T) {
 func TestReplayMissingAnswers(t *testing.T) {
 	const head = "m0+1+2"
 	lost := ci.Job{Name: "lost"}
-	unavailable := ci.Job{Name: "unreported", Unavailable: true}
+	unavailable := ci.Job{Workflow: "CI", Name: "unreported", Unavailable: true}
 	clear := jobResults(machine.Pass, machine.Pass)
 	missing := jobResults(machine.Absent, machine.Pass)
 	broken := jobResults(machine.Pass, machine.Fail)
@@ -498,6 +498,11 @@ func TestReplayMissingAnswers(t *testing.T) {
 			res := run(t, q, &now, 25)
 			if !res.Idle || h.main != tc.wantMain || !slices.Equal(attempts, tc.wantDispatch) || !slices.Equal(c.dispatched, tc.wantDispatch) {
 				t.Fatalf("result %+v, main %s, dispatched %v, observed %v", res, h.main, c.dispatched, attempts)
+			}
+			for _, id := range []int{1, 2} {
+				if got, want := strings.Contains(h.comments[id], "No start or finish report for CI/unreported"), slices.Contains(tc.jobs, unavailable); got != want {
+					t.Fatalf("PR %d missing report notice = %t, want %t: %q", id, got, want, h.comments[id])
+				}
 			}
 		})
 	}

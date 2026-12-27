@@ -4,11 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
+	"regexp"
 
 	"github.com/rhysd/actionlint"
 )
@@ -23,33 +21,8 @@ func text(s *actionlint.String) string {
 	return s.Value
 }
 
-// Evaluate dependencies first, but expose only a job's direct needs to its if.
-// A missing dependency or a cycle gives no evidence that a job was skipped.
-func excludedJobs(w *actionlint.Workflow) map[string]bool {
-	excluded := make(map[string]bool)
-	var visit func(string) bool
-	visit = func(id string) bool {
-		if skip, seen := excluded[id]; seen {
-			return skip
-		}
-		excluded[id] = false
-		job := w.Jobs[id]
-		if job == nil {
-			return false
-		}
-		skipped := make(map[string]bool)
-		for _, need := range job.Needs {
-			name := strings.ToLower(need.Value)
-			skipped[name] = visit(name)
-		}
-		excluded[id] = batchCondition(text(job.If), skipped) == isFalse
-		return excluded[id]
-	}
-	for id := range w.Jobs {
-		visit(id)
-	}
-	return excluded
-}
+// The tick finds a dispatched run by its exact title.
+var replayTitle = regexp.MustCompile(`^mq replay \$\{\{\s*(?i:inputs\.head)\s*\}\}$`)
 
 func readActions(root string) ([]workflow, error) {
 	dir := filepath.Join(root, actionsDir)
@@ -60,12 +33,6 @@ func readActions(root string) ([]workflow, error) {
 	if err != nil {
 		return nil, err
 	}
-	repo, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, err
-	}
-	defer repo.Close()
-	reader := actionsReader{root: repo, composites: make(map[string]*compositeAction)}
 	var workflows []workflow
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
@@ -77,7 +44,7 @@ func readActions(root string) ([]workflow, error) {
 			return nil, err
 		}
 		file := actionsDir + "/" + entry.Name()
-		w, err := reader.parseWorkflow(file, data)
+		w, err := parseWorkflow(file, data)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
@@ -96,7 +63,7 @@ func parseActions(data []byte) (*actionlint.Workflow, error) {
 	return w, nil
 }
 
-func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error) {
+func parseWorkflow(file string, data []byte) (workflow, error) {
 	raw, err := parseActions(data)
 	if err != nil {
 		return workflow{}, err
@@ -105,7 +72,12 @@ func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error
 	if w.name == "" {
 		w.name = file // GitHub displays the workflow path when name is omitted.
 	}
+	var dispatch *actionlint.WorkflowDispatchEvent
 	for _, event := range raw.On {
+		if e, ok := event.(*actionlint.WorkflowDispatchEvent); ok {
+			dispatch = e
+			continue
+		}
 		push, ok := event.(*actionlint.WebhookEvent)
 		// In a flow mapping like {push:, ...}, the YAML lexer keeps
 		// the colon on the unquoted event name.
@@ -124,22 +96,17 @@ func (r *actionsReader) parseWorkflow(file string, data []byte) (workflow, error
 		_, allBatches := matches.coverage(batchPrefix, true)
 		w.batchPush = allBatches && push.Paths == nil && push.PathsIgnore == nil
 	}
-	excluded := excludedJobs(raw)
-	for _, rawJob := range slices.SortedFunc(maps.Values(raw.Jobs), func(a, b *actionlint.Job) int {
-		return strings.Compare(a.ID.Value, b.ID.Value)
-	}) {
-		id := rawJob.ID.Value
-		j := job{id: id, excludesBatch: excluded[strings.ToLower(id)]}
-		if t := rawJob.TimeoutMinutes; t != nil {
-			j.timeout.dynamic = t.Expression != nil
-			if float64(int(t.Value)) == t.Value {
-				j.timeout.minutes = int(t.Value)
+	if dispatch == nil {
+		w.replayIssues = append(w.replayIssues, "replay workflow needs a workflow_dispatch trigger")
+	} else {
+		for _, input := range []string{"key", "head", "commits", "jobs"} {
+			if dispatch.Inputs[input] == nil {
+				w.replayIssues = append(w.replayIssues, "workflow_dispatch needs input "+input)
 			}
 		}
-		if err := r.readSteps(&j, rawJob.Steps); err != nil {
-			return workflow{}, fmt.Errorf("job %s: %w", j.id, err)
-		}
-		w.jobs = append(w.jobs, j)
+	}
+	if !replayTitle.MatchString(text(raw.RunName)) {
+		w.replayIssues = append(w.replayIssues, "replay workflow needs run-name: mq replay ${{ inputs.head }}")
 	}
 	return w, nil
 }

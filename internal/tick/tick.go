@@ -191,6 +191,7 @@ func (q Queue) Tick(ctx context.Context, now time.Time) (Result, error) {
 
 	prev := rec
 	next, effect, reason := machine.Step(rec, obs, q.Config)
+	reason = next.ExplainExclusions(rec, obs, q.Config, reason)
 	if readErr != nil && next.Phase == prev.Phase {
 		line.To, line.Reason = next.Phase, reason
 		return Result{Phase: next.Phase, Reason: reason}, readErr

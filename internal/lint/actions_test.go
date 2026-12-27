@@ -1,7 +1,11 @@
 package lint
 
 import (
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -12,27 +16,26 @@ on:
     branches: [main, 'mq/batch-*']
 jobs:
   unit:
-    timeout-minutes: 10
+    if: needs.changes.outputs.unit == 'true'
+    runs-on: ubuntu-latest
     steps:
-      - run: ./bin/mq report --start --rerun './tests --ids "$MQ_TEST_IDS_FILE"'
-      - run: ./tests
-      - if: ${{ always() }}
-        run: |
-          # Report even when the suite fails.
-          ./bin/mq report --job unit \
-            --whole ./tests --junit 'reports/*.xml'
+      - uses: ./.github/actions/tests
 `
 
-const replayWorkflow = `on: workflow_dispatch
+const replayWorkflow = `run-name: mq replay ${{inputs.head}}
+on:
+  workflow_dispatch:
+    inputs:
+      key: {type: string}
+      head: {type: string}
+      commits: {type: string}
+      jobs: {type: string}
 jobs:
-  plan:
-    timeout-minutes: 2
-    steps:
-      - run: bin/mq plan
   replay:
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
     steps:
-      - run: '"$RUNNER_TEMP/mq" slot "$MQ_SLOT"'
+      - run: ./replay
 `
 
 func TestActionsRules(t *testing.T) {
@@ -45,16 +48,15 @@ func TestActionsRules(t *testing.T) {
 		{"batch branch partly excluded", batchTrigger, "'mq/batch-*'", "'mq/batch-*', '!mq/batch-a*'", false},
 		{"state push allowed", noStateCI, "main, 'mq/batch-*'", "main, 'mq/batch-*', 'mq/st*'", false},
 		{"temporary pushes allowed", noStateCI, "main, 'mq/batch-*'", "'mq/**', '!mq/state'", false},
-		{"report skipped after failure", reportAlways, "${{ always() }}", "success()", false},
-		{"start alone is not a completion report", reportAlways, "report --job unit", "report --start --job unit", false},
-		{"report only mentioned in a string", reportAlways, "./bin/mq report --job unit", "echo ./bin/mq report --job unit", false},
-		{"start missing", reportStart, "report --start", "report --start=false", false},
-		{"start occurs after setup", reportStart, "steps:\n", "steps:\n      - uses: example/setup@v1\n", false},
-		{"junit missing", junit, " --junit 'reports/*.xml'", "", false},
-		{"rerun ignores ids", rerunIDs, "$MQ_TEST_IDS_FILE", "$OTHER_FILE", false},
-		{"required timeout missing", replayFits, "timeout-minutes: 10", "# timeout omitted", false},
-		{"replay timeout too short", replayFits, "timeout-minutes: 10", "timeout-minutes: 9", true},
-		{"no slot command", replayFits, " slot ", " plan ", true},
+		{"dispatch missing", replayFits, "workflow_dispatch:", "workflow_call:", true},
+		{"key missing", replayFits, "key:", "other:", true},
+		{"head missing", replayFits, "head:", "other:", true},
+		{"commits missing", replayFits, "commits:", "other:", true},
+		{"jobs missing", replayFits, "jobs:", "other:", true},
+		{"title missing", replayFits, "run-name:", "#", true},
+		{"wrong title", replayFits, "mq replay", "replay", true},
+		{"literal title", replayFits, "${{inputs.head}}", "inputs.head", true},
+		{"wrong input", replayFits, "inputs.head", "inputs.headline", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, failing := range []bool{false, true} {
@@ -68,7 +70,7 @@ func TestActionsRules(t *testing.T) {
 				}
 				suite := parseFixture(t, "suite.yml", required)
 				slot := parseFixture(t, "replay.yml", replay)
-				findings := check([]workflow{suite, slot}, []string{"Suite"}, nil)
+				findings := check([]workflow{suite, slot}, []string{"Suite"}, ".github/workflows/replay.yml", nil)
 				found := slices.ContainsFunc(findings, func(f Finding) bool { return f.Rule == tc.rule })
 				if found != failing || (!failing && len(findings) != 0) {
 					t.Fatalf("failing fixture=%t, findings=%+v, rule=%s", failing, findings, tc.rule)
@@ -80,48 +82,43 @@ func TestActionsRules(t *testing.T) {
 
 func parseFixture(t *testing.T, file, source string) workflow {
 	t.Helper()
-	reader := actionsReader{}
-	w, err := reader.parseWorkflow(file, []byte(source))
+	w, err := parseWorkflow(file, []byte(source))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return w
 }
 
-func TestRequiredJobsExcludedFromPush(t *testing.T) {
-	for _, tc := range []struct {
-		condition string
-		excluded  bool
-	}{
-		{`${{ github.event_name == 'pull_request' && github.event.action != 'closed' && (x || y) }}`, true},
-		{`"push" != github.event_name && x`, true},
-		{`'pull_request' == github.event_name`, true},
-		{`github.event_name != 'pull_request' && x`, false},
-		{`github.event_name == 'push'`, false},
-		{`x || github.event_name == 'pull_request'`, false},
-		{`github.event_name == 'pull_request' && x || y`, false},
-		{`x && (github.event_name == 'pull_request' || y)`, false},
-		{`contains('x && github.event_name != ''push'' && y', x)`, false},
-		{`'x && github.event_name != "push" && y' == x`, false},
-		{"", false},
-	} {
-		t.Run(tc.condition, func(t *testing.T) {
-			source := requiredWorkflow + "  conditional:\n    if: >-\n      " + tc.condition + "\n    timeout-minutes: 99\n    steps:\n      - run: ./tests\n"
-			suite := parseFixture(t, "suite.yml", source)
-			slot := parseFixture(t, "replay.yml", replayWorkflow)
-			findings := check([]workflow{suite, slot}, []string{"Suite"}, nil)
-			if tc.excluded {
-				if len(findings) != 0 {
-					t.Fatalf("excluded job produced findings: %+v", findings)
-				}
-				return
+func TestReplayFile(t *testing.T) {
+	valid := parseFixture(t, "other.yml", replayWorkflow)
+	wrong := parseFixture(t, "replay.yml", requiredWorkflow)
+	for _, files := range [][]workflow{{valid}, {valid, wrong}} {
+		got := check(files, nil, "replay.yml", nil)
+		if len(got) == 0 || got[0].Rule != replayFits {
+			t.Fatalf("accepted unrelated replay workflow: %+v", got)
+		}
+	}
+}
+
+func TestNoShellParser(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list lint sources: %v", err)
+	}
+	for _, file := range files {
+		src, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range src.Imports {
+			name, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatal(err)
 			}
-			for _, rule := range []string{reportAlways, reportStart, junit, rerunIDs, replayFits} {
-				if !slices.ContainsFunc(findings, func(f Finding) bool { return f.Rule == rule }) {
-					t.Errorf("missing %s finding: %+v", rule, findings)
-				}
+			if name == "mvdan.cc/sh" || strings.HasPrefix(name, "mvdan.cc/sh/") {
+				t.Errorf("%s imports %s: lint must not parse shell", file, name)
 			}
-		})
+		}
 	}
 }
 

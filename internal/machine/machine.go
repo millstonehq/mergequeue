@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -229,6 +230,17 @@ type Config struct {
 	PublishLimit time.Duration // Publishing
 }
 
+const (
+	readExpired     = "deadline expired while reading the queue"
+	buildExpired    = "the batch could not be built"
+	batchExpired    = "the required runs did not finish"
+	startExpired    = "no required run started on the batch branch"
+	replayUndecided = "the replay did not identify a culprit"
+	noVerdict       = "the replay finished without a verdict"
+	landingExpired  = "the forge did not finish landing the batch"
+	publishExpired  = "main could not be moved to the tested commit"
+)
+
 // Step returns the next record and the effect to carry out. Reason says why, for logs.
 func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, reason string) {
 	if obs.ReadFailed {
@@ -238,7 +250,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 		// Without a change list only the recorded heads are known. The next
 		// successful observation lifts exclusions for changed or relabeled PRs.
 		rec = clone(rec)
-		const why = "deadline expired while reading the queue"
+		const why = readExpired
 		for _, m := range rec.Members {
 			if _, out := rec.Excluded[m.ID]; !out {
 				rec.Excluded[m.ID] = Exclusion{Head: m.Head, At: obs.Now, Reason: why}
@@ -303,7 +315,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			rec.Phase, rec.Head, rec.Commits, rec.Deadline = Testing, obs.Build.Head, slices.Clone(obs.Build.Commits), obs.Now.Add(cfg.BatchTimeout)
 			return rec, Effect{}, "built"
 		case obs.Now.After(rec.Deadline):
-			return undecided(rec, obs, "the batch could not be built")
+			return undecided(rec, obs, buildExpired)
 		case obs.Build != nil:
 			return undecided(rec, obs, "the build returned no usable batch")
 		}
@@ -319,12 +331,12 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			return rec, replay(rec), "failed"
 		}
 		if obs.Now.After(rec.Deadline) {
-			return undecided(rec, obs, "the required runs did not finish")
+			return undecided(rec, obs, batchExpired)
 		}
 		// The push of the batch branch starts the required runs. Testing began at
 		// Deadline-BatchTimeout.
 		if obs.Runs == RunNone && obs.Now.After(rec.Deadline.Add(cfg.StartLimit-cfg.BatchTimeout)) {
-			return undecided(rec, obs, "no required run started on the batch branch")
+			return undecided(rec, obs, startExpired)
 		}
 		return rec, Effect{}, "testing"
 
@@ -342,10 +354,10 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 				rec.Deadline = obs.Now.Add(cfg.ReplayLimit)
 				return rec, replay(rec), "asking again for missing replay results"
 			}
-			return undecided(rec, obs, "the replay did not identify a culprit")
+			return undecided(rec, obs, replayUndecided)
 		}
 		if obs.Now.After(rec.Deadline) || obs.Replay == RunPassed || obs.Replay == RunFailed {
-			return undecided(rec, obs, "the replay finished without a verdict")
+			return undecided(rec, obs, noVerdict)
 		}
 		if obs.Replay == RunNone {
 			return rec, replay(rec), "starting replay"
@@ -363,7 +375,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 				return idle(rec), Effect{}, result.Reason
 			}
 			if obs.Now.After(rec.Deadline) {
-				return undecided(rec, obs, "the forge did not finish landing the batch")
+				return undecided(rec, obs, landingExpired)
 			}
 			return rec, apiLanding(rec), "publishing via the forge API"
 		}
@@ -373,7 +385,7 @@ func Step(rec Record, obs Observation, cfg Config) (next Record, effect Effect, 
 			return idle(rec), Effect{}, "merged"
 		}
 		if obs.Now.After(rec.Deadline) {
-			return undecided(rec, obs, "main could not be moved to the tested commit")
+			return undecided(rec, obs, publishExpired)
 		}
 		if obs.MainBehind {
 			return rec, Effect{}, "main read is behind"
@@ -436,6 +448,67 @@ func Landed(rec Record, obs Observation, cfg Config) []Member {
 		return slices.Clone(rec.Members)
 	}
 	return nil
+}
+
+// ExplainExclusions fills in the reporting details before the tick saves the
+// record. Only the previous batch still holds its deadline and failed jobs.
+func (next Record) ExplainExclusions(prev Record, obs Observation, cfg Config, reason string) string {
+	if next.Phase != Idle || prev.Phase == Idle {
+		return reason
+	}
+	why := reason
+	switch reason {
+	case startExpired:
+		why = fmt.Sprintf("%s (start_limit=%s)", reason, cfg.StartLimit)
+	case readExpired, buildExpired, batchExpired, landingExpired, publishExpired:
+		why = cfg.expired(prev.Phase, reason)
+	case replayUndecided, noVerdict:
+		// A running replay is judged at its deadline using whatever slots arrived.
+		if obs.Now.After(prev.Deadline) && obs.Replay != RunPassed && obs.Replay != RunFailed {
+			why = cfg.expired(Replaying, "the replay did not finish")
+		}
+	default:
+		return reason
+	}
+	why = prev.withMissingReports(why)
+	for id, ex := range next.Excluded {
+		if ex.Reason == reason && ex != prev.Excluded[id] {
+			ex.Reason = why
+			next.Excluded[id] = ex
+		}
+	}
+	return why
+}
+
+func (cfg Config) expired(phase Phase, why string) string {
+	switch phase {
+	case Building:
+		return fmt.Sprintf("%s (start_limit=%s)", why, cfg.StartLimit)
+	case Testing:
+		return fmt.Sprintf("%s (batch_timeout=%s)", why, cfg.BatchTimeout)
+	case Replaying:
+		return fmt.Sprintf("%s (replay_limit=%s)", why, cfg.ReplayLimit)
+	case Publishing:
+		return fmt.Sprintf("%s (publish_limit=%s)", why, cfg.PublishLimit)
+	}
+	return why
+}
+
+func (rec Record) withMissingReports(why string) string {
+	var missing []string
+	for _, job := range rec.ReplayJobs {
+		if job.Unavailable {
+			name := job.Name
+			if job.Workflow != "" {
+				name = job.Workflow + "/" + name
+			}
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		why += ". No start or finish report for " + strings.Join(missing, ", ")
+	}
+	return why
 }
 
 // undecided excludes every member that is still at its tested head.

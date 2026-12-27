@@ -18,6 +18,7 @@ source:
 test:
     ARG SRC_PATH=.
     FROM +source --SRC_PATH=$SRC_PATH
+    COPY ${SRC_PATH}/README.md ./
     RUN apk add --no-cache git
     RUN CGO_ENABLED=0 go vet ./...
     RUN CGO_ENABLED=0 go test ./...

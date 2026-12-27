@@ -11,15 +11,11 @@ import (
 	"github.com/millstonehq/mergequeue/internal/gitlabjob"
 	gitlab "gitlab.com/gitlab-org/api/client-go"
 	"go.yaml.in/yaml/v4"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 type gitLabJob struct {
-	Name         string   `json:"name"`
-	BeforeScript []string `json:"before_script"`
-	Script       []string `json:"script"`
-	AfterScript  []string `json:"after_script"`
-	AllowFailure bool     `json:"allow_failure"`
+	Name         string `json:"name"`
+	AllowFailure bool   `json:"allow_failure"`
 }
 
 // CheckGitLab checks the static configuration GitLab resolves at baseBranch.
@@ -70,73 +66,33 @@ func CheckGitLab(ctx context.Context, baseURL, project, baseBranch, token string
 	}
 
 	facts := gitLabFacts{
-		jobs:       make(map[string]job, len(result.Jobs)),
-		replayName: workflow.Name == "$MQ_REPLAY_NAME" || workflow.Name == "${MQ_REPLAY_NAME}",
+		allowFailure: make(map[string]bool, len(result.Jobs)),
+		replayName:   workflow.Name == "$MQ_REPLAY_NAME" || workflow.Name == "${MQ_REPLAY_NAME}",
 	}
 	for _, resolved := range result.Jobs {
-		j := gitLabJobFacts(resolved)
+		id := resolved.Name
 		// GitLab's static job summary reports a boolean. Exit-code allowances
 		// are stored separately in GitLab and remain visible in the merged YAML.
-		if node, exists := merged[gitlabjob.JobBase(j.id)]; exists {
+		if node, exists := merged[gitlabjob.JobBase(id)]; exists {
 			var config struct {
 				AllowFailure yaml.Node `yaml:"allow_failure"`
 			}
 			if err := node.Decode(&config); err != nil {
-				return nil, fmt.Errorf("GitLab CI lint job %q: %w", j.id, err)
+				return nil, fmt.Errorf("GitLab CI lint job %q: %w", id, err)
 			}
-			j.allowFailure = j.allowFailure || config.AllowFailure.Kind == yaml.MappingNode
+			resolved.AllowFailure = resolved.AllowFailure || config.AllowFailure.Kind == yaml.MappingNode
 		}
-		if _, exists := facts.jobs[j.id]; exists || j.id == "" {
-			return nil, fmt.Errorf("GitLab CI lint returned an empty or duplicate job name %q", j.id)
+		if _, exists := facts.allowFailure[id]; exists || id == "" {
+			return nil, fmt.Errorf("GitLab CI lint returned an empty or duplicate job name %q", id)
 		}
-		facts.jobs[j.id] = j
-		facts.replaySlot = facts.replaySlot || j.replaySlot
+		facts.allowFailure[id] = resolved.AllowFailure
 	}
 	for _, name := range required {
-		names, complete, err := gitlabjob.RequiredJobs(name, facts.jobs)
+		names, complete, err := gitlabjob.RequiredJobs(name, facts.allowFailure)
 		if err != nil {
 			return nil, err
 		}
 		facts.required = append(facts.required, requiredGitLabJob{name, names, complete})
 	}
 	return checkGitLabFacts(facts, levels), nil
-}
-
-func gitLabJobFacts(resolved gitLabJob) job {
-	j := job{id: resolved.Name, allowFailure: resolved.AllowFailure}
-	commands := jobCommands{job: &j}
-	index := 0
-	for _, group := range []struct {
-		scripts      []string
-		afterFailure bool
-	}{
-		{resolved.BeforeScript, false},
-		{resolved.Script, false},
-		{resolved.AfterScript, true},
-	} {
-		for _, script := range group.scripts {
-			commands.read(script, index == 0, group.afterFailure, true)
-			index++
-		}
-	}
-	commands.finish()
-	return j
-}
-
-// GitLab report commands use the runner's job name, including any shard suffix.
-func gitLabReportLiteral(word *syntax.Word, jobName string) (string, bool) {
-	if value, ok := shellLiteral(word); ok {
-		return value, true
-	}
-	var printed strings.Builder
-	if err := syntax.NewPrinter().Print(&printed, word); err != nil {
-		return "", false
-	}
-	switch printed.String() {
-	case `"$CI_JOB_NAME"`, `"${CI_JOB_NAME}"`:
-		return jobName, true
-	case `--job="$CI_JOB_NAME"`, `--job="${CI_JOB_NAME}"`:
-		return "--job=" + jobName, true
-	}
-	return "", false
 }

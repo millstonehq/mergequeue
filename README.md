@@ -288,20 +288,23 @@ the queue keeps growing.
 ### Required
 
 1. **Run CI on batch branches.** Every workflow in `[ci] required` must run on pushes to
-   `mq/batch-*` branches, with no path filter, so every batch runs the full suite.
+   `mq/batch-*` branches, with no path filter, and report a conclusion.
+   You choose which jobs run inside each workflow.
 2. **Do not run CI on `mq/state` or `mq/tmp-*`.** `mq` pushes to these branches on every tick
    and every batch build. `mq/state` holds the queue's record, and `mq/tmp-*` holds commits `mq`
    makes while it builds a batch.
-3. **End every required job with `mq report`, and run it also when the job fails.** The job
+3. **Report each job that can fail a required run.** The job
    needs the `mq` binary, `mergequeue.toml` in its checkout and write access to the S3 bucket.
-   `--job` is the job's name as CI shows it.
+   Run `mq report` at the end even on failure. Pass the job name as CI shows it to
+   `--job` and a command that reruns the entire job to `--whole`.
 
    **Record the whole-job command before running tests.** After checkout and installing
    `mq`, run `mq report --start --job tests --rerun './run-tests'`. Use the same job name
    in both reports. If the runner stops before the final report, `mq` can rerun the whole
    job. A replay slot that returns no answer can run up to three times. If no culprit is
    found, all failed jobs must have a clear replay verdict for the batch to publish.
-   A job with neither report cannot be rerun.
+   If neither report arrives, `mq` cannot rerun the job and names it in the removal
+   reason when the batch ends undecided.
 
 ### For fast reruns
 
@@ -326,9 +329,29 @@ batch.
 9. **Keep job setup short.** Each rerun repeats checkout and install. A batch of 8 has 9 reruns,
    so 10 minutes of setup costs 90 runner-minutes on every failed batch.
 
-A job on GitHub Actions, where `./run-tests` is your test command:
+### Test result contract
+
+For a replay by test id, the finish report must supply a rerun command and JUnit
+with failing ids. The command must read `$MQ_TEST_IDS_FILE` and write fresh JUnit
+to the same paths using the same ids. A missing or unreadable
+report leaves an answer missing. A readable report that omits a requested test
+answers "not found". At the batch tip that leaves the job undecided without a retry.
+Without a failing id or a command
+to run by id, `mq` uses the whole-job command when available. A whole job passes
+when its command exits zero. These are runtime requirements. `mq lint` checks
+workflow structure only.
+
+Save this example as `.github/workflows/ci.yml`. It assumes `mq` is on PATH and
+`./run-tests` runs the suite.
 
 ```yaml
+name: CI
+on:
+  push:
+    branches: [main, 'mq/batch-*']
+jobs:
+  tests:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       # mq must be on PATH: see Install
@@ -347,7 +370,7 @@ A job on GitHub Actions, where `./run-tests` is your test command:
           mq report --job tests
           --junit 'reports/*.xml'
           --whole './run-tests'
-          --rerun './run-tests --from-file "$MQ_TEST_IDS_FILE"'
+          --rerun './run-tests --junit-xml reports/tests.xml --from-file "$MQ_TEST_IDS_FILE"'
 ```
 
 ## Install
@@ -440,6 +463,60 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o mq ./cmd/mq
    the printed `slots` array. Each entry runs one failed job at one commit, including main.
    The workflow controls how many entries run in parallel.
 
+Save this example as `.github/workflows/mq-replay.yml`. Install `mq` on both runners.
+The tick finds the run by its title. Keep the title and all four input names as shown.
+The slot needs full history to check out each commit.
+
+```yaml
+name: Replay
+run-name: mq replay ${{ inputs.head }}
+on:
+  workflow_dispatch:
+    inputs:
+      key: {required: true, type: string}
+      head: {required: true, type: string}
+      commits: {required: true, type: string}
+      jobs: {required: true, type: string}
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      slots: ${{ steps.plan.outputs.slots }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MQ_S3_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MQ_S3_SECRET }}
+          MQ_HEAD: ${{ inputs.head }}
+          MQ_COMMITS: ${{ inputs.commits }}
+          MQ_JOBS: ${{ inputs.jobs }}
+        run: mq plan >> "$GITHUB_OUTPUT"
+  slot:
+    needs: plan
+    if: needs.plan.outputs.slots != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.plan.outputs.slots) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MQ_S3_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MQ_S3_SECRET }}
+          MQ_HEAD: ${{ inputs.head }}
+          MQ_SLOT: ${{ matrix.entry }}
+        run: mq slot "$MQ_SLOT"
+```
+
 ### Landing mode
 
 | `land` | `merge_method` | Main moves | PR or MR state |
@@ -475,22 +552,21 @@ CI configuration. Configure a rule with the optional `[lint]` table:
 
 ```toml
 [lint]
-report-start = "enforce"
+replay-fits = "observe"
 ```
 
 Use `off` to suppress a rule, `observe` to print findings without failing, or
-`enforce` to make findings fail the command. Unlisted rules use these defaults.
+`enforce` to make findings fail the command. All three rules default to `enforce`.
 
-| Default | Rules |
+| Rule | What GitHub Actions lint checks |
 |---|---|
-| `enforce` | `batch-trigger`, `no-state-ci`, `report-always`, `replay-fits` |
-| `observe` | `report-start`, `junit`, `rerun-reads-ids` |
+| `batch-trigger` | Each required workflow runs on every `mq/batch-*` push without path filters. |
+| `no-state-ci` | No workflow runs on pushes to `mq/state` or `mq/tmp-*`. |
+| `replay-fits` | The `ci.replay` file declares `workflow_dispatch` inputs `key`, `head`, `commits`, `jobs` and sets `run-name: mq replay ${{ inputs.head }}`. |
 
-For GitHub Actions, lint reads the local workflow files and checks commands in workflow steps and local composite actions. It skips a
-required job only if its `if` condition is false on every batch push. For
-`needs.<job>.result`, lint uses `skipped` for excluded dependencies and treats
-other results as unknown. Runtime expressions can leave report flags or job
-timeouts unknown.
+Lint reads local workflow YAML. Job conditions, shell commands and job timeouts
+are outside these checks. The queue enforces its own phase limits. If one ends a
+batch, the removal reason shows the setting and duration.
 
 ### Files that bots commit to main
 
@@ -655,11 +731,7 @@ branch for them to appear in its findings.
 
 - `batch-trigger` checks that the required jobs exist, including any parallel shards, and
   that their static configuration does not allow failure.
-- `report-always` looks for a completion `mq report` in `after_script`.
-  `report-start` checks for a start report with `--rerun` in the first script entry.
-  `junit` checks for a completion report with `--junit`, and `rerun-reads-ids` checks
-  whether the completion report's rerun command references `$MQ_TEST_IDS_FILE`.
-- `replay-fits` checks for an `mq slot` command and a `workflow:name` of `"$MQ_REPLAY_NAME"`.
+- `replay-fits` checks that `workflow:name` uses `$MQ_REPLAY_NAME`.
 
 #### Not handled
 
@@ -668,8 +740,7 @@ replay variables. Lint leaves `rules:`, `only:`, `except:` and `workflow:rules` 
 Jobs with these filters stay in scope for the static checks. The selection portion of
 `batch-trigger` (required jobs on a batch push), `no-state-ci` (pipelines on `mq/state` and
 `mq/tmp-*`), and the API replay job selection and rule-level overrides are outside the
-static checks. The GitHub `replay-fits` timeout comparison uses `timeout-minutes`;
-GitLab runner and project timeouts are outside the static checks.
+static checks.
 
 ## Commands
 

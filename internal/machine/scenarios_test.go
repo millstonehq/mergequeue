@@ -310,3 +310,43 @@ func TestJudge(t *testing.T) {
 		}
 	}
 }
+
+func TestExclusionReasons(t *testing.T) {
+	cfg := Config{StartLimit: 2 * time.Minute, BatchTimeout: 15 * time.Minute, ReplayLimit: 9 * time.Minute, PublishLimit: time.Minute}
+	now := time.Unix(10000, 0)
+	undecidedVerdict := &Verdict{Kind: VerdictUndecided, Missing: true}
+	for _, tc := range []struct {
+		name      string
+		phase     Phase
+		remaining time.Duration
+		obs       Observation
+		want      string
+	}{
+		{"build", Building, -time.Second, Observation{}, "start_limit=2m0s"},
+		{"no run", Testing, 10 * time.Minute, Observation{Runs: RunNone}, "start_limit=2m0s"},
+		{"batch", Testing, -time.Second, Observation{Runs: RunRunning}, "batch_timeout=15m0s"},
+		{"no replay", Replaying, -time.Second, Observation{Replay: RunNone}, "replay_limit=9m0s"},
+		{"partial replay", Replaying, -time.Second, Observation{Replay: RunRunning, Verdict: undecidedVerdict}, "replay_limit=9m0s"},
+		{"read failed", Replaying, -time.Second, Observation{ReadFailed: true}, "replay_limit=9m0s"},
+		{"completed replay", Replaying, time.Minute, Observation{Replay: RunFailed, Verdict: undecidedVerdict}, "did not identify a culprit"},
+		{"publish", Publishing, -time.Second, Observation{}, "publish_limit=1m0s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := Record{Phase: tc.phase, Base: "main", Head: "batch", Deadline: now.Add(tc.remaining), Members: []Member{{ID: 1, Head: "a"}}}
+			if tc.phase == Replaying {
+				rec.ReplayRetry = MaxReplayAttempts - 1
+				rec.ReplayJobs = []ReplayJob{{Name: "unit", Unavailable: true}, {Name: "reported"}, {Name: "integration", Unavailable: true}}
+			}
+			obs := tc.obs
+			obs.Main, obs.Now, obs.Changes = "main", now, []Change{{ID: 1, Head: "a"}}
+			next, effect, why := Step(rec, obs, cfg)
+			why = next.ExplainExclusions(rec, obs, cfg, why)
+			if next.Phase != Idle || effect.Kind != None || next.Excluded[1].Reason != why || !strings.Contains(why, tc.want) {
+				t.Fatalf("expected exclusion with %q, got %+v, %+v, %q", tc.want, next, effect, why)
+			}
+			if tc.phase == Replaying && (!strings.Contains(why, "No start or finish report for unit, integration") || strings.Contains(why, "reported") || (tc.remaining > 0 && strings.Contains(why, "replay_limit"))) {
+				t.Fatalf("unexpected reason %q", why)
+			}
+		})
+	}
+}

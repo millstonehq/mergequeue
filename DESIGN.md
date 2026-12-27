@@ -25,15 +25,19 @@ tests in the same commit as the code it checks is refused in review.
 
 ## CI lint
 
-GitHub Actions and GitLab supply command and job facts to the rules in
-`internal/lint/lint.go`. The GitLab reader gets the static jobs and merged YAML from
-the project's CI Lint API at the base branch. Static jobs supply the resolved
-`before_script`, `script`, `after_script` and `allow_failure`. The merged YAML
-supplies the replay workflow name and any exit-code-specific failure allowances. Batch-push and API-replay selection depend
-on runtime pipeline context.
+- **What `mq lint` may check.** A rule reads only a finite, documented structure: the CI provider's workflow schema (GitHub Actions workflow YAML, GitLab's resolved configuration from its CI Lint API) or `mergequeue.toml`. It never reads shell, scripts, Makefiles or anything else Turing-complete, and never tries to recognise the ways a command could be expressed in one. Every rule answers pass or fail; there is no unknown, skip or "cannot verify" state. A requirement that can only be checked by reading shell is not a lint rule: declare it in `mergequeue.toml`, or leave it to runtime.
+- **Which rules earn a place.** Each rule is one of two kinds. A requirement mq cannot work without is enforced by default and may justify changing a repository's CI. A practice that makes mq faster and helps the repository's CI anyway is observe by default, so it can be adopted progressively; the queue works without it. A rule assumes no CI layout beyond what mq's documented requirements name (how jobs are grouped into workflows, which jobs a workflow runs, how tests are invoked).
+- **Behaviour is runtime.** Whether tests write the declared JUnit, whether ids round-trip, flakiness, isolation, durations and setup time are facts mq observes while running and reports in exclusion reasons. They are not linted.
 
-`TestGitLabLintCommand` drives `mq lint` with GitLab configuration and a CI Lint
-response, and checks finding levels and command failure.
+On GitHub, `batch-trigger` checks required workflow names and batch push filters.
+`no-state-ci` checks every workflow's push filters for state and temporary branches.
+`replay-fits` checks the dispatch inputs and run title in the file named by `ci.replay`.
+`TestReadmeWorkflows` runs the command on the documented configuration and workflows.
+`TestNoShellParser` guards the package imports.
+
+On GitLab, `batch-trigger` checks required jobs, shards and failure allowances in the
+CI Lint API's resolved jobs and merged YAML. `replay-fits` checks the pipeline name.
+`TestGitLabLintCommand` exercises both rules against an API response.
 
 ## State machine
 
@@ -248,6 +252,14 @@ every name missing from the label time. Any red name wins over pending. See `Tes
 
 The tick reports from the record and observation when required inputs are available.
 Reporting errors are logged and ignored.
+
+When a phase expires, the exclusion reason includes the limit and its configured duration.
+Building and waiting for a run to start use `start_limit`. Testing, replay and publishing
+use `batch_timeout`, `replay_limit` and `publish_limit` respectively. A replay still running
+at its deadline is judged from the answers available. If the batch ends undecided,
+the reason names each failed job that left neither a start nor a finish report.
+The tick already records these jobs as unavailable when it orders the failed jobs.
+`TestExclusionReasons` checks the record and `TestReplayMissingAnswers` checks the comments.
 
 - a `merge queue` status only for PRs read for readiness this tick, batch members and exclusions,
   with a batch link or removal reason when available, and success on each merged member
