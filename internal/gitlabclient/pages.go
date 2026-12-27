@@ -16,6 +16,18 @@ func FirstPage() gitlab.ListOptions {
 
 // Pages rejects incomplete lists when GitLab reports an item count.
 func Pages[T any](path string, fetch func(gitlab.PaginationOptionFunc) ([]T, *gitlab.Response, error)) ([]T, error) {
+	return pages(path, fetch, false)
+}
+
+// RedactedPages is Pages for notes and discussions. GitLab counts them before it removes the
+// ones the reader may not see, such as a "mentioned in" note from a project the queue's account
+// cannot read, so X-Total can exceed the items returned. More items than X-Total is still an
+// error.
+func RedactedPages[T any](path string, fetch func(gitlab.PaginationOptionFunc) ([]T, *gitlab.Response, error)) ([]T, error) {
+	return pages(path, fetch, true)
+}
+
+func pages[T any](path string, fetch func(gitlab.PaginationOptionFunc) ([]T, *gitlab.Response, error), redacted bool) ([]T, error) {
 	var total string
 	items, err := gitlab.ScanAndCollect(func(page gitlab.PaginationOptionFunc) ([]T, *gitlab.Response, error) {
 		items, resp, err := fetch(page)
@@ -29,8 +41,11 @@ func Pages[T any](path string, fetch func(gitlab.PaginationOptionFunc) ([]T, *gi
 	if err != nil {
 		return nil, err
 	}
-	if total != "" && total != strconv.Itoa(len(items)) {
-		return nil, fmt.Errorf("GitLab %s returned %d items with X-Total %q", path, len(items), total)
+	if total != "" {
+		n, err := strconv.Atoi(total)
+		if err != nil || n < len(items) || (!redacted && n != len(items)) {
+			return nil, fmt.Errorf("GitLab %s returned %d items with X-Total %q", path, len(items), total)
+		}
 	}
 	return items, nil
 }

@@ -191,7 +191,7 @@ func (f *Forge) noRequestedChanges(ctx context.Context, iid int) error {
 // resolved reads the threads themselves: blocking_discussions_resolved is true whenever the
 // project does not require resolution.
 func (f *Forge) resolved(ctx context.Context, iid int) error {
-	threads, err := gitlabclient.Pages(mrPath(iid)+"/discussions", func(page sdk.PaginationOptionFunc) ([]*sdk.Discussion, *sdk.Response, error) {
+	threads, err := gitlabclient.RedactedPages(mrPath(iid)+"/discussions", func(page sdk.PaginationOptionFunc) ([]*sdk.Discussion, *sdk.Response, error) {
 		return f.api.Discussions.ListMergeRequestDiscussions(f.cfg.Project, int64(iid), &sdk.ListMergeRequestDiscussionsOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
 	})
 	if err != nil {

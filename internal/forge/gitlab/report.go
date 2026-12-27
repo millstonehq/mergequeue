@@ -72,7 +72,7 @@ func inert(body string) string {
 
 func (f *Forge) Comment(ctx context.Context, id int, marker, body string) error {
 	if marker != "" {
-		notes, err := gitlabclient.Pages(mrPath(id)+"/notes", func(page sdk.PaginationOptionFunc) ([]*sdk.Note, *sdk.Response, error) {
+		notes, err := gitlabclient.RedactedPages(mrPath(id)+"/notes", func(page sdk.PaginationOptionFunc) ([]*sdk.Note, *sdk.Response, error) {
 			return f.api.Notes.ListMergeRequestNotes(f.cfg.Project, int64(id), &sdk.ListMergeRequestNotesOptions{ListOptions: gitlabclient.FirstPage()}, sdk.WithContext(ctx), page)
 		})
 		if err != nil {
