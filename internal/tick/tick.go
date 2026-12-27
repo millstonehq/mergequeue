@@ -122,6 +122,7 @@ type logLine struct {
 	Key      string             `json:"key,omitempty"`
 	Members  []int              `json:"members,omitempty"`
 	Excluded map[int]string     `json:"excluded,omitempty"` // newly excluded, with the reason
+	Waiting  map[int]string     `json:"waiting,omitempty"`  // labelled but not admitted, with the forge's reason
 	Ignored  []string           `json:"ignored,omitempty"`  // ignored paths main changed since the batch's base
 	Errors   []string           `json:"errors,omitempty"`
 	Version  string             `json:"version"`
@@ -332,6 +333,12 @@ func (q Queue) readInputs(ctx context.Context, rec machine.Record, obs *machine.
 		for i, c := range changes {
 			changes[i].Readiness = results[c.ID]
 			obs.Changes[i].Readiness = results[c.ID]
+			if r := results[c.ID]; r.State == machine.Pending && r.Reason != "" {
+				if line.Waiting == nil {
+					line.Waiting = map[int]string{}
+				}
+				line.Waiting[c.ID] = r.Reason
+			}
 		}
 	}
 	// A main that moved on top of the head being published means the fast-forward landed.

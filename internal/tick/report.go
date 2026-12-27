@@ -74,6 +74,8 @@ func report(ctx context.Context, q Queue, changes []forge.Change, prev, next mac
 			continue
 		case c.LabeledAt.IsZero():
 			status.Description = labelTimeUnread
+		case c.Readiness.State == machine.Pending && c.Readiness.Reason != "":
+			status.Description = "Waiting: " + c.Readiness.Reason
 		case c.Readiness.State == machine.Pending:
 			status.Description = "Waiting for its own required checks"
 		default:

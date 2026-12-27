@@ -1,6 +1,7 @@
 package tick
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -131,6 +132,23 @@ func TestUnreadLabelTimeStatus(t *testing.T) {
 	set(t0)
 	if got := h.statuses["a"].Description; got != "Waiting for its own required checks" {
 		t.Fatalf("status %q after the label time read again", got)
+	}
+}
+
+// A labelled change the forge will not admit says why, on its status and in the tick's log
+// line; before, both said only that its checks were pending.
+func TestWaitingReasonIsReported(t *testing.T) {
+	h, now := newHub(machine.Change{ID: 1, Head: "a", LabeledAt: t0,
+		Readiness: machine.Readiness{State: machine.Pending, Reason: "approval is missing"}}), t0
+	var log bytes.Buffer
+	q := queue(h, nil, nil)
+	q.Log = &log
+	run(t, q, &now, 1)
+	if got := h.statuses["a"].Description; got != "Waiting: approval is missing" {
+		t.Fatalf("status %q", got)
+	}
+	if !strings.Contains(log.String(), `"waiting":{"1":"approval is missing"}`) {
+		t.Fatalf("log line %s", log.String())
 	}
 }
 

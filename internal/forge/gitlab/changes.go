@@ -168,7 +168,8 @@ func (f *Forge) approved(ctx context.Context, mr *sdk.MergeRequest) error {
 			others++
 		}
 	}
-	// "approved" is true with no approver when the project has no approval rule.
+	// GitLab Free reports "approved" false until someone approves, even with no approval
+	// rule, so min_approvals 0 there still needs one approval: the author's own counts.
 	if !a.Approved || a.ApprovalsLeft > 0 || others < *f.cfg.MinApprovals {
 		return refusal("approval is missing")
 	}
